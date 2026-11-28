@@ -69,19 +69,12 @@ yxqdlkaf-experiment-platform/
 │   ├── integration/                   # 平台 API、执行器和适配器测试
 │   └── acceptance/                    # 隔离环境验收入口、用例和夹具
 ├── deploy/
-│   ├── ansible/
-│   │   ├── inventory/                 # 可提交的环境示例
-│   │   ├── group_vars/
-│   │   ├── playbooks/
-│   │   │   └── deploy.yml
-│   │   └── roles/
-│   │       └── platform/              # 二进制、systemd、健康检查和回滚
-│   └── docker/                        # 后续镜像交付
+│   └── docker/                        # 后续镜像构建
 ├── docs/
 │   ├── architecture.md
 │   ├── frontend-runtime-contract.md
 │   ├── api/                           # OpenAPI 合同
-│   └── runbook/                       # 实测部署与恢复步骤
+│   └── runbook/                       # 平台运行与故障排查
 └── .github/
     └── workflows/
         ├── frontend.yml
@@ -95,3 +88,5 @@ yxqdlkaf-experiment-platform/
 Go 工具链基线见 .go-version。前端使用 Node 24.22.3 和 frontend/package.json 声明的 Yarn。进入 frontend 后执行 corepack yarn install --immutable 安装依赖，执行 corepack yarn dev 启动开发服务。
 
 工具链、本机缓存、检查命令与提交规范见 docs/development.md。后续实施见 PLAN.md，包依赖和部署设计见 docs/architecture.md。
+
+Ansible 部署、环境 inventory 和执行器安装由 yxqdlkaf-platform-infra 承接。Harness 原有 40 条场景是首版故障实验的完整验收范围。
