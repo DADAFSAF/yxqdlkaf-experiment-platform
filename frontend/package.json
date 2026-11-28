@@ -8,7 +8,7 @@
     "test": "node --test tests/*.test.mjs",
     "build": "vite build",
     "dev": "vite",
-    "check:lock": "npm ci --dry-run --ignore-scripts --no-audit --no-fund",
+    "check:lock": "corepack yarn install --immutable --mode=skip-build",
     "preview": "vite preview",
     "test:browser": "playwright test"
   },
@@ -26,5 +26,9 @@
     "vite": "7.1.7",
     "vue-eslint-parser": "10.2.0",
     "vue-tsc": "3.1.1"
+  },
+  "packageManager": "yarn@4.19.0",
+  "engines": {
+    "node": "24.22.3"
   }
 }

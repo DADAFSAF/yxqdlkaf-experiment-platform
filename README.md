@@ -9,6 +9,7 @@
 ```text
 yxqdlkaf-experiment-platform/
 ├── .gitignore
+├── .go-version                        # 项目 Go 工具链基线
 ├── AGENTS.md                          # 开发与检查约定
 ├── PLAN.md                            # 平台主计划
 ├── README.md
@@ -33,8 +34,10 @@ yxqdlkaf-experiment-platform/
 │   └── recording/                     # 后续流量录制业务
 ├── frontend/
 │   ├── .gitignore
+├── .go-version                        # 项目 Go 工具链基线
 │   ├── package.json
-│   ├── package-lock.json
+│   ├── yarn.lock
+│   ├── .yarnrc.yml
 │   ├── index.html
 │   ├── vite.config.ts
 │   ├── tsconfig.json
@@ -87,10 +90,8 @@ yxqdlkaf-experiment-platform/
 
 目录随对应代码建立。现有工程与构建测试为 frontend/tests/project-check.test.mjs，后续随测试入口调整至 frontend/tests/integration/。
 
-## 测试与版本管理
+## 快速开始
 
-Go 单测随包执行。前端测试使用 frontend/package.json 的正式命令。跨组件测试和隔离环境验收分别运行。验收用例、可复跑夹具与脱敏样本随源码提交。
+Go 工具链基线见 .go-version。前端使用 Node 24.22.3 和 frontend/package.json 声明的 Yarn。进入 frontend 后执行 corepack yarn install --immutable 安装依赖，执行 corepack yarn dev 启动开发服务。
 
-提交依赖声明和锁文件，包括 package-lock.json、go.mod 及存在时的 go.sum。安装目录、缓存、生成静态资源、覆盖率、运行报告及现场产物由 .gitignore 排除。真实环境配置仅保存在本地或受控配置系统中。
-
-业务范围和实施顺序见 PLAN.md，包依赖和部署设计见 docs/architecture.md。
+工具链、本机缓存、检查命令与提交规范见 docs/development.md。后续实施见 PLAN.md，包依赖和部署设计见 docs/architecture.md。

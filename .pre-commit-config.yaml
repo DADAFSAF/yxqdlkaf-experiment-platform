@@ -1,0 +1,14 @@
+repos:
+  - repo: local
+    hooks:
+      - id: gofmt
+        name: Go formatting
+        entry: uv run --no-project python scripts/check/project.py gofmt --
+        language: system
+        types: [go]
+      - id: frontend-lint
+        name: Frontend ESLint
+        entry: uv run --no-project python scripts/check/project.py frontend
+        language: system
+        files: ^frontend/(src/|tests/|browser-tests/|yarn\.lock$|.*\.(mjs|ts|json|ya?ml)$)
+        pass_filenames: false
