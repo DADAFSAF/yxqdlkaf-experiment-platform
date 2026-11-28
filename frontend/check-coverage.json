@@ -1,0 +1,22 @@
+{
+  "QA003": {
+    "script": "typecheck",
+    "evidence": "vue-tsc --noEmit 使用 tsconfig.json，include 包含 src 下所有 Vue 单文件组件。"
+  },
+  "QA004": {
+    "script": "check:lock",
+    "evidence": "npm ci --dry-run --ignore-scripts 验证 package.json 和 package-lock.json 可以用锁文件安装。"
+  },
+  "ROUTE001": {
+    "evidence": "生产预览中五个正式入口均可导航、直达和刷新。",
+    "script": "test:browser"
+  },
+  "ROUTE002": {
+    "evidence": "未访问的流量录制页面未加载其 chunk，导航后才请求。",
+    "script": "test:browser"
+  },
+  "ROUTE005": {
+    "evidence": "生产预览中未知路径显示找不到页面。",
+    "script": "test:browser"
+  }
+}

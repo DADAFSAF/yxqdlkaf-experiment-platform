@@ -1,0 +1,41 @@
+# Build outputs
+/bin/
+/build/
+/dist/
+/internal/web/dist/
+node_modules/
+/frontend/dist/
+
+# Test outputs
+/coverage.out
+/frontend/coverage/
+/frontend/test-results/
+/frontend/playwright-report/
+
+# Local workspace and deployment overrides
+/.cache/
+.env
+.env.*
+!.env.example
+!.env.*.example
+/deploy/ansible/inventory/local/
+/deploy/ansible/.vault-pass
+# Local dependency and tool caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+/.frontend-cache/
+/frontend/.vite/
+/frontend/.eslintcache
+*.tsbuildinfo
+
+# Generated runtime and verification evidence
+/reports/
+/artifacts/
+/tests/reports/
+/tests/artifacts/
+/frontend/reports/
+/frontend/artifacts/
+/playwright/.cache/
