@@ -48,6 +48,30 @@ func startServer(t *testing.T, dir string) *httptest.Server {
 	return server
 }
 
+func assertReady(t *testing.T, server *httptest.Server) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/readyz", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	var body struct {
+		Status string `json:"status"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusOK || body.Status != "ready" {
+		t.Fatal(response.StatusCode, body)
+	}
+}
+
 func request(t *testing.T, server *httptest.Server, method, path, bearer string, body []byte, status int) experiment.Run {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -149,6 +173,7 @@ func TestStopAndAdmissionUseTheSameExecutionSlot(t *testing.T) {
 	request(t, server, http.MethodPost, runsPath, token, []byte(`{"target_id":"arbitrary","url":"http://example.com"}`), http.StatusBadRequest)
 	run := request(t, server, http.MethodPost, runsPath, token, body, http.StatusAccepted)
 	waitFor(t, server, run.ID, func(r experiment.Run) bool { return r.Status == "injected" })
+	assertReady(t, server)
 	request(t, server, http.MethodPost, runsPath, token, body, http.StatusConflict)
 	request(t, server, http.MethodPost, runsPath+"/"+run.ID+"/stop", token, nil, http.StatusOK)
 	finished := waitFor(t, server, run.ID, func(r experiment.Run) bool { return r.FinishedAt != nil })
@@ -156,4 +181,47 @@ func TestStopAndAdmissionUseTheSameExecutionSlot(t *testing.T) {
 	request(t, server, http.MethodPost, runsPath+"/"+run.ID+"/stop", token, nil, http.StatusOK)
 	restarted := request(t, server, http.MethodPost, runsPath, token, parameters(t, 100), http.StatusAccepted)
 	assertEvidence(t, waitFor(t, server, restarted.ID, func(r experiment.Run) bool { return r.FinishedAt != nil }), "completed")
+}
+
+func TestReadinessUsesRegisteredReadyContract(t *testing.T) {
+	server := startServer(t, t.TempDir())
+	assertReady(t, server)
+}
+
+func TestReadinessRejectsUnavailableFixture(t *testing.T) {
+	fixture, err := fault.Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := experiment.Open(context.Background(), t.TempDir(), fixture)
+	if err != nil {
+		_ = fixture.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := service.Close(ctx); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := fixture.Close(); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(httpapi.Handler(service, token))
+	t.Cleanup(server.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/readyz", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusServiceUnavailable {
+		t.Fatal(response.StatusCode)
+	}
 }

@@ -25,6 +25,18 @@ func Handler(service *experiment.Service, token string) http.Handler {
 			Status string `json:"status"`
 		}{Status: "ok"})
 	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		probe := service.Readiness(r.Context())
+		status := http.StatusOK
+		state := "ready"
+		// HTTP 503 是本平台主动注入的合法实验状态，不等于平台自身失去就绪。
+		if probe.Error != "" || (probe.ActualStatus != http.StatusOK && probe.ActualStatus != http.StatusServiceUnavailable) {
+			status, state = http.StatusServiceUnavailable, "not_ready"
+		}
+		writeJSON(w, status, struct {
+			Status string `json:"status"`
+		}{state})
+	})
 	mux.HandleFunc("GET /api/v1/fault/target", api.authorize(api.target))
 	mux.HandleFunc("POST /api/v1/fault/runs", api.authorize(api.start))
 	mux.HandleFunc("GET /api/v1/fault/runs/{id}", api.authorize(api.get))

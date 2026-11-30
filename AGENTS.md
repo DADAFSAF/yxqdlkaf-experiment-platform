@@ -25,7 +25,7 @@
 ### 本仓职责
 
 - Go 后端接 Harness 使用其 clients/go；在正式入口装配 BaseURL、身份、证书与 context，保存 experiment_run_id 和 Harness run_id 映射，不复制 Python 服务端实现或任务状态机。
-- 当前仍是受控本地实验链路，远端实验 profile、授权与完整调用验收未落地；首个正式发布消费者接入时再提供 Go 固定二进制与 manifest，不创建假制品声明或宣称已完成接入。
+- 当前仍是受控本地实验链路，远端实验 profile、授权与完整调用验收未落地；已提供 scripts/package_release.py 固定 Linux 二进制/manifest 入口，Infra 发布目标固定 node28；配置/制品交付和 VM 验收仍需分别记录，不宣称已部署。
 
 ### 验证与变更纪律
 
