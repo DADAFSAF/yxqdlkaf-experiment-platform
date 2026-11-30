@@ -13,3 +13,24 @@
 - 修改或评审 Go 代码前读取 go-project-check。Go 工程检查按 docs/development.md 的入口运行。
 - 准备或检查提交说明时使用 git-commit-purpose。按实际暂存差异写具体标题，正文写目的、变更、验证和边界。
 - 用户明确要求 Codex 提交且包含 Codex 实质改动时，保留用户 Git 作者与提交者配置，并按会话约定追加一次 Codex 协作者尾注。
+
+## 跨仓依赖与交付规范（长期约束）
+
+- 修改依赖、公共包、Client/API、任务身份/Trace 或发布路径前，必须读取[Infra 统一基线](../yxqdlkaf-platform-infra/docs/ansible-deployment-guide.md)第10.8、11节，以及[Harness API 与任务语义](../yxqdlkaf-agent-harness/docs/phase3a-api-queue-worker.md)第13节；接口事实核对[OpenAPI 快照](../yxqdlkaf-agent-harness/contracts/openapi.yaml)与实际路由。规则正文仅在所属权威文档维护，本文件只保留执行要求。
+- 进程内复用用声明过的共享库，跨服务调用用 API/Client，应用部署用固定制品。共享库/SDK 不承载服务端状态机、宿主凭据或隐式服务启动；不能以本地 import、源码目录或 editable 依赖代替正式应用交付。
+- 开发时允许显式本地 editable；跨仓 Git 依赖锁完整 commit 并提交锁文件；正式交付构建一次、按同一制品晋级，校验清单与 SHA256。项目自有声明决定包/运行资源；不复制 .venv、凭据、未声明源码工作树或开发产物。
+- 提交、查询、取消及轮询遵守已有 API：受理不等于完成，停止等待不等于取消，取消受理不等于取消完成。重试复用幂等身份，未知执行效果先查询核对，不重新造任务；幂等去重与任务创建保持事务原子性。
+- Trace 按 W3C/OTel 上下文传播，跨队列保存/提取元数据；run_id、task_id、experiment_run_id、Trace 与授权身份分别处理，关联 ID 不作为授权。错误码、HTTP 状态和既有字段保持兼容。
+
+### 本仓职责
+
+- Go 后端接 Harness 使用其 clients/go；在正式入口装配 BaseURL、身份、证书与 context，保存 experiment_run_id 和 Harness run_id 映射，不复制 Python 服务端实现或任务状态机。
+- 当前仍是受控本地实验链路，远端实验 profile、授权与完整调用验收未落地；首个正式发布消费者接入时再提供 Go 固定二进制与 manifest，不创建假制品声明或宣称已完成接入。
+
+### 验证与变更纪律
+
+- 正式本地检查：`uv run --no-project python scripts/check/project.py go`，见 docs/development.md；该入口执行格式、vet、build、test。当前提交 hook 仅 Go 格式检查，不能冒充完整验收。
+- 改打包声明/依赖时验证真实构建与消费者；改 API/SDK 时验证请求响应、兼容与反例；改部署时验证制品身份、恢复边界和回执。仅格式通过不能替代这些检查，缺环境时明确写未验证，不改成通过。
+- 先使用现有 hook、正式检查入口和 CI；本地 hook 可被绕过，CI 是否自动触发、是否为分支必需检查分别核实。缺少远程强制门禁时不得宣称已防止绕过，也不擅自启用付费资源或修改仓库保护。
+- 规则变更先修改权威文档，列出受影响的生产者/消费者、兼容性、迁移与验证，再同步本仓引用和门禁；不能用局部 AGENTS.md、放宽检查或跳过失败悄悄覆盖跨仓合同。权威文档不可用时，先记录具体缺项，暂停依赖该合同的变更，继续不依赖它的工作。
+- 交付说明必须列出本次影响的依赖/接口/制品合同、实际检查及未验证边界。代码存在、离线通过、提交成功、制品发布、真实 VM 验收分别陈述。
