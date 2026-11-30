@@ -22,6 +22,7 @@ __pycache__/
 .ruff_cache/
 
 # Generated runtime and verification evidence
+/platform-data/
 /reports/
 /artifacts/
 /tests/reports/

@@ -8,6 +8,7 @@ internal/config/              启动配置解析及校验
 internal/httpapi/             HTTP 路由、请求与响应
 internal/catalog/             项目、环境、目标、能力和场景模板
 internal/experiment/          实验运行、停止、复跑、证据和清理
+internal/fault/               隔离 HTTP 固定响应夹具
 internal/executor/            外部执行器实现
 internal/adapter/             项目适配实现
 internal/loadtest/            压测负载、阈值与结果
@@ -33,7 +34,7 @@ tests/acceptance/             隔离环境验收用例与断言入口
 
 本仓库独立交付 Linux Go 二进制。Ansible 通过 Infra 部署服务，Docker 在后续提供同一产物的镜像交付。[统一工程控制台](https://github.com/DADAFSAF/yxqdlkaf-platform-console)独立构建和发布，通过 HTTP API 调用本服务。
 
-首批 HTTP 接口在 docs/api 下维护 OpenAPI 合同。前端和 Go 实现依据同一合同验证字段、错误和运行状态。类型生成及其版本检查随实际 API 接入。当前仅记录归属与时机。
+首批 HTTP 接口在 docs/api 下维护 OpenAPI 合同。前端和 Go 实现依据同一合同验证字段、错误和运行状态。类型生成及其版本检查随实际 API 接入。首条隔离 HTTP 故障场景的合同与启动说明见[本地联调](fault-experiments/local-http-503.md)。
 
 ## 执行器部署与实验流程
 

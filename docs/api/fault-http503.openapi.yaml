@@ -1,0 +1,172 @@
+openapi: 3.1.0
+info:
+  title: Experiment platform local HTTP 503
+  version: 0.1.0
+servers:
+  - url: http://127.0.0.1:8095
+security:
+  - operatorToken: []
+paths:
+  /healthz:
+    get:
+      security: []
+      responses:
+        '200':
+          description: API process is responding
+  /api/v1/fault/target:
+    get:
+      responses:
+        '200':
+          description: Current HTTP observation for the built-in fixture
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Target'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /api/v1/fault/runs:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Parameters'
+      responses:
+        '202':
+          $ref: '#/components/responses/Accepted'
+        '400':
+          description: Invalid JSON, target, scenario or timing
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: The experiment slot is occupied
+        '415':
+          description: JSON content type is required
+        '503':
+          description: Fixture or service unavailable
+  /api/v1/fault/runs/{id}:
+    parameters:
+      - $ref: '#/components/parameters/RunID'
+    get:
+      responses:
+        '200':
+          $ref: '#/components/responses/Run'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/fault/runs/{id}/stop:
+    parameters:
+      - $ref: '#/components/parameters/RunID'
+    post:
+      responses:
+        '200':
+          $ref: '#/components/responses/Run'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/fault/runs/{id}/retry:
+    parameters:
+      - $ref: '#/components/parameters/RunID'
+    post:
+      responses:
+        '202':
+          $ref: '#/components/responses/Accepted'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The previous run is still active or its cleanup is unverified
+        '503':
+          description: Fixture or service unavailable
+components:
+  securitySchemes:
+    operatorToken:
+      type: http
+      scheme: bearer
+  parameters:
+    RunID:
+      in: path
+      name: id
+      required: true
+      schema:
+        type: string
+        pattern: '^[0-9a-f]{32}$'
+  responses:
+    Run:
+      description: Persisted run snapshot
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Run'
+    Accepted:
+      description: The run was persisted and accepted for execution
+      headers:
+        Location:
+          description: Run status URI
+          schema:
+            type: string
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Run'
+    Unauthorized:
+      description: Missing or invalid operator token
+    NotFound:
+      description: Unknown experiment ID
+  schemas:
+    Parameters:
+      type: object
+      additionalProperties: false
+      required: [target_id, scenario_id, injection_duration_ms, client_timeout_ms, rule_ttl_ms]
+      properties:
+        target_id: { type: string, const: local-http-fixture }
+        scenario_id: { type: string, const: http-fixed-503-v1 }
+        injection_duration_ms: { type: integer, minimum: 100, maximum: 60000 }
+        client_timeout_ms: { type: integer, minimum: 50, maximum: 2000 }
+        rule_ttl_ms:
+          type: integer
+          maximum: 65000
+          description: Must cover injection_duration_ms plus client_timeout_ms.
+    Target:
+      type: object
+      required: [target_id, scenario_id, status, checked_at, probe]
+      properties:
+        target_id: { type: string, const: local-http-fixture }
+        scenario_id: { type: string, const: http-fixed-503-v1 }
+        status: { type: string, enum: [ready, in_use, unavailable] }
+        checked_at: { type: string, format: date-time }
+        probe: { $ref: '#/components/schemas/Evidence' }
+    Evidence:
+      type: object
+      required: [at, expected_status]
+      properties:
+        at: { type: string, format: date-time }
+        expected_status: { type: integer }
+        actual_status: { type: integer }
+        error: { type: string }
+    Run:
+      type: object
+      required: [experiment_id, parameters, status, started_at, stop_requested, rule_intent, cleanup]
+      properties:
+        experiment_id: { type: string }
+        retry_of: { type: string }
+        parameters: { $ref: '#/components/schemas/Parameters' }
+        status:
+          type: string
+          enum: [queued, baseline, injected, cleaning, completed, failed, cancelled, interrupted]
+        started_at: { type: string, format: date-time }
+        finished_at: { type: string, format: date-time }
+        stop_requested: { type: boolean }
+        rule_intent: { type: boolean }
+        cleanup:
+          type: string
+          enum: [not_needed, pending, verified, unverified]
+        cleanup_error: { type: string }
+        error: { type: string }
+        baseline: { $ref: '#/components/schemas/Evidence' }
+        injection: { $ref: '#/components/schemas/Evidence' }
+        recovery: { $ref: '#/components/schemas/Evidence' }
