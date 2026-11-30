@@ -2,7 +2,6 @@
 
 import argparse
 from pathlib import Path
-import os
 import subprocess
 import sys
 
@@ -50,15 +49,12 @@ def go_checks():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("gofmt", "go", "frontend"))
+    parser.add_argument("mode", choices=("gofmt", "go"))
     parser.add_argument("files", nargs="*")
     args = parser.parse_args()
     if args.mode == "gofmt":
         return gofmt(args.files)
-    if args.mode == "go":
-        return go_checks()
-    corepack = "corepack.cmd" if os.name == "nt" else "corepack"
-    return run([corepack, "yarn", "lint"], cwd=ROOT / "frontend").returncode
+    return go_checks()
 
 
 if __name__ == "__main__":

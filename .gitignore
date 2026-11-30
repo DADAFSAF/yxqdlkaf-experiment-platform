@@ -2,15 +2,9 @@
 /bin/
 /build/
 /dist/
-/internal/web/dist/
-node_modules/
-/frontend/dist/
 
 # Test outputs
 /coverage.out
-/frontend/coverage/
-/frontend/test-results/
-/frontend/playwright-report/
 
 # Local workspace and deployment overrides
 /.cache/
@@ -26,21 +20,9 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .ruff_cache/
-/.frontend-cache/
-/frontend/.vite/
-/frontend/.eslintcache
-*.tsbuildinfo
 
 # Generated runtime and verification evidence
 /reports/
 /artifacts/
 /tests/reports/
 /tests/artifacts/
-/frontend/reports/
-/frontend/artifacts/
-/playwright/.cache/
-
-# Yarn local state
-/frontend/.yarn/install-state.gz
-/frontend/.yarn/unplugged/
-/frontend/.yarn/cache/

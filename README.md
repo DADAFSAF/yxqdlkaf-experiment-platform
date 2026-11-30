@@ -1,92 +1,54 @@
-# 跨项目故障实验与压测平台
+# 实验平台 Go 后端
 
-提供故障实验、全链路压测、仿真造数和流量录制。项目环境页维护各业务可用的目标。后端采用 Go，前端采用 Vite、Vue 3 和 TypeScript。首版用 Ansible 部署 Linux 二进制到 VMware 虚拟机，Docker 后续接入。
+面向 Java Web、离线数仓、实时数仓和 MCP/Harness/Agent，提供项目环境与目标管理、故障实验、全链路压测、仿真造数、流量录制与回放。统一控制台通过实验平台 HTTP API 接入。Go 负责目标与权限校验、运行编排、证据和清理，并通过执行器或项目适配器调用底层 CLI、工具 API 或项目测试入口。Infra 负责部署、环境准备和工具版本。
 
-目前已有五个前端导航入口、路由浏览器测试和前端 CI 配置。Go 服务、实验业务、执行器和部署角色随实施计划增加。
+交互原型及其测试由 [统一工程控制台](https://github.com/DADAFSAF/yxqdlkaf-platform-console) 维护。本仓库当前已有 Go 模块、检查入口和场景设计。Go 服务入口、业务包、OpenAPI 合同及真实执行器按实施计划建立。
 
-## 仓库布局
+## 当前仓库结构
 
 ```text
 yxqdlkaf-experiment-platform/
-├── .gitignore
-├── .go-version                        # 项目 Go 工具链基线
-├── AGENTS.md                          # 开发与检查约定
-├── PLAN.md                            # 平台主计划
-├── README.md
-├── go.mod                             # 待 Go 模块建立
-├── go.sum                             # 有模块校验和时纳入版本管理
-├── cmd/
-│   └── platform/
-│       └── main.go                    # Go 服务入口与依赖装配
-├── internal/
-│   ├── config/                        # 启动配置解析、校验和预算
-│   ├── httpapi/                       # HTTP 路由、入参校验和响应
-│   ├── catalog/                       # 项目、环境、目标、能力和模板
-│   ├── experiment/                    # 运行状态、停止、复跑、证据和清理
-│   │   ├── service.go
-│   │   ├── service_test.go            # Go 单测与业务包同层
-│   │   └── testdata/                  # 本包测试夹具
-│   ├── executor/                      # 外部执行器实现
-│   ├── adapter/                       # Harness 和电商项目适配
-│   ├── web/                           # 前端静态资源嵌入与服务
-│   ├── loadtest/                      # 后续全链路压测业务
-│   ├── simulation/                    # 后续仿真造数业务
-│   └── recording/                     # 后续流量录制业务
-├── frontend/
-│   ├── .gitignore
-├── .go-version                        # 项目 Go 工具链基线
-│   ├── package.json
-│   ├── yarn.lock
-│   ├── .yarnrc.yml
-│   ├── index.html
-│   ├── vite.config.ts
-│   ├── tsconfig.json
-│   ├── eslint.config.mjs
-│   ├── playwright.config.mjs
-│   ├── check-coverage.json
-│   ├── src/
-│   │   ├── main.ts
-│   │   ├── App.vue
-│   │   ├── router.ts
-│   │   ├── pages/
-│   │   │   ├── FaultExperiments.vue
-│   │   │   ├── LoadTests.vue
-│   │   │   ├── DataSimulation.vue
-│   │   │   ├── TrafficRecording.vue
-│   │   │   ├── ProjectEnvironment.vue
-│   │   │   └── NotFound.vue
-│   │   ├── features/                  # 功能专属状态、请求和组件
-│   │   ├── components/                # 跨页面通用组件
-│   │   └── composables/               # 跨功能复用的状态逻辑
-│   ├── tests/
-│   │   ├── unit/                      # 前端单元测试
-│   │   └── integration/               # 构建、路由装配及接口替身测试
-│   └── browser-tests/
-│       └── routes.spec.mjs
-├── scripts/
-│   └── check/                         # 项目级 Go 检查命令
-├── tests/
-│   ├── integration/                   # 平台 API、执行器和适配器测试
-│   └── acceptance/                    # 隔离环境验收入口、用例和夹具
-├── deploy/
-│   └── docker/                        # 后续镜像构建
-├── docs/
-│   ├── architecture.md
-│   ├── frontend-runtime-contract.md
-│   ├── api/                           # OpenAPI 合同
-│   └── runbook/                       # 平台运行与故障排查
-└── .github/
-    └── workflows/
-        ├── frontend.yml
-        └── go.yml
+├─ go.mod / .go-version
+├─ AGENTS.md
+├─ README.md
+├─ PLAN.md
+├─ .pre-commit-config.yaml
+├─ .github/workflows/go.yml
+├─ scripts/check/project.py
+└─ docs/
+   ├─ architecture.md / development.md
+   ├─ adr/ / knowledge/
+   ├─ project-environment/
+   ├─ fault-experiments/
+   ├─ load-tests/
+   ├─ data-simulation/
+   └─ traffic-recording/
 ```
 
-目录随对应代码建立。现有工程与构建测试为 frontend/tests/project-check.test.mjs，后续随测试入口调整至 frontend/tests/integration/。
+## 后端包结构
 
-## 快速开始
+以下目录随实际功能建立。
 
-Go 工具链基线见 .go-version。前端使用 Node 24.22.3 和 frontend/package.json 声明的 Yarn。进入 frontend 后执行 corepack yarn install --immutable 安装依赖，执行 corepack yarn dev 启动开发服务。
+```text
+cmd/platform/             # HTTP 服务启动、配置加载与依赖装配
+internal/config/          # 运行配置、工具路径、执行预算
+internal/httpapi/         # 路由、请求校验、返回和错误合同
+internal/catalog/         # 项目、环境、目标、能力和场景目录
+internal/experiment/      # 运行状态、停止、证据、资源账本与清理
+internal/executor/        # 工具进程生命周期与工具 API
+internal/adapter/         # 项目专属测试入口及证据回执
+internal/loadtest/        # 压测负载、阈值和结果
+internal/simulation/      # 样本、写入批次、对账和处置
+internal/recording/       # 录制、样本治理、隔离回放及导出
+docs/api/                # OpenAPI 合同
+tests/integration/       # API、执行器和适配器联合测试
+tests/acceptance/        # 隔离环境实际验收
+```
 
-工具链、本机缓存、检查命令与提交规范见 docs/development.md。后续实施见 PLAN.md，包依赖和部署设计见 docs/architecture.md。
+## 开发与检查
 
-Ansible 部署、环境 inventory 和执行器安装由 yxqdlkaf-platform-infra 承接。Harness 原有 40 条场景是首版故障实验的完整验收范围。
+Go 版本见 [工具链基线](.go-version)。在仓库根目录执行 `uv run --no-project python scripts/check/project.py go`。Go 业务包落地后，该入口运行格式检查、`go vet`、构建和测试，当前会报告没有项目包可检查。
+
+- [主计划与验收顺序](PLAN.md)
+- [后端架构与执行器边界](docs/architecture.md)
+- [开发与质量门禁](docs/development.md)
