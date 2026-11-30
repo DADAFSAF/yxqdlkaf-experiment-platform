@@ -1,6 +1,6 @@
 # HTTP 固定 503 本地联调
 
-该场景使用平台随进程启动的 HTTP 夹具。由 Go 探针对同一个 `GET /probe` 请求取证，预期依次为 200、503、200。API 和夹具均监听本机 IPv4 回环地址。夹具端口由系统分配，实验请求只接受内置目标 `local-http-fixture`。控制台原型仍使用模拟数据。
+该场景使用平台随进程启动的 HTTP 夹具。由 Go 探针对同一个 `GET /probe` 请求取证，预期依次为 200、503、200。API 和夹具均监听本机 IPv4 回环地址。夹具端口由系统分配，实验请求只接受内置目标 `local-http-fixture`。正式控制台已提供本地联调入口，离线控制台原型继续使用模拟数据。
 
 ## 启动
 
@@ -37,6 +37,6 @@ go run ./cmd/platform -port 8095 -data-dir ./platform-data
 
 运行与规则意图会先写入记录，随后才能启用规则。进程异常退出时，旧夹具随进程消失。下一次启动会通过新夹具探测恢复并对账，未完成的运行标记为 `interrupted`，已经完成的历史继续可查。
 
-项目环境通用登记、控制台接线、项目级身份隔离和外部执行器属于后续联调步骤。
+从浏览器发起见[控制台本地联调](https://github.com/DADAFSAF/yxqdlkaf-platform-console/blob/main/doc/experiment/local-http-503.md)。项目环境通用登记、项目级身份隔离和外部执行器属于后续联调步骤。
 
 [HTTP 接口合同](../api/fault-http503.openapi.yaml)
