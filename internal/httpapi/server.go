@@ -25,6 +25,7 @@ func Handler(service *experiment.Service, token string) http.Handler {
 			Status string `json:"status"`
 		}{Status: "ok"})
 	})
+	// 部署后的只读就绪检查使用此入口。
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
 		probe := service.Readiness(r.Context())
 		status := http.StatusOK
