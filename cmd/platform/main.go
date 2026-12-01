@@ -70,6 +70,7 @@ func run(ctx context.Context, port int, dataDir, token string) error {
 	case serveErr = <-serving:
 	case <-ctx.Done():
 	}
+	// Allow cleanup to finish after the signal context has been canceled.
 	shutdown, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 	serviceErr := service.Close(shutdown)
