@@ -38,6 +38,7 @@ func main() {
 	}
 }
 
+// 故障实验 API 仅监听本机回环地址。
 func run(ctx context.Context, port int, dataDir, token string) error {
 	listener, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 	if err != nil {
