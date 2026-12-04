@@ -1,5 +1,7 @@
 # 实验平台 Go 后端
 
+文档分类见[文档索引](docs/README.md)。
+
 面向 Java Web、离线数仓、实时数仓和 MCP/Harness/Agent，提供项目环境与目标管理、故障实验、全链路压测、仿真造数、流量录制与回放。统一控制台通过实验平台 HTTP API 接入。Go 负责目标与权限校验、运行编排、证据和清理，并通过执行器或项目适配器调用底层 CLI、工具 API 或项目测试入口。Infra 负责部署、环境准备和工具版本。
 
 交互原型及其测试由 [统一工程控制台](https://github.com/DADAFSAF/yxqdlkaf-platform-console) 维护。本仓库已实现本地隔离 HTTP 固定 503 实验，提供发起、查询、停止和复跑。运行记录及恢复证据保存在本地数据目录。
@@ -54,6 +56,6 @@ tests/acceptance/        # 隔离环境实际验收
 Go 版本见 [工具链基线](.go-version)。在仓库根目录执行 `uv run --no-project python scripts/check/project.py go`。该入口运行格式检查、`go vet`、构建和测试。
 
 - [HTTP 503 本地联调](docs/fault-experiments/local-http-503.md)
-- [主计划与验收顺序](PLAN.md)
+- [主计划与验收顺序](docs/planning/PLAN.md)
 - [后端架构与执行器边界](docs/architecture.md)
 - [开发与质量门禁](docs/development.md)
