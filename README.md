@@ -59,3 +59,7 @@ Go 版本见 [工具链基线](.go-version)。在仓库根目录执行 `uv run -
 - [主计划与验收顺序](docs/planning/PLAN.md)
 - [后端架构与执行器边界](docs/architecture.md)
 - [开发与质量门禁](docs/development.md)
+
+### Markdown 快推
+
+安装本仓推送钩子：`uv run --no-project python -m scripts.install_git_hooks`。纯 Markdown 快进推送逐提交检查范围、差异、编码、文件大小、冲突和私钥标记，无需 WSL。混合改动或范围无法确认时执行本仓完整检查。
