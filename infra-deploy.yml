@@ -1,0 +1,4 @@
+schema_version: infra-deployment/1
+project_id: yxqdlkaf-experiment-platform
+adapter: systemd_binary
+language: go
