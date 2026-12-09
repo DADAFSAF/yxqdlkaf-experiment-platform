@@ -22,10 +22,8 @@ Go 使用根目录单一 Go Modules 模块。工具链版本见 [.go-version](..
 
 ## 固定二进制与 Infra 页面发布
 
-后端发布目标由 Infra 的部署项目目录登记，编排控制节点由对应环境 inventory 登记。检查通过并提交后，运行 `uv run --no-project python scripts/package_release.py --arch amd64`（aarch64 主机用 arm64），从干净 Git 提交产出 artifacts/release/experiment-<SHA>-linux-<arch> 与同名 .json 清单。构建设置 GOOS=linux、CGO_ENABLED=0、只读模块与 trimpath；相同版本只校验复用，不覆盖已有字节。构建和声明归本仓，Infra 不从源码目录现场编译。
+页面从 Infra 已纳管机器中选择部署目标。Infra 从本仓固定提交读取 `infra-deploy.yml`，使用已核验的固定制品，缺少时调用 `scripts/package_release.py --arch amd64`（aarch64 用 arm64）。项目声明制品来源键、架构、启动参数与就绪端点，Infra 按同一份声明派生账号、安装目录及 systemd 单元。项目接入和首次安装沿用同一入口。
 
-将二进制与清单交付登记的 Infra 控制节点受控位置后，按统一 release-manifest/1 填写 /etc/platform-automation/experiment-platform/release.json（root 所有、不可被组/其他用户写）：project=experiment-platform、target_host 为 Infra 项目登记的目标别名、user=svc_experiment、artifact 为控制节点二进制绝对路径、sha256 为真实摘要、manifest 为同名清单对象；arguments 为 ["--port","8095","--data-dir","/var/lib/platform-experiment-platform"]，health_url=http://127.0.0.1:8095/readyz，ca_path=/etc/ssl/certs/ca-certificates.crt，configuration_ref=/etc/platform-automation/experiment-platform/runtime.env，schema_version=1。
-
-由操作者先在登记的目标机准备上述 runtime.env，提供已有 EXPERIMENT_PLATFORM_TOKEN，root 所有且权限 0600；不提交真实 token。Infra 创建 svc_experiment 非登录系统账号，通过通用 systemd role 管理版本、current 链接、状态目录、就绪、回执与兼容恢复。页面选择 Experiment 后端组即可预检和发布，混组或改传主机会被拒绝。
+手工验证制品时可运行 `uv run --no-project python scripts/package_release.py --arch amd64`。构建从干净 Git 提交产出 Linux 静态二进制及 JSON 清单，同一版本复用已校验的输出。
 
 /healthz 保持原响应；/readyz 返回 status=ready，目标夹具不可用时返回 503。主动实验注入的 HTTP503 不导致平台自身失去就绪。默认仍只监听 loopback，业务页面跨主机访问与 Harness profile 接入另外验证，本发布登记不等价于已部署或已代理。

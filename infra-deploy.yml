@@ -2,3 +2,11 @@ schema_version: infra-deployment/1
 project_id: yxqdlkaf-experiment-platform
 adapter: systemd_binary
 language: go
+runtime:
+  source_key: experiment
+  architecture: amd64
+  readiness_port: 8095
+  readiness_path: /readyz
+  arguments:
+    - --data-dir
+    - /var/lib/platform-yxqdlkaf-experiment-platform
