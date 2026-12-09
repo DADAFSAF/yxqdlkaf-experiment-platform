@@ -26,8 +26,12 @@ func main() {
 	dataDir := flag.String("data-dir", "./platform-data", "data directory for this service instance")
 	flag.Parse()
 	token := os.Getenv("EXPERIMENT_PLATFORM_TOKEN")
-	if len(token) < 32 || strings.ContainsAny(token, " \t\n\r") || *port < 1 || *port > 65535 || strings.TrimSpace(*dataDir) == "" {
-		slog.Error("set EXPERIMENT_PLATFORM_TOKEN to at least 32 non-whitespace characters and provide a valid port and data directory")
+	if token != "" && (len(token) < 32 || strings.ContainsAny(token, " \t\n\r")) {
+		slog.Error("EXPERIMENT_PLATFORM_TOKEN must contain at least 32 non-whitespace characters when configured")
+		os.Exit(2)
+	}
+	if *port < 1 || *port > 65535 || strings.TrimSpace(*dataDir) == "" {
+		slog.Error("provide a valid port and data directory")
 		os.Exit(2)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

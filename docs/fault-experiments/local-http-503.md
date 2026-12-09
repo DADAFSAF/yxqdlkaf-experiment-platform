@@ -13,6 +13,8 @@ go run ./cmd/platform -port 8095 -data-dir ./platform-data
 
 用同一个令牌在 API 客户端设置 `Authorization: Bearer <token>`。本地开发采用一个服务实例独占一个数据目录。运行记录位于 `<data-dir>/runs/`。初次请求前可通过 `GET /healthz` 检查 API 进程。
 
+只验收部署和就绪时，可以省略令牌。`/healthz` 和 `/readyz` 仍可用，实验接口返回 HTTP 401，直到服务配置令牌并重启。
+
 ## 请求
 
 | 方法和路径 | 行为 |
