@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -25,6 +26,9 @@ def git(*arguments: str) -> str:
 def build(architecture: str) -> Path:
     if architecture not in {"amd64", "arm64"}:
         raise ValueError("release_architecture_invalid")
+    project_id = os.environ.get("INFRA_RELEASE_PROJECT_ID", "experiment-platform")
+    if not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", project_id):
+        raise ValueError("release_project_id_invalid")
     executable = shutil.which("go")
     if executable is None:
         raise ValueError("go_toolchain_required")
@@ -34,11 +38,14 @@ def build(architecture: str) -> Path:
     output = ROOT / "artifacts" / "release"
     output.mkdir(parents=True, exist_ok=True)
     target = output / f"experiment-{revision}-linux-{architecture}"
+    if project_id != "experiment-platform":
+        target = output / f"{project_id}-{revision}-linux-{architecture}"
     manifest_path = target.with_suffix(".json")
     if target.exists():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         if (
-            manifest["sources"] != {"experiment": revision}
+            manifest["project"] != project_id
+            or manifest["sources"] != {"experiment": revision}
             or manifest["sha256"] != hashlib.sha256(target.read_bytes()).hexdigest()
         ):
             raise ValueError("existing_release_invalid")
@@ -71,7 +78,7 @@ def build(architecture: str) -> Path:
             raise ValueError("release_source_changed")
         manifest = {
             "schema_version": "release-manifest/1",
-            "project": "experiment-platform",
+            "project": project_id,
             "deployment_type": "systemd_binary",
             "sources": {"experiment": revision},
             "built_at": datetime.now(UTC).isoformat(),

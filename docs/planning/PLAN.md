@@ -4,7 +4,7 @@
 
 代码目录、包依赖和构建分工见 docs/architecture.md。
 
-平台职责、投入边界和 MCP 接入时机见 [稳定性实验平台 ADR](docs/adr/001-experiment-platform-scope.md)。
+平台职责、投入边界和 MCP 接入时机见 [稳定性实验平台 ADR](../adr/001-experiment-platform-scope.md)。
 
 ## 控制台业务入口
 
@@ -77,7 +77,7 @@ AI 网关或其依赖可在后续登记为隔离测试目标。AI 网关与 AI-R
 
 ### 1. 项目环境
 
-项目下拉覆盖 Java Web、离线数仓、实时数仓和 MCP/Harness/Agent。首条真实联调使用平台自有隔离 HTTP 夹具。Infra 提供环境和资源引用，实验平台负责目标登记与允许能力，Go 负责就绪检查。四项目的代表分类入口和实施注意事项见[项目环境设计](docs/project-environment/design.md)。
+项目下拉覆盖 Java Web、离线数仓、实时数仓和 MCP/Harness/Agent。首条真实联调使用平台自有隔离 HTTP 夹具。Infra 提供环境和资源引用，实验平台负责目标登记与允许能力，Go 负责就绪检查。四项目的代表分类入口和实施注意事项见[项目环境设计](../project-environment/design.md)。
 
 #### 1.1 确认目标登记与运行契约
 
@@ -146,11 +146,11 @@ Go 接通后实际通过 PE-01 至 PE-07，项目环境才可标记为已联调�
 
 ### 2. 故障实验
 
-Java Web、离线数仓、实时数仓、运维及 AI 的代表场景、自动断言与优先联调条件见[跨项目故障实验场景目录](docs/fault-experiments/scenarios.md)。该目录与 Harness 原有 40 条分别统计。
+Java Web、离线数仓、实时数仓、运维及 AI 的代表场景、自动断言与优先联调条件见[跨项目故障实验场景目录](../fault-experiments/scenarios.md)。该目录与 Harness 原有 40 条分别统计。
 
-故障实验的[五个开源工具及接入时机](docs/fault-experiments/workflow.md#五个开源工具的选型与接入时机)统一维护在菜单文档中。
+故障实验的[五个开源工具及接入时机](../fault-experiments/workflow.md#五个开源工具的选型与接入时机)统一维护在菜单文档中。
 
-项目环境与故障实验共用[场景目录中的故障分类和执行入口](docs/fault-experiments/scenarios.md#故障分类与执行工具)。登记按项目、故障分类和执行入口联动。后续按目标能力匹配模板，再由 Go 解析执行入口。
+项目环境与故障实验共用[场景目录中的故障分类和执行入口](../fault-experiments/scenarios.md#故障分类与执行工具)。登记按项目、故障分类和执行入口联动。后续按目标能力匹配模板，再由 Go 解析执行入口。
 
 四类实验共用目标目录、运行编号、状态查询、停止与清理合同。执行参数和验收指标按场景定义。
 
@@ -163,7 +163,7 @@ Java Web、离线数仓、实时数仓、运维及 AI 的代表场景、自动�
 
 Infra 安装指定版本的 [Toxiproxy](https://github.com/Shopify/toxiproxy)。Go 按需启动服务，通过控制 API 管理本次规则，CLI 用于隔离环境人工验证。场景参数先逐项定义和校验，通用动态表单随实际需求评估。
 
-已选工具随场景条件逐步接入。WireMock 用于需要复杂匹配的 HTTP 替身，ChaosBlade 用于主机级故障，Chaos Mesh 用于 Kubernetes 故障。首批 HTTP 503 由平台自有 Go 测试替身执行，调用顺序见 [HTTP 503 故障实验时序](docs/fault-experiments/workflow.md#http-503-故障实验时序)。
+已选工具随场景条件逐步接入。WireMock 用于需要复杂匹配的 HTTP 替身，ChaosBlade 用于主机级故障，Chaos Mesh 用于 Kubernetes 故障。首批 HTTP 503 由平台自有 Go 测试替身执行，调用顺序见 [HTTP 503 故障实验时序](../fault-experiments/workflow.md#http-503-故障实验时序)。
 
 故障实验复用项目环境目标和能力查询。首个联调用平台自有隔离 HTTP 目标。
 
@@ -183,9 +183,9 @@ Infra 安装指定版本的 [Toxiproxy](https://github.com/Shopify/toxiproxy)。
 
 ### 3. 全链路压测
 
-先确认[四项目全链路压测场景清单](docs/load-tests/scenarios.md)。该文档维护各项目的负载、验收依据及统一的隔离、基线和中止条件。用户确认场景后依次开展开源工具调研、分类与工具映射、接口联调。每一步完成并确认后再进入下一步。
+先确认[四项目全链路压测场景清单](../load-tests/scenarios.md)。该文档维护各项目的负载、验收依据及统一的隔离、基线和中止条件。用户确认场景后依次开展开源工具调研、分类与工具映射、接口联调。每一步完成并确认后再进入下一步。
 
-第 2 步候选工具、原生入口及发压端取证要求见[全链路压测工具选型](docs/load-tests/tool-selection.md)。选型经用户确认后再做分类映射。
+第 2 步候选工具、原生入口及发压端取证要求见[全链路压测工具选型](../load-tests/tool-selection.md)。选型经用户确认后再做分类映射。
 
 后端按场景目录关联压测分类和主工具，核验影子目标资格，接受负载与阈值配置，分别报告预检、执行、阈值、隔离和回收结果。Go、k6 和数仓原生入口分别验收。
 
@@ -193,7 +193,7 @@ Infra 安装指定版本的 [Toxiproxy](https://github.com/Shopify/toxiproxy)。
 
 **结果判定。** 分别记录工具运行、阈值结论和隔离结论。保留 k6 退出码及指标证据。阈值不通过时即使 k6 返回非零退出码，也按阈值未通过展示，执行器无法启动或结果缺失另行报告。清理只处理本次任务拥有的资源。
 
-HTTP 压测由 k6 驱动，离线与实时分类使用[分类映射中的主工具和原生入口](docs/load-tests/scenarios.md#压测分类与主开源工具)。选定目标和场景后配置对应的负载及阈值。Vegeta 保留为固定速率 HTTP 测试备选。资源占用以 VMware 同负载实测为准。
+HTTP 压测由 k6 驱动，离线与实时分类使用[分类映射中的主工具和原生入口](../load-tests/scenarios.md#压测分类与主开源工具)。选定目标和场景后配置对应的负载及阈值。Vegeta 保留为固定速率 HTTP 测试备选。资源占用以 VMware 同负载实测为准。
 
 先画影子目标选择、流量与阈值配置、发压指标、停止原因及资源回收。
 
@@ -206,11 +206,11 @@ HTTP 压测由 k6 驱动，离线与实时分类使用[分类映射中的主工�
 
 ### 4. 仿真造数
 
-第 1 步先确认[四项目仿真造数场景清单](docs/data-simulation/scenarios.md)，逐条核对输入、写入入口、对账证据和批次处置。确认后依次开展开源工具调研、场景与工具映射、接口联调。每一步由用户确认后再进入下一步。
+第 1 步先确认[四项目仿真造数场景清单](../data-simulation/scenarios.md)，逐条核对输入、写入入口、对账证据和批次处置。确认后依次开展开源工具调研、场景与工具映射、接口联调。每一步由用户确认后再进入下一步。
 
-第 2 步开源候选、公开采用证据及接入成本见[仿真造数工具调研](docs/data-simulation/tool-selection.md)。确认候选后再做分类映射。
+第 2 步开源候选、公开采用证据及接入成本见[仿真造数工具调研](../data-simulation/tool-selection.md)。确认候选后再做分类映射。
 
-第 3 步在[场景目录](docs/data-simulation/scenarios.md#造数分类与主开源项目)登记每个场景的造数分类和该分类的主开源项目。分类映射经用户确认后用于接口实现。
+第 3 步在[场景目录](../data-simulation/scenarios.md#造数分类与主开源项目)登记每个场景的造数分类和该分类的主开源项目。分类映射经用户确认后用于接口实现。
 
 造数接入核验写入隔离和默认处置策略，记录固定样本、异常变体、写入回执及下游差异。同批续跑和处置随实际写入链路验收。
 
@@ -231,11 +231,11 @@ Web 由 k6 驱动项目业务脚本。离线样本文件由 PyArrow 读写。实
 
 ### 5. 流量录制与回放
 
-第 1 步先确认[四项目流量录制与隔离回放场景](docs/traffic-recording/scenarios.md)，核对每条的录制对象、回放目标与验收证据。确认后依次开展开源工具调研、分类与工具映射、接口联调。每一步由用户确认后再进入下一步。
+第 1 步先确认[四项目流量录制与隔离回放场景](../traffic-recording/scenarios.md)，核对每条的录制对象、回放目标与验收证据。确认后依次开展开源工具调研、分类与工具映射、接口联调。每一步由用户确认后再进入下一步。
 
-第 2 步选定的 7 个开源项目、企业公开实践与 55 条覆盖核对见[流量录制与回放工具选型](docs/traffic-recording/scenarios.md#开源工具选型)。
+第 2 步选定的 7 个开源项目、企业公开实践与 55 条覆盖核对见[流量录制与回放工具选型](../traffic-recording/scenarios.md#开源工具选型)。
 
-第 3 步在[流量录制与回放分类](docs/traffic-recording/scenarios.md#流量录制与回放分类)登记 55 条场景所属分类及各分类绑定的主开源项目。在接口中返回已确认的分类与工具绑定。
+第 3 步在[流量录制与回放分类](../traffic-recording/scenarios.md#流量录制与回放分类)登记 55 条场景所属分类及各分类绑定的主开源项目。在接口中返回已确认的分类与工具绑定。
 
 **代理边界。** 首批只将获准的隔离 HTTP 测试流量引入 mitmdump。启动前校验目标、时长和体积预算。验收触及上限、主动停止或代理异常时的退出结果，并核对其他入口的流量不受影响。
 
@@ -271,6 +271,6 @@ Go 测试跟随业务包建立。单元测试默认可离线复跑。跨组件�
 
 ## 参考资料
 
-- [Harness 40 条场景清单](../yxqdlkaf-agent-harness/docs/agent-fault-scenarios.md)
-- [前期公共接口和实施设计](../yxqdlkaf-agent-harness/docs/fault-experiment-platform.md)
+- [Harness 40 条场景清单](../../../yxqdlkaf-agent-harness/docs/agent-fault-scenarios.md)
+- [前期公共接口和实施设计](../../../yxqdlkaf-agent-harness/docs/fault-experiment-platform.md)
 - 桌面附件《Java+大数据+运维+AI 复合型架构师终极验收项目（三套课程合体落地终版）》第三至第五节，提供压测、造数、录流、PR 环境与电商数据链路的需求背景。

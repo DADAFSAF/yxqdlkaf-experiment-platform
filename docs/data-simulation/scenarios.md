@@ -1,6 +1,6 @@
 # 跨项目仿真造数场景目录
 
-按 Java Web、离线数仓、实时数仓、Agent–MCP–Harness 组织。已具备分类与工具映射。实施顺序见[主计划](../../PLAN.md#4-仿真造数)，工具选择依据见[仿真造数工具调研](tool-selection.md)。
+按 Java Web、离线数仓、实时数仓、Agent–MCP–Harness 组织。已具备分类与工具映射。实施顺序见[主计划](../planning/PLAN.md#4-仿真造数)，工具选择依据见[仿真造数工具调研](tool-selection.md)。
 
 ## 造数分类与主开源项目
 
