@@ -1,0 +1,59 @@
+{
+  "name": "普通下单依赖与支付库存调用顺序",
+  "project_id": "tlmall",
+  "budget_ms": 300000,
+  "model_budget": {
+    "limit": 8,
+    "pairs": [
+      {
+        "task": {
+          "id": "order-dependencies",
+          "version": "v1"
+        },
+        "repeat": 1,
+        "a": "base",
+        "b": "guided"
+      }
+    ]
+  },
+  "steps": [
+    {
+      "id": "base",
+      "capability": {
+        "id": "agent.harness.task",
+        "version": "v1"
+      },
+      "target": "order-reader",
+      "parameters": {
+        "timeoutSeconds": 120,
+        "input": {
+          "task": "只读分析普通下单。先给入口映射（HTTP方法.路径各段），再按执行顺序列出以下无序清单中的调用（会员地址查询、库存操作、购物车查询、订单明细批量 ID 请求），最后单列支付成功路径的库存操作。输出 calls 数组，每项格式为 文件代号（控制器 C，服务实现 S）.所在方法.L行号.HTTP方法或调用方法，采用源码行号，从 1 开始。",
+          "context": "仅根据当前仓库源码回答。",
+          "source_version": "cba1102974a12d92c61b2431eac552820e4dede326bdca5e81b85ef6b5bf8e3a"
+        }
+      }
+    },
+    {
+      "id": "guided",
+      "capability": {
+        "id": "agent.harness.task",
+        "version": "v1"
+      },
+      "target": "order-reader",
+      "parameters": {
+        "timeoutSeconds": 120,
+        "input": {
+          "task": "只读分析普通下单。先给入口映射（HTTP方法.路径各段），再按执行顺序列出以下无序清单中的调用（会员地址查询、库存操作、购物车查询、订单明细批量 ID 请求），最后单列支付成功路径的库存操作。输出 calls 数组，每项格式为 文件代号（控制器 C，服务实现 S）.所在方法.L行号.HTTP方法或调用方法，采用源码行号，从 1 开始。",
+          "context": "从订单模块当前版本的 controller 追到 service/impl，忽略注释和历史模块。入口引用方法映射所在行，调用引用调用表达式起始行。",
+          "source_version": "cba1102974a12d92c61b2431eac552820e4dede326bdca5e81b85ef6b5bf8e3a"
+        }
+      },
+      "dependencies": [
+        {
+          "step": "base",
+          "gate": "after_terminal"
+        }
+      ]
+    }
+  ]
+}

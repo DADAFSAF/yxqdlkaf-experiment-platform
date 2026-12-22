@@ -1,0 +1,14 @@
+{
+  "version": "exact-sequence-v1",
+  "schema": "order-calls/1",
+  "field": "calls",
+  "source_field": "owner",
+  "required": [
+    "C.generateOrder.L53.POST.order.generateOrder",
+    "S.generateOrder.L170.listSelectedPromotion",
+    "S.generateOrder.L174.getSegmentIdList",
+    "S.generateOrder.L213.lockStock",
+    "S.generateOrder.L260.getItem",
+    "S.paySuccess.L323.reduceStock"
+  ]
+}

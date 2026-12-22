@@ -7,6 +7,7 @@ on:
       - go.sum
       - .go-version
       - scripts/check/**
+      - catalog/**
       - .github/workflows/go.yml
   push:
     paths:
@@ -15,16 +16,37 @@ on:
       - go.sum
       - .go-version
       - scripts/check/**
+      - catalog/**
       - .github/workflows/go.yml
 permissions:
   contents: read
 jobs:
   checks:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: v3check
+          POSTGRES_DB: proving_ground_test
+          POSTGRES_PASSWORD: ephemeral_ci
+        ports:
+          - 5432
+        options: >-
+          --health-cmd "pg_isready -U v3check -d proving_ground_test"
+          --health-interval 3s --health-timeout 3s --health-retries 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: .go-version
           cache: false
+      - name: Select the PostgreSQL 17 tools for recovery tests
+        run: |
+          if [ -x /usr/lib/postgresql/17/bin/pg_dump ]; then
+            echo "/usr/lib/postgresql/17/bin" >> "$GITHUB_PATH"
+          fi
       - run: python3 scripts/check/project.py go
+        env:
+          PG_V3_TEST_DATABASE_URL: postgres://v3check:ephemeral_ci@127.0.0.1:${{ job.services.postgres.ports[5432] }}/proving_ground_test?sslmode=disable
+          PG_V3_RESTORE_TEST_DATABASE_URL: postgres://v3check:ephemeral_ci@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres?sslmode=disable

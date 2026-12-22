@@ -1,6 +1,6 @@
 # 实验平台开发约定
 
-平台范围、技术栈和实施顺序以根目录 PLAN.md 为准。项目仓库负责维护依赖版本、正式检查命令和 CI。
+平台范围、技术栈和实施顺序以 [V3 施工手册](docs/planning/proving-ground-v3-implementation.md) 为准。项目仓库负责维护依赖版本、正式检查命令和 CI。
 
 ## 错误知识库
 
@@ -14,12 +14,12 @@
 - 涉及跨阶段交付链路设计或故障时，分别按适用范围使用 `workflow-design-closure` 或 `pipeline-failure-recovery`。
 
 - 以用户指定的变更范围为准。检查已暂存改动时，注明命令实际运行在暂存版本还是当前工作树。
-- 执行 docs/development.md 中的 Go 检查入口。单项失败后继续其他可独立执行的检查。
+- 执行 [V3 手册的开发与质量门禁](docs/planning/proving-ground-v3-implementation.md#v3-engineering) 中的 Go 检查入口。单项失败后继续其他可独立执行的检查。
 - 一次性汇总已发现的问题。写明适用的通用条款编号、项目约定场景、实际命令与结果，并区分行为通过、失败和未验证。缺少功能、测试或运行环境时，记录原因。
 
 ## Go 改动与提交说明
 
-- 修改或评审 Go 代码前读取 go-project-check。Go 工程检查按 docs/development.md 的入口运行。
+- 修改或评审 Go 代码前读取 go-project-check。Go 工程检查按 [V3 手册的开发与质量门禁](docs/planning/proving-ground-v3-implementation.md#v3-engineering) 的入口运行。
 - 准备或检查提交说明时使用 git-commit-purpose。按实际暂存差异写具体标题，正文写目的、变更、验证和边界。
 - 用户明确要求 Codex 提交且包含 Codex 实质改动时，保留用户 Git 作者与提交者配置，并按会话约定追加一次 Codex 协作者尾注。
 
@@ -38,7 +38,7 @@
 
 ### 验证与变更纪律
 
-- 正式本地检查：`uv run --no-project python scripts/check/project.py go`，见 docs/development.md；该入口执行格式、vet、build、test。当前提交 hook 仅 Go 格式检查，不能冒充完整验收。
+- 正式本地检查：`uv run --no-project python scripts/check/project.py go`，见 [V3 手册的开发与质量门禁](docs/planning/proving-ground-v3-implementation.md#v3-engineering)；该入口执行格式、vet、build、test。当前提交 hook 仅 Go 格式检查，不能冒充完整验收。
 - 改打包声明/依赖时验证真实构建与消费者；改 API/SDK 时验证请求响应、兼容与反例；改部署时验证制品身份、恢复边界和回执。仅格式通过不能替代这些检查，缺环境时明确写未验证，不改成通过。
 - 先使用现有 hook、正式检查入口和 CI；本地 hook 可被绕过，CI 是否自动触发、是否为分支必需检查分别核实。缺少远程强制门禁时不得宣称已防止绕过，也不擅自启用付费资源或修改仓库保护。
 - 规则变更先修改权威文档，列出受影响的生产者/消费者、兼容性、迁移与验证，再同步本仓引用和门禁；不能用局部 AGENTS.md、放宽检查或跳过失败悄悄覆盖跨仓合同。权威文档不可用时，先记录具体缺项，暂停依赖该合同的变更，继续不依赖它的工作。

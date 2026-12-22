@@ -1,0 +1,10 @@
+[
+  {
+    "path": "tulingmall-order/tulingmall-order-curr/src/main/java/com/tuling/tulingmall/ordercurr/controller/OmsPortalOrderController.java",
+    "sha256": "c1b0adbd3e8ef0894b5eebe1314ac1936b23a3ac667c72de78bb0d34c1879c6f"
+  },
+  {
+    "path": "tulingmall-order/tulingmall-order-curr/src/main/java/com/tuling/tulingmall/ordercurr/service/impl/OmsPortalOrderServiceImpl.java",
+    "sha256": "514087fd883f753fb7cb5ff7f252feaf62d411d5f4191e6875b5d312060fcb52"
+  }
+]

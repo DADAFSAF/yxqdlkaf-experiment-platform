@@ -1,0 +1,27 @@
+name: V3 manual checks
+on:
+  pull_request:
+    paths:
+      - docs/planning/proving-ground-v3-implementation.md
+      - scripts/check/doc_anchors.py
+      - scripts/package_release.py
+      - infra-deploy.yml
+      - tests/test_v3_checks.py
+      - .github/workflows/v3-manual.yml
+  push:
+    paths:
+      - docs/planning/proving-ground-v3-implementation.md
+      - scripts/check/doc_anchors.py
+      - scripts/package_release.py
+      - infra-deploy.yml
+      - tests/test_v3_checks.py
+      - .github/workflows/v3-manual.yml
+permissions:
+  contents: read
+jobs:
+  anchors:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/check/doc_anchors.py
+      - run: python3 -m unittest discover -s tests -p test_v3_checks.py
