@@ -1,0 +1,17 @@
+kind: Capability
+metadata:
+  id: traffic.http.record
+  version: v1
+  name: HTTP 流量录制
+  category: traffic
+  tags: [http, 录制]
+spec:
+  adapter: http-traffic-record
+  defaultProvider: {id: mitmdump, version: v1}
+  targetKind: http-endpoint
+  parameters:
+    durationSeconds: {type: integer, minimum: 1, maximum: 300, default: 300, unit: s}
+  inputs: []
+  outputs:
+    - {name: capture, type: http-capture, version: v1}
+  requiredActions: [start, stop]

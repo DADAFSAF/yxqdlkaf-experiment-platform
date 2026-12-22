@@ -1,0 +1,19 @@
+kind: Capability
+metadata:
+  id: data.compare
+  version: v1
+  name: JSONL 数据对比
+  category: compare
+  tags: [duckdb, 对账]
+spec:
+  adapter: dataset-comparison
+  defaultProvider: {id: duckdb-comparison, version: v1}
+  targetKind: comparison-workspace
+  parameters:
+    mapping: {type: object}
+  inputs:
+    - {name: left, type: comparison-jsonl, version: v1}
+    - {name: right, type: comparison-jsonl, version: v1}
+  outputs:
+    - {name: result, type: data-comparison-result, version: v1}
+  requiredActions: [start, inspect, stop, collect]

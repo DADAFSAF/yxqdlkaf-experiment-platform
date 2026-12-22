@@ -1,0 +1,32 @@
+kind: Capability
+metadata:
+  id: load.http
+  version: v1
+  name: HTTP 恒定到达率压测
+  description: 按实际目标请求发起数观测负载。已启用 k6 的 Linux 部署支持单步执行，带压干预组合仅支持预检。
+  category: load
+  tags: [http, k6, 到达率]
+spec:
+  adapter: http-load
+  defaultProvider: {id: k6, version: v1}
+  targetKind: http-endpoint
+  parameters:
+    iterationsPerSecond: {type: integer, required: true, minimum: 1, maximum: 2147483647, unit: iterations/s}
+    durationSeconds: {type: integer, required: true, minimum: 1, maximum: 2147483647, unit: s}
+    maxVUs: {type: integer, required: true, minimum: 1, maximum: 2147483647, unit: vus}
+    windowMs: {type: integer, required: true, minimum: 1, maximum: 2147483647, unit: ms}
+    stableMs: {type: integer, required: true, minimum: 1, maximum: 2147483647, unit: ms}
+    maxAgeMs: {type: integer, required: true, minimum: 1, maximum: 2147483647, unit: ms}
+    missingToleranceMs: {type: integer, required: true, minimum: 0, maximum: 2147483647, unit: ms}
+    minStartsPerSecond: {type: integer, required: true, minimum: 1, maximum: 2147483647, unit: requests/s}
+    maxDroppedPerWindow: {type: integer, required: true, minimum: 0, maximum: 2147483647, unit: iterations}
+    stopErrorBps: {type: integer, required: true, minimum: 1, maximum: 10000, unit: bps}
+    minSuccessBps: {type: integer, required: true, minimum: 1, maximum: 10000, unit: bps}
+    maxP95Ms: {type: integer, required: true, minimum: 1, maximum: 2147483647, unit: ms}
+    includeTimeouts: {type: boolean, required: true}
+  inputs:
+    - {name: sample, type: load-dataset, version: v1}
+  outputs:
+    - {name: load_observation, type: load-window, version: v1}
+    - {name: summary, type: load-summary, version: v1}
+  requiredActions: [start, inspect, stop, collect]

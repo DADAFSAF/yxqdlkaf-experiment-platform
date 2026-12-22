@@ -1,0 +1,17 @@
+kind: Capability
+metadata:
+  id: agent.harness.task
+  version: v1
+  name: Harness 任务验证
+  category: agent
+  tags: [harness, 对账]
+spec:
+  adapter: harness-check
+  defaultProvider: {id: harness-task, version: v1}
+  targetKind: harness-profile
+  parameters:
+    input: {type: object}
+    timeoutSeconds: {type: integer, minimum: 1, maximum: 300, default: 120, unit: s}
+  inputs: []
+  outputs: []
+  requiredActions: [start, inspect, stop]

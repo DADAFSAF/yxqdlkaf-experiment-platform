@@ -1,0 +1,8 @@
+kind: Provider
+metadata: {id: k6, version: v1}
+spec:
+  implementation: k6
+  supports:
+    - {capability: load.http, version: v1}
+  operations: [start, inspect, stop, collect]
+  executor: local-process

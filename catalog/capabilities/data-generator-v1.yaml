@@ -1,0 +1,18 @@
+kind: Capability
+metadata:
+  id: data.generate
+  version: v1
+  name: 生成 JSONL 数据集
+  category: simulation
+  tags: [造数, jsonl]
+spec:
+  adapter: project-jsonl-generator
+  defaultProvider: {id: project-jsonl-generator, version: v1}
+  targetKind: comparison-workspace
+  parameters:
+    rows: {type: integer, minimum: 1, maximum: 10000}
+    keyField: {type: string}
+  inputs: []
+  outputs:
+    - {name: dataset, type: comparison-jsonl, version: v1}
+  requiredActions: [start, inspect, stop, collect]

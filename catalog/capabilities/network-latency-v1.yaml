@@ -1,0 +1,19 @@
+kind: Capability
+metadata:
+  id: fault.network.latency
+  version: v1
+  name: 带压响应延迟
+  description: 预检负载稳定窗口、代理响应方向、延迟上限与撤销后的恢复时间。组合执行尚未开放。
+  category: fault
+  tags: [network, latency, toxiproxy]
+spec:
+  adapter: network-latency
+  defaultProvider: {id: toxiproxy, version: v1}
+  targetKind: proxy-route
+  parameters:
+    latencyMs: {type: integer, required: true, minimum: 1, maximum: 2147483647, unit: ms}
+    durationSeconds: {type: integer, required: true, minimum: 1, maximum: 2147483647, unit: s}
+    recoveryMs: {type: integer, required: true, minimum: 1, maximum: 2147483647, unit: ms}
+  inputs: []
+  outputs: []
+  requiredActions: [start, inspect, stop]

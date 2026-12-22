@@ -1,0 +1,8 @@
+kind: Provider
+metadata: {id: toxiproxy, version: v1}
+spec:
+  implementation: toxiproxy
+  supports:
+    - {capability: fault.network.latency, version: v1}
+  operations: [start, inspect, stop]
+  executor: proxy-http

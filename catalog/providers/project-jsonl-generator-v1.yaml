@@ -1,0 +1,8 @@
+kind: Provider
+metadata: {id: project-jsonl-generator, version: v1}
+spec:
+  implementation: project-jsonl-generator
+  supports:
+    - {capability: data.generate, version: v1}
+  operations: [start, inspect, stop, collect]
+  executor: local-process

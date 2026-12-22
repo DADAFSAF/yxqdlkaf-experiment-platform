@@ -1,0 +1,8 @@
+kind: Provider
+metadata: {id: mitmdump, version: v1}
+spec:
+  implementation: mitmdump
+  supports:
+    - {capability: traffic.http.record, version: v1}
+  operations: [start, inspect, stop, collect]
+  executor: local-process

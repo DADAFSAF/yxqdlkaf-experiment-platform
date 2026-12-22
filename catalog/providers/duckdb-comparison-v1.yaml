@@ -1,0 +1,8 @@
+kind: Provider
+metadata: {id: duckdb-comparison, version: v1}
+spec:
+  implementation: duckdb-comparison
+  supports:
+    - {capability: data.compare, version: v1}
+  operations: [start, inspect, stop, collect]
+  executor: local-process
