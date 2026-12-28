@@ -1,5 +1,9 @@
 # Build outputs
 /bin/
+# go build ./cmd/platform (keep any source directory visible)
+/platform
+/platform.exe
+!/platform/
 /build/
 /dist/
 
