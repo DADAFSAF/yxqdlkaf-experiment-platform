@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	harness "github.com/DADAFSAF/yxqdlkaf-agent-harness/clients/go"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/config"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
+	harness "github.com/DADAFSAF/yxqdlkaf-sdk/harness-sdk/go"
 )
 
 // HarnessHTTP owns the HTTP calls to one deployment-registered Harness service.

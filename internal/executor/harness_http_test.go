@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	harness "github.com/DADAFSAF/yxqdlkaf-agent-harness/clients/go"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/config"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
+	harness "github.com/DADAFSAF/yxqdlkaf-sdk/harness-sdk/go"
 )
 
 type harnessTestPermit struct{ deadline time.Time }

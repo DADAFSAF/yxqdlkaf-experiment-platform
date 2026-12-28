@@ -85,9 +85,9 @@ func rule(from string, fn *types.Func) string {
 			case "Do", "Get", "Post", "PostForm", "Head", "RoundTrip":
 				return "EXP-03"
 			}
-		case "github.com/DADAFSAF/yxqdlkaf-agent-harness/clients/go":
+		case "github.com/DADAFSAF/yxqdlkaf-sdk/harness-sdk/go":
 			switch name {
-			case "Submit", "Get", "Cancel", "NewClient":
+			case "Submit", "Get", "Cancel", "Wait", "New":
 				return "EXP-03"
 			}
 		case "net":

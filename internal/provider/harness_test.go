@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	harness "github.com/DADAFSAF/yxqdlkaf-agent-harness/clients/go"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
+	harness "github.com/DADAFSAF/yxqdlkaf-sdk/harness-sdk/go"
 )
 
 func TestHarnessCancelReceiptAndQueryKeepOriginalIdentity(t *testing.T) {
