@@ -14,10 +14,11 @@ func TestManualReviewScope(t *testing.T) {
 		OperationID: "op", Handle: "task", StartRecorded: true,
 		Executor: contract.Ref{ID: capability.HarnessExecutor, Version: "v1"},
 	}
-	run := contract.RecoveryRun{Status: "needs_review", TerminalIncomplete: true, Attempts: []contract.RecoveryAttempt{original}}
-	if knownHarnessRecovery(run) {
-		t.Fatal("automatic polling took over a manual review")
+	if reviewableAttempt(original, "op") {
+		t.Fatal("retired executor is read-only")
 	}
+	original.Executor.ID = capability.NativeExecutor
+	original.Reclaimed = true
 	if !reviewableAttempt(original, "op") || reviewableAttempt(original, "other") {
 		t.Fatal("review must inspect only the referenced operation")
 	}
@@ -29,7 +30,7 @@ func TestManualReviewScope(t *testing.T) {
 		{"no recorded start", func(a *contract.RecoveryAttempt) { a.StartRecorded = false }},
 		{"inconsistent delivery", func(a *contract.RecoveryAttempt) { a.NotDispatched = true }},
 		{"unsupported version", func(a *contract.RecoveryAttempt) { a.Executor.Version = "v2" }},
-		{"live native process", func(a *contract.RecoveryAttempt) { a.Executor.ID = capability.NativeExecutor }},
+		{"live native process", func(a *contract.RecoveryAttempt) { a.Reclaimed = false }},
 	} {
 		a := original
 		tc.change(&a)
@@ -45,8 +46,8 @@ type pairedReviewFixture struct {
 
 func (f *pairedReviewFixture) Find(context.Context, string) (planner.Snapshot, error) {
 	return planner.Snapshot{Execution: planner.Execution{Steps: []planner.ExecutionStep{
-		{ID: "record", Capability: contract.Ref{ID: capability.HTTPRecordID, Version: "v1"}},
-		{ID: "play", Capability: contract.Ref{ID: capability.HTTPReplayID, Version: "v1"}},
+		{ID: "record", Binding: recoveryTestBinding(), Capability: contract.Ref{ID: capability.HTTPRecordID, Version: "v1"}, AdapterContract: contract.Ref{ID: capability.HTTPRecordAdapter, Version: "v1"}},
+		{ID: "play", Binding: recoveryTestBinding(), Capability: contract.Ref{ID: capability.HTTPReplayID, Version: "v1"}, AdapterContract: contract.Ref{ID: capability.HTTPReplayAdapter, Version: "v1"}},
 	}}}, nil
 }
 
@@ -68,7 +69,7 @@ func TestManualReviewReleasesOnlySelectedOperation(t *testing.T) {
 	run := contract.RecoveryRun{RunID: "run", PlanID: "plan", Status: "needs_review", TerminalIncomplete: true}
 	for _, key := range []string{"record", "play"} {
 		run.Attempts = append(run.Attempts, contract.RecoveryAttempt{
-			RunID: "run", StepKey: key, AttemptID: "attempt-" + key, OperationID: "op-" + key,
+			OperationType: "start", Provider: recoveryTestBinding().ProviderImplementation, BindingDigest: "frozen", RunID: "run", StepKey: key, AttemptID: "attempt-" + key, OperationID: "op-" + key,
 			Handle: "handle-" + key, StartRecorded: true, Reclaimed: true,
 			Executor: contract.Ref{ID: capability.NativeExecutor, Version: "v1"},
 		})
@@ -105,7 +106,7 @@ func TestRecoveryRejectsContradictoryHandles(t *testing.T) {
 		{"missing handle", func(a *contract.RecoveryAttempt) { a.Handle = "" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			a := contract.RecoveryAttempt{RunID: "run", StepKey: "record", AttemptID: "attempt", OperationID: "op",
+			a := contract.RecoveryAttempt{OperationType: "start", Provider: recoveryTestBinding().ProviderImplementation, BindingDigest: "frozen", RunID: "run", StepKey: "record", AttemptID: "attempt", OperationID: "op",
 				Handle: "handle", StartRecorded: true, Reclaimed: true, Executor: contract.Ref{ID: capability.NativeExecutor, Version: "v1"}}
 			tc.change(&a)
 			store := &trafficRecoveryFixture{}
@@ -118,7 +119,7 @@ func TestRecoveryRejectsContradictoryHandles(t *testing.T) {
 				t.Fatalf("unverified operation escaped isolation: %v %+v", err, store)
 			}
 			run.Attempts[0].Executor.ID = capability.HarnessExecutor
-			if knownHarnessRecovery(run) || reviewableAttempt(run.Attempts[0], "op") {
+			if reviewableAttempt(run.Attempts[0], "op") {
 				t.Fatal("unverified remote task eligible for inspection")
 			}
 		})

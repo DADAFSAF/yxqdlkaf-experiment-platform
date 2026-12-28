@@ -1,7 +1,9 @@
 package runtime
 
 import (
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/persistence"
@@ -72,5 +74,44 @@ func TestPartialDatasetWaitsForTerminalEvidence(t *testing.T) {
 	step.Dependencies = nil
 	if _, _, blocked := trafficInputs(step, finished, nil); !blocked {
 		t.Fatal("partial result released without explicit terminal dependency")
+	}
+}
+
+func TestOutputFanoutIsRunScoped(t *testing.T) {
+	run := persistence.AcceptedRun{RunID: "new", Deadline: time.Now().Add(time.Minute)}
+	file := contract.Ref{ID: "immutable", Version: "7"}
+	producer := persistence.TrafficCompletion{RunID: "new", StepKey: "source", AttemptID: "attempt", Slot: "capture", Output: file}
+	plan := planner.Execution{}
+	for _, id := range []string{"a", "b"} {
+		plan.Steps = append(plan.Steps, planner.ExecutionStep{ID: id, BudgetMS: 1000, Inputs: map[string]scenario.Source{"sample": {Step: "source", Output: "capture"}}})
+	}
+	for _, change := range []func(*persistence.TrafficCompletion){
+		func(c *persistence.TrafficCompletion) { c.RunID = "old" },
+		func(c *persistence.TrafficCompletion) { c.StepKey = "other" },
+		func(c *persistence.TrafficCompletion) { c.AttemptID = "" },
+		nil,
+	} {
+		c := producer
+		if change != nil {
+			change(&c)
+		}
+		store := &windowStore{}
+		r := TrafficRuntime{Store: store}
+		windows := stepWindows{}
+		err := r.qualifySteps(t.Context(), run, plan, map[string]persistence.TrafficCompletion{"source": c}, windows, "a", newModelAllowance(plan), nil)
+		if change != nil {
+			if !errors.Is(err, persistence.ErrReceiptConflict) || len(store.writes) != 0 {
+				t.Fatalf("foreign result qualified: %v", err)
+			}
+			continue
+		}
+		if err != nil || len(windows) != 2 {
+			t.Fatalf("fanout blocked: %v", err)
+		}
+		for _, w := range windows {
+			if len(w.Prerequisites) != 1 || w.Prerequisites[0].AttemptID != "attempt" || w.Prerequisites[0].File == nil || *w.Prerequisites[0].File != file {
+				t.Fatalf("incorrect source: %+v", w)
+			}
+		}
 	}
 }

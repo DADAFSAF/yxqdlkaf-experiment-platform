@@ -49,16 +49,29 @@ func verifyResetReservation(t *testing.T, settings config.DatabaseSettings, db *
 	defer closeService()
 	rt := service.(*runtime.TrafficRuntime)
 	// Only this fixture may admit the loopback producer.
-	if (rt.Resets.Handoff != nil) != (endpoint != nil) {
+	if rt.Resets.Handoff != nil {
 		t.Fatal("unexpected handoff registration")
 	}
 	check := rt.CheckPlan
 	rt.CheckPlan = func(ctx context.Context, plan planner.Snapshot) error {
+		if plan.Execution.Reset == nil || plan.Execution.Eligibility != planner.PreviewOnly {
+			return errors.New("reset fixture requires a preview-only reset plan")
+		}
+		// Validate just the load producer on a local copy. The stored plan
+		// stays preview-only and the production entry must still reject it.
 		plan.Execution.Reset = nil
+		plan.Execution.Eligibility = planner.Executable
 		return check(ctx, plan)
 	}
 	plan, err := rt.Plans.Find(ctx, ref.ID)
 	proxyOK(t, err)
+	if !errors.Is(check(ctx, plan), runtime.ErrUnsupportedPlan) {
+		t.Fatal("production gate accepted a reset plan")
+	}
+	if endpoint != nil {
+		rt.Resets.Handoff, err = fixtureHandoff(runs, plan, endpoint)
+		proxyOK(t, err)
+	}
 	stage := *rt.Resets
 	binding := plan.Execution.Reset.BindingSHA256
 	stage.VerifySite = func(_ context.Context, id string, plan planner.Snapshot, _ contract.RecoveryAttempt) (contract.ResetClearance, error) {
@@ -215,7 +228,7 @@ func verifyResetReservation(t *testing.T, settings config.DatabaseSettings, db *
 	}
 	pending, err := (&runtime.AdmissionGate{}).Refresh(ctx, runs)
 	proxyOK(t, err)
-	recovery := runtime.TrafficRecovery{Plans: rt.Plans, Store: runs, Resets: &runtime.ResetStage{Store: runs, Lifecycle: rt.Lifecycle, Index: index, Handoff: rt.Resets.Handoff}}
+	recovery := runtime.TrafficRecovery{Policies: rt.Policies, Plans: rt.Plans, Store: runs, Resets: &runtime.ResetStage{Store: runs, Lifecycle: rt.Lifecycle, Index: index, Handoff: rt.Resets.Handoff}}
 	if err := recovery.Sweep(ctx, pending); !errors.Is(err, persistence.ErrResetPending) {
 		t.Fatalf("restart lost original reservation: %v", err)
 	}

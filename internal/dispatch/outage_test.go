@@ -9,13 +9,15 @@ import (
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
 )
 
-func TestOutageStopUsesOnlyOriginalCommittedOperation(t *testing.T) {
+// Keep the fixture usable by the cross-revision contract replay. Assertions on
+// newer receipt fields live in outage_tool_test.go.
+func outageFixture(t *testing.T, raw string, delivered *int) (*Dispatcher, contract.OperationIntent, contract.ControlCall, contract.ReceiptFact) {
+	t.Helper()
 	provider := contract.Ref{ID: "native-tool", Version: "v1"}
 	executor := contract.Ref{ID: "local-process", Version: "v1"}
 	binding := Binding{Provider: provider, Executor: executor, Digest: "digest"}
-	delivered := 0
 	controller := outageControllerFixture(func(_ context.Context, call contract.ControlCall) (contract.ControlReceipt, error) {
-		delivered++
+		(*delivered)++
 		receipt := controlReceipt(call)
 		receipt.Delivery = contract.Dispatched
 		receipt.Snapshot = &contract.OperationSnapshot{Exited: true, Reclaimed: true}
@@ -27,13 +29,19 @@ func TestOutageStopUsesOnlyOriginalCommittedOperation(t *testing.T) {
 		t.Fatal(err)
 	}
 	intent := contract.OperationIntent{RunID: "run", StepKey: "step", AttemptID: "attempt", OperationID: "operation",
-		Provider: provider, Executor: executor, BindingDigest: binding.Digest, Action: contract.ActionStart, Binding: []byte(`{"target":"frozen"}`)}
+		Provider: provider, Executor: executor, BindingDigest: binding.Digest, Action: contract.ActionStart, Binding: []byte(raw)}
 	call := contract.ControlCall{RequestID: "stop", RunID: intent.RunID, StepKey: intent.StepKey, AttemptID: intent.AttemptID,
 		OperationID: intent.OperationID, Action: contract.ActionStop, Provider: provider, Executor: executor, BindingDigest: binding.Digest,
 		Handle: "original-handle", Binding: intent.Binding, Deadline: time.Now().Add(time.Minute)}
 	start := call.ExecutionCall()
 	start.Action, start.RequestID, start.Handle = contract.ActionStart, "start", ""
 	original := contract.ReceiptFact{Call: start, ResultID: "returned", Delivery: contract.Dispatched, StartHandle: call.Handle, ObservedAt: time.Now()}
+	return router, intent, call, original
+}
+
+func TestOutageStopUsesOnlyOriginalCommittedOperation(t *testing.T) {
+	delivered := 0
+	router, intent, call, original := outageFixture(t, `{"target":"frozen"}`, &delivered)
 	tampered := call
 	tampered.Handle = "foreign-handle"
 	if _, err := router.StopDuringOutage(t.Context(), tampered, intent, original); err == nil {

@@ -34,7 +34,8 @@ func TestIntentHandoffKeepsProtectionUntilOriginalUseConfirmed(t *testing.T) {
 		t.Fatal(err)
 	}
 	ledger := &uncertainLedger{ref: ref, body: body}
-	start := contract.OperationIntent{OperationID: "original", Deadline: time.Now().Add(time.Minute)}
+	reservation := contract.ModelReservation{First: "a", Second: "b", PerStep: 2}
+	start := contract.OperationIntent{OperationID: "original", StepKey: "a", ModelReservation: &reservation, Deadline: time.Now().Add(time.Minute)}
 	handoff, err := PrepareIntent(t.Context(), lifecycle, ledger, start, map[string]contract.Ref{"sample": ref})
 	if err != nil {
 		t.Fatal(err)
@@ -42,6 +43,9 @@ func TestIntentHandoffKeepsProtectionUntilOriginalUseConfirmed(t *testing.T) {
 	if err := handoff.Persist(t.Context()); !errors.Is(err, contract.ErrIntentCommitUnknown) {
 		t.Fatalf("persist outcome %v", err)
 	}
+	// A caller retaining the paired reservation cannot rewrite a pending intent.
+	reservation.Second = "other"
+	reservation.PerStep = 100
 	index.record.ExpiredForNewUse = true
 	index.record.Available = false
 	if confirmed, err := handoff.Confirm(t.Context()); err == nil || confirmed.OperationID() != "" {
@@ -54,6 +58,9 @@ func TestIntentHandoffKeepsProtectionUntilOriginalUseConfirmed(t *testing.T) {
 	ledger.confirmed = true
 	index.durableUse = true
 	confirmed, err := handoff.Confirm(t.Context())
+	if got := confirmed.operation.ModelReservation; got == nil || got.First != "a" || got.Second != "b" || got.PerStep != 2 {
+		t.Fatalf("reservation changed while awaiting confirmation: %+v", got)
+	}
 	if err != nil || confirmed.OperationID() != "original" || ledger.writes != 1 {
 		t.Fatalf("did not confirm original operation once: %+v %v, writes %d", confirmed, err, ledger.writes)
 	}

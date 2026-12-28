@@ -115,7 +115,7 @@ func verifyRelease(t *testing.T, ctx context.Context, db *sql.DB, rt *runtime.Tr
 		if len(pending) != 1 {
 			t.Fatal("lost recovery record")
 		}
-		recovery := runtime.TrafficRecovery{Plans: rt.Plans, Store: runs, Resets: rt.Resets}
+		recovery := runtime.TrafficRecovery{Policies: rt.Policies, Plans: rt.Plans, Store: runs, Resets: rt.Resets}
 		err = recovery.Sweep(ctx, pending)
 		if e.release == "rollback" {
 			if !errors.Is(err, persistence.ErrResetPending) || verified != 1 {

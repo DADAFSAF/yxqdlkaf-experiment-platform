@@ -67,6 +67,9 @@ func TestComparisonPreviewPinsProjectArtifactVersions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if frozen.Execution.Eligibility != planner.PreviewOnly {
+		t.Fatal("unbound comparison was executable")
+	}
 	step := frozen.Execution.Steps[0]
 	var intent struct {
 		Mapping capability.ComparisonMapping `json:"mapping"`

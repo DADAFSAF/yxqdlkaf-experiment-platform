@@ -31,8 +31,8 @@ func useInitializationSettings(t *testing.T, s config.DatabaseSettings) {
 // Run only against the disposable PG_V3_TEST_DATABASE_URL schema. The child
 // takes the production listener and instance lock. No external task is expected.
 func TestRollbackBeforeBusiness(t *testing.T) {
-	upstream := &delayedHarness{}
-	s := harnessTestSettings(t, upstream)
+	upstream := &delayedTask{}
+	s := remoteTestSettings(t, upstream)
 	s.StateDir = t.TempDir()
 	useInitializationSettings(t, s)
 	cfg, err := pgx.ParseConfig(s.URL)

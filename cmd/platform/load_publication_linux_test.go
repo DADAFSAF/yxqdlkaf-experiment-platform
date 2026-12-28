@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -138,10 +139,20 @@ func verifySummaryRestart(t *testing.T, settings config.DatabaseSettings, db *sq
 			t.Fatal("unresolved producer allowed cleanup")
 		}
 	}
+	assertState := func(want artifact.Availability) {
+		t.Helper()
+		got, err := index.FindLifecycle(ctx, rec.Ref)
+		proxyOK(t, err)
+		if got.State != want || got.Body != rec.Body || got.Identity != rec.Identity || got.RequestDigest != rec.RequestDigest {
+			t.Fatalf("unexpected summary state %s, want %s with original identity", got.State, want)
+		}
+	}
 	proxyOK(t, os.Rename(path, path+".saved"))
 	restart(true)
+	assertState(artifact.Missing)
 	proxyOK(t, os.WriteFile(path, []byte("unreadable"), 0600))
 	restart(true)
+	assertState(artifact.Corrupt)
 	proxyOK(t, os.WriteFile(path, original, 0600))
 	// A readable body cannot replace the version recorded by the original operation.
 	var proof []byte
@@ -152,6 +163,7 @@ func verifySummaryRestart(t *testing.T, settings config.DatabaseSettings, db *sq
 	_, err = db.ExecContext(ctx, `UPDATE run_events SET payload=$2::jsonb WHERE run_id=$1 AND kind='load_summary_verified'`, run.RunID, string(proof))
 	proxyOK(t, err)
 	restart(false)
+	assertState(artifact.Available)
 	restart(false)
 	var code, status string
 	proxyOK(t, db.QueryRowContext(ctx, `SELECT error_code,status FROM step_runs WHERE run_id=$1 AND step_key='load'`, run.RunID).Scan(&code, &status))
@@ -193,6 +205,13 @@ func verifyRecollection(t *testing.T, ctx context.Context, settings config.Datab
 		want := 1
 		if pending {
 			want = 0
+		}
+		if !pending {
+			retained, err := os.ReadFile(path)
+			proxyOK(t, err)
+			if !bytes.Equal(retained, original) {
+				t.Fatal("recovery changed the original load summary")
+			}
 		}
 		if released == pending || (len(start.pending) > 0) != pending || starts != 1 || hits.Load() != before || proofs != want || files != want || refs != want {
 			t.Fatalf("pending=%v released=%v proofs=%d files=%d references=%d starts=%d", pending, released, proofs, files, refs, starts)

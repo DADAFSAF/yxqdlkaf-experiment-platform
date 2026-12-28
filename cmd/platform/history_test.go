@@ -278,8 +278,13 @@ func TestConsoleHistory(t *testing.T) {
 	}
 	path := "retrospectives/" + rev.ID + "?version="
 	call("DELETE", path+"v1", "", 409)
-	call("DELETE", path+"v2", "", 204)
-	for _, version := range []string{"v1", "v2"} {
+	call("POST", "retrospectives", strings.Replace(update, `"base_version":"v1"`, `"base_version":"v2"`, 1), 201)
+	conflict := call("POST", "retrospectives", update, 409)
+	if !strings.Contains(conflict, `"current_version":"v3"`) {
+		t.Fatalf("stale editor must receive the actual head: %s", conflict)
+	}
+	call("DELETE", path+"v3", "", 204)
+	for _, version := range []string{"v1", "v2", "v3"} {
 		var archived retrospective.Revision
 		if err := json.Unmarshal([]byte(call("GET", path+version, "", 200)), &archived); err != nil {
 			t.Fatal(err)
@@ -288,7 +293,9 @@ func TestConsoleHistory(t *testing.T) {
 			t.Fatalf("invalid archived review: %+v", archived)
 		}
 	}
-	call("POST", "retrospectives", strings.Replace(update, "base_version\":\"v1", "base_version\":\"v2", 1), 409)
+	if reply := call("POST", "retrospectives", update, 409); strings.Contains(reply, "current_version") {
+		t.Fatalf("deleted review advertised an editable version: %s", reply)
+	}
 	if strings.Contains(call("GET", "retrospectives", "", 200), rev.ID) {
 		t.Fatal("deleted review still visible")
 	}

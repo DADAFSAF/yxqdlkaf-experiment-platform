@@ -12,6 +12,27 @@ import (
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
 )
 
+func TestUnavailableVersionPreservesReadDecision(t *testing.T) {
+	lifecycle, index := testLifecycle(t)
+	index.record.Available = false
+	for _, state := range []Availability{Missing, Corrupt, CleanupPending, Excluded, Available, "unknown"} {
+		index.record.State = state
+		reader, err := lifecycle.Open(t.Context(), index.record.Ref)
+		if reader != nil || !errors.Is(err, ErrUnavailable) || len(lifecycle.readers) != 0 {
+			t.Fatalf("%s: invalid rejected read: %v", state, err)
+		}
+		index.record.State = Expired
+		got, known := UnavailableState(errors.Join(err, context.Canceled))
+		if state == Available || state == "unknown" {
+			if known || got != "" {
+				t.Errorf("invented a reason for %q: %q", state, got)
+			}
+		} else if !known || got != state {
+			t.Errorf("lost read decision %q: %q", state, got)
+		}
+	}
+}
+
 func TestCleanupWaitsForOpenReaderAndPersistsBeforeDelete(t *testing.T) {
 	lifecycle, index := testLifecycle(t)
 	ctx := t.Context()
@@ -180,21 +201,21 @@ func TestOrphanScanRequiresIndexAndDoesNotRemoveBodies(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(store.root.Name(), objectsDir, ".upload.partial"), []byte("partial"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	result, err := lifecycle.ScanOrphans(t.Context())
-	if err != nil || len(result) != 1 || result[0] != orphan.Key {
+	result, err := lifecycle.ScanInventory(t.Context())
+	if err != nil || len(result.Orphans) != 1 || result.Orphans[0] != orphan.Key || len(result.Missing)+len(result.Corrupt) != 0 {
 		t.Fatalf("unexpected orphan result %v, %v", result, err)
 	}
 	assertBodyPresent(t, lifecycle, orphan)
 	index.indexErr = errors.New("index offline")
-	result, err = lifecycle.ScanOrphans(t.Context())
-	if !errors.Is(err, index.indexErr) || result != nil {
+	result, err = lifecycle.ScanInventory(t.Context())
+	if !errors.Is(err, index.indexErr) || result.Orphans != nil || result.Missing != nil || result.Corrupt != nil {
 		t.Fatalf("scan accepted partial evidence %v, %v", result, err)
 	}
 }
 
-func (i *lifecycleTestIndex) IndexedBodyKeys(context.Context) (map[string]bool, error) {
+func (i *lifecycleTestIndex) IndexedBodyKeys(context.Context) (map[string]BodyExpectation, error) {
 	if i.indexErr != nil {
 		return nil, i.indexErr
 	}
-	return map[string]bool{i.record.Body.Key: true}, nil
+	return map[string]BodyExpectation{i.record.Body.Key: {Ref: i.record.Ref, State: i.record.State, SizeBytes: i.record.Body.SizeBytes}}, nil
 }

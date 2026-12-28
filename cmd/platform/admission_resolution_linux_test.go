@@ -65,21 +65,8 @@ func TestCommittedAdmissionAfterLostReply(t *testing.T) {
 
 func checkLostReply(t *testing.T, expire bool) {
 	t.Helper()
-	var starts atomic.Int32
-	settings := harnessTestSettings(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.Method + " " + r.URL.Path {
-		case "POST /v1/tasks":
-			starts.Add(1)
-			w.WriteHeader(http.StatusAccepted)
-		case "GET /v1/tasks/" + remoteTaskID:
-		default:
-			t.Errorf("unexpected call %s %s", r.Method, r.URL.Path)
-			http.NotFound(w, r)
-			return
-		}
-		_, _ = w.Write([]byte(`{"run_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","status":"succeeded"}`))
-	}))
+	var calls admissionCalls
+	settings := admissionTaskSettings(t, &calls)
 	_, db, err := configureService(t.Context(), settings, true)
 	if err != nil {
 		t.Fatal(err)
@@ -94,6 +81,9 @@ func checkLostReply(t *testing.T, expire bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if service == nil || stop == nil {
+		t.Fatal("HTTP task service not assembled")
+	}
 	defer stop()
 	release := make(chan struct{})
 	committed := make(chan persistence.StepWindow, 1)
@@ -107,7 +97,7 @@ func checkLostReply(t *testing.T, expire bool) {
 		t.Fatal(err)
 	}
 	transport.RegisterRunSubmission(mux, service, false)
-	plan := freezeHarnessTask(t, mux)
+	plan := freezeAdmissionTask(t, mux)
 	body := persistence.Submission{PlanID: plan.ID, PlanDigest: plan.Digest}
 	replayCall(t, mux, "runs", "test:original", body, 503, nil)
 	var result struct {
@@ -115,7 +105,7 @@ func checkLostReply(t *testing.T, expire bool) {
 	}
 	replayCall(t, mux, "runs", "test:original", body, 202, &result)
 	replayCall(t, mux, "runs", "test:other", body, 503, nil)
-	if result.ID == "" || starts.Load() != 0 {
+	if result.ID == "" || calls.total.Load() != 0 {
 		t.Fatal("unexpected early handoff")
 	}
 	close(release)
@@ -126,7 +116,7 @@ func checkLostReply(t *testing.T, expire bool) {
 		t.Fatal("no committed window")
 	}
 	var attempts int
-	if err := db.QueryRow("SELECT count(*) FROM attempts WHERE run_id=$1", result.ID).Scan(&attempts); err != nil || attempts != 0 || starts.Load() != 0 {
+	if err := db.QueryRow("SELECT count(*) FROM attempts WHERE run_id=$1", result.ID).Scan(&attempts); err != nil || attempts != 0 || calls.total.Load() != 0 {
 		t.Fatalf("premature dispatch: %v attempts=%d", err, attempts)
 	}
 	if expire {
@@ -155,8 +145,8 @@ func checkLostReply(t *testing.T, expire bool) {
 				if err := db.QueryRow("SELECT count(*) FROM attempts WHERE run_id=$1", result.ID).Scan(&attempts); err != nil {
 					t.Fatal(err)
 				}
-				if attempts != 0 || starts.Load() != 0 || page.Snapshot.Status != "failed" || page.Snapshot.OutcomeReason != "deadline_exceeded" || step.ErrorCode != "deadline_exceeded" {
-					t.Fatalf("expired window: %+v, attempts=%d starts=%d", page.Snapshot, attempts, starts.Load())
+				if attempts != 0 || calls.total.Load() != 0 || page.Snapshot.Status != "failed" || page.Snapshot.OutcomeReason != "deadline_exceeded" || step.ErrorCode != "deadline_exceeded" {
+					t.Fatalf("expired window: %+v, attempts=%d starts=%d", page.Snapshot, attempts, calls.starts.Load())
 				}
 				checkReleaseProof(t, runs, result.ID, body)
 				return
@@ -173,18 +163,18 @@ func checkLostReply(t *testing.T, expire bool) {
 			if err != nil || matched != 1 {
 				t.Fatalf("window/intent mismatch count=%d error=%v", matched, err)
 			}
-			if count != 1 || starts.Load() != 1 {
-				t.Fatalf("acceptances=%d starts=%d", count, starts.Load())
+			if count != 1 || calls.starts.Load() != 1 {
+				t.Fatalf("acceptances=%d starts=%d", count, calls.starts.Load())
 			}
 			checkReleaseProof(t, runs, result.ID, body)
 			checkSubmissionProof(t, mux, runs, result.ID, body)
-			if starts.Load() != 1 {
-				t.Fatalf("duplicate dispatch: %d", starts.Load())
+			if calls.starts.Load() != 1 {
+				t.Fatalf("duplicate dispatch: %d", calls.starts.Load())
 			}
 			return
 		}
 	}
-	t.Fatalf("original Run did not complete, starts=%d", starts.Load())
+	t.Fatalf("original Run did not complete, starts=%d", calls.starts.Load())
 }
 
 func checkSubmissionProof(t *testing.T, h http.Handler, runs persistence.Runs, id string, body persistence.Submission) {
@@ -339,11 +329,8 @@ func (s shutdownAdmission) Accept(ctx context.Context, a persistence.Admission) 
 }
 
 func TestShutdownDuringAdmission(t *testing.T) {
-	var calls atomic.Int32
-	settings := harnessTestSettings(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
+	var calls admissionCalls
+	settings := admissionTaskSettings(t, &calls)
 	var original struct {
 		ID string `json:"run_id"`
 	}
@@ -365,6 +352,9 @@ func TestShutdownDuringAdmission(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if service == nil || stop == nil {
+			t.Fatal("HTTP task service not assembled")
+		}
 		defer stop()
 		service.(*runtime.TrafficRuntime).Store = shutdownAdmission{runs, cancel}
 		mux := http.NewServeMux()
@@ -375,7 +365,7 @@ func TestShutdownDuringAdmission(t *testing.T) {
 			t.Fatal(err)
 		}
 		transport.RegisterRunSubmission(mux, service, false)
-		plan := freezeHarnessTask(t, mux)
+		plan := freezeAdmissionTask(t, mux)
 		body = persistence.Submission{PlanID: plan.ID, PlanDigest: plan.Digest}
 		replayCall(t, mux, "runs", "test:late", body, 202, &original)
 		replayCall(t, mux, "runs", "test:next", body, 503, nil)
@@ -396,7 +386,7 @@ func TestShutdownDuringAdmission(t *testing.T) {
 	err = db.QueryRowContext(t.Context(), `SELECT status='failed' AND outcome_reason='recovery_not_dispatched'
         AND slot_released_at IS NOT NULL AND NOT EXISTS(SELECT FROM attempts)
         AND (SELECT count(*) FROM runs)=1 FROM runs WHERE run_id=$1`, original.ID).Scan(&closed)
-	if err != nil || !closed || repeat.ID != original.ID || calls.Load() != 0 {
-		t.Fatalf("late admission: closed=%v calls=%d err=%v", closed, calls.Load(), err)
+	if err != nil || !closed || repeat.ID != original.ID || calls.total.Load() != 0 {
+		t.Fatalf("late admission: closed=%v calls=%d err=%v", closed, calls.total.Load(), err)
 	}
 }

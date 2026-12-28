@@ -190,7 +190,19 @@ func testCaptureOverlap(t *testing.T, planned, earlyExit bool) {
 		capture.StopAfter = &scenario.Dependency{Step: "task", Gate: scenario.AfterSuccess}
 		capture.Intent = []byte(`{"endpoint":"http://localhost/sample","duration_seconds":3,"max_bytes":1000}`)
 	}
-	task := step("task", "http", capability.HarnessTaskRef)
+	task := step("task", "http", contract.Ref{ID: "test.remote", Version: "v1"})
+	task.AdapterContract = task.Capability
+	capture.AdapterContract = originalSteps.adapters[capture.Capability]
+	if planned {
+		capture.Capability = contract.Ref{ID: "quality.trace", Version: "v1"}
+	}
+	policies := StepPolicies{
+		adapters: map[contract.Ref]contract.Ref{task.Capability: task.AdapterContract, capture.Capability: capture.AdapterContract},
+		implementations: map[contract.Ref]stepPolicy{
+			capture.AdapterContract: adapterPolicies[capture.AdapterContract],
+			task.AdapterContract:    {identify: func(op *contract.OperationIntent) error { op.ExternalKey = op.OperationID; return nil }, remote: (*TrafficRuntime).collectHarness},
+		},
+	}
 	task.Dependencies = []scenario.Dependency{{Step: "capture", Gate: scenario.WhileRunning}}
 	router, err := dispatch.New(bindings, func(context.Context, contract.OperationIntent, contract.ExecutionCall) error { return nil }, func(context.Context, contract.ControlCall) error { return nil })
 	if err != nil {
@@ -210,7 +222,7 @@ func testCaptureOverlap(t *testing.T, planned, earlyExit bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := TrafficRuntime{Collector: provider.RecordingCollector{Executor: store, Artifacts: store}, Parent: ctx, Store: store, Lifecycle: lifecycle, Dispatch: RecordedDispatch{Router: router, Ledger: store}}
+	r := TrafficRuntime{Policies: policies, Collector: provider.RecordingCollector{Executor: store, Artifacts: store}, Parent: ctx, Store: store, Lifecycle: lifecycle, Dispatch: RecordedDispatch{Router: router, Ledger: store}}
 	ctl := &trafficRunControl{gate: testStartGate(t, deadline, nil), stop: stop}
 	err = r.scheduleSteps(ctx, persistence.AcceptedRun{RunID: "run", Deadline: deadline}, planner.Execution{Steps: []planner.ExecutionStep{task, capture}}, ctl)
 	if err != nil || !store.finished.Load() || store.polls.Load() < 2 || store.proofWrites.Load() < 2 || store.published.Load() != (planned && !earlyExit) || planned && !earlyExit && store.stopWrites.Load() != 2 {

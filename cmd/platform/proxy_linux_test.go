@@ -24,7 +24,9 @@ import (
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/capability"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/dispatch"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/executor"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/persistence"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/provider"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/runtime"
 )
 
@@ -90,18 +92,43 @@ func TestProxyOriginalRule(t *testing.T) {
 	if bin == "" {
 		t.Skip("set PG_V3_TEST_TOXIPROXY to the isolated 2.13.0 executable")
 	}
-	for _, mode := range []string{"acknowledged", "late_and_lost", "restart_after_lost_reply"} {
+	checkProxyRule(t, func(t *testing.T) config.ProxyControl { return isolatedProxy(t, bin) })
+}
+
+func checkProxyRule(t *testing.T, routeFor func(*testing.T) config.ProxyControl) {
+	t.Helper()
+	for _, mode := range []string{"acknowledged", "ambiguous_removal", "ambiguous_creation", "late_and_lost", "restart_after_lost_reply", "prior_order_restart"} {
 		t.Run(mode, func(t *testing.T) {
-			late := mode != "acknowledged"
-			route := isolatedProxy(t, bin)
+			late := mode != "acknowledged" && mode != "ambiguous_removal"
+			route := routeFor(t)
 			u, err := url.Parse(route.BaseURL)
 			proxyOK(t, err)
 			relay := httputil.NewSingleHostReverseProxy(u)
 			var creates, deletes atomic.Int32
+			var ambiguousRead atomic.Bool
 			started, release := make(chan struct{}), make(chan struct{})
 			resume := sync.OnceFunc(func() { close(release) })
 			relay.ModifyResponse = func(r *http.Response) error {
-				if late && r.Request.Method == "POST" {
+				// Corrupt only the reply, leaving the real proxy effect intact.
+				extra := ""
+				if mode == "ambiguous_creation" && r.Request.Method == "POST" {
+					extra = `"name":"unrelated",`
+				}
+				if mode == "ambiguous_removal" && r.Request.Method == "GET" && r.Request.URL.Path != "/version" &&
+					deletes.Load() == 1 && ambiguousRead.CompareAndSwap(false, true) {
+					extra = `"toxics":[{"name":"unexpected"}],`
+				}
+				if extra != "" {
+					body, err := io.ReadAll(r.Body)
+					r.Body.Close()
+					if err != nil || len(body) == 0 || body[0] != '{' {
+						t.Error("missing proxy response", err)
+						return errors.New("missing proxy response")
+					}
+					r.Body = io.NopCloser(strings.NewReader("{" + extra + string(body[1:])))
+					r.Header.Del("Content-Length")
+					r.ContentLength = -1
+				} else if late && r.Request.Method == "POST" {
 					r.Body.Close()
 					r.Body = io.NopCloser(strings.NewReader("{}"))
 					r.Header.Del("Content-Length")
@@ -123,17 +150,32 @@ func TestProxyOriginalRule(t *testing.T) {
 			defer front.Close()
 			defer resume()
 			route.BaseURL = front.URL
-			settings, preview, params := loadFixture(t, http.NotFoundHandler(), "http://"+route.Listen)
+			settings, preview, params := loadFixture(t, "http://"+route.Listen)
 			preview.LatencyTargets[0].Control = &route
 			preview.LatencyTargets[0].ToolVersion = "2.13.0"
 			settings.PreviewBindingsPath = replayConfig(t, preview)
 			h, db := replayService(t, settings)
-			plan := checkLatencyPreview(t, h, persistence.Plans{DB: db}, params)
+			plan := checkLatencyPreview(t, h, persistence.Plans{DB: db}, params, preview)
 			store := persistence.Runs{DB: db}
 			dir, err := bootstrap.LoadCatalog()
 			proxyOK(t, err)
 			bindings := map[dispatch.Binding]dispatch.ProviderBinding{}
-			proxyOK(t, registerLatency(dir, preview.LatencyTargets, bindings))
+			proxyOK(t, registerLatency(dir, preview.LatencyTargets, bindings, bootstrap.RetainedControls{}))
+			var priorKey dispatch.Binding
+			if mode == "prior_order_restart" {
+				// The old release launched this operation before the response was lost.
+				plan = priorOrderPlan(t, persistence.Plans{DB: db}, plan.PlanRef, 1, preview.LatencyTargets[0])
+				b := plan.Execution.Steps[1].Binding
+				pool, e := executor.NewStartPool(1)
+				proxyOK(t, e)
+				old, e := provider.NewToxiproxy(preview.LatencyTargets[0], b, pool)
+				proxyOK(t, e)
+				priorKey = dispatch.Binding{Provider: b.ProviderImplementation, Executor: b.ExecutorImplementation, Digest: b.ContractDigest}
+				if _, exists := bindings[priorKey]; exists {
+					t.Fatal("old digest registered without pending operation")
+				}
+				bindings[priorKey] = dispatch.ProviderBinding{Start: old, Control: old}
+			}
 			router, err := dispatch.New(bindings, store.ValidateStartDispatch, store.ValidateControlDispatch)
 			proxyOK(t, err)
 			d := runtime.RecordedDispatch{Router: router, Ledger: store}
@@ -224,11 +266,20 @@ func TestProxyOriginalRule(t *testing.T) {
 			if resp.StatusCode != 204 || time.Since(before) < 90*time.Millisecond {
 				t.Fatal("downstream delay not applied")
 			}
-			if mode == "restart_after_lost_reply" {
+			if mode == "restart_after_lost_reply" || mode == "prior_order_restart" {
 				pending, e := store.RecoverySnapshot(ctx)
 				proxyOK(t, e)
 				if len(pending) != 1 || len(pending[0].Attempts) != 1 || pending[0].Attempts[0].Handle != "" {
 					t.Fatal("expected one unresolved creation without a handle")
+				}
+				if mode == "prior_order_restart" {
+					fresh := map[dispatch.Binding]dispatch.ProviderBinding{}
+					proxyOK(t, registerLatency(dir, preview.LatencyTargets, fresh, bootstrap.PendingControls(pending)))
+					if access := fresh[priorKey]; access.Control == nil || access.Start != nil || access.OutageStop != nil {
+						t.Fatal("expected only the retained control route")
+					}
+					d.Router, e = dispatch.New(fresh, store.ValidateStartDispatch, store.ValidateControlDispatch)
+					proxyOK(t, e)
 				}
 				recovery := runtime.TrafficRecovery{Store: store, Plans: persistence.Plans{DB: db}, Dispatch: d}
 				proxyOK(t, recovery.Sweep(ctx, pending))
@@ -238,6 +289,14 @@ func TestProxyOriginalRule(t *testing.T) {
 					t.Fatalf("restart lost cleanup boundary: %s", reason)
 				}
 				return
+			}
+			if mode == "ambiguous_removal" {
+				at, err := d.RemoveLatency(ctx, op, deadline)
+				var confirmed bool
+				proxyOK(t, db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM run_events WHERE kind='proxy_removal_confirmed' AND run_id='proxy-run')").Scan(&confirmed))
+				if !ambiguousRead.Load() || !errors.Is(err, runtime.ErrProxyRemovalPending) || !at.IsZero() || confirmed || deletes.Load() != 1 {
+					t.Fatalf("unverified removal: time=%v confirmed=%t deletes=%d err=%v", at, confirmed, deletes.Load(), err)
+				}
 			}
 			lost := &lostRemovalAck{Runs: store}
 			if !late {

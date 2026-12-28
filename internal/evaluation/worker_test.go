@@ -185,6 +185,10 @@ func TestEvaluationBindsAssertionAndComparisonToFrozenAttempt(t *testing.T) {
 	}{
 		{"older observation arrives last", "failed", "missing_required_records", a.TaskID,
 			[]RemoteObservation{a, b, old}, 1, 2},
+		{"stale handle matches current side", "failed", "missing_required_records", a.TaskID,
+			[]RemoteObservation{makeTask("a", "old-attempt", a.TaskID, 99, true), a, b}, 1, 2},
+		{"stale handle matches other side", "failed", "missing_required_records", a.TaskID,
+			[]RemoteObservation{b, a, makeTask("a", "old-attempt", b.TaskID, 99, true)}, 1, 2},
 		{"only wrong attempt", "unverified", "attempt_mismatch", "",
 			[]RemoteObservation{b, old}, 0, 0},
 		{"same attempt has competing observations", "unverified", "ambiguous_attempt", "",
@@ -208,7 +212,7 @@ func TestEvaluationBindsAssertionAndComparisonToFrozenAttempt(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			result, err := (Worker{}).compute(t.Context(), Job{RunID: "run", Rule: HarnessRule, FixedInputs: fixed})
+			result, err := (&Worker{}).compute(t.Context(), Job{RunID: "run", Rule: HarnessRule, FixedInputs: fixed})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -252,6 +256,64 @@ func TestRecordingRequiresCompleteEvidence(t *testing.T) {
 			}
 			if got["execution"] != "passed" || got["evidence"] != want || got["effect"] != want || len(result.Evidence) != 2 {
 				t.Fatalf("partial recording evidence incorrectly assessed: %v", got)
+			}
+		})
+	}
+}
+
+func TestHTTPComparisonRecomputesPinnedEvidence(t *testing.T) {
+	rule := contract.RecordAssertion{Version: contract.RequiredRecordsV1, Schema: "v1", Field: "items", Required: []string{"abc"}}
+	observation := func(step, status string, calls int64) RemoteObservation {
+		return RemoteObservation{Step: step, AttemptID: "attempt-" + step, OperationID: "job-" + step, Status: "succeeded",
+			Facts: &contract.RemoteFacts{ModelCalls: &calls, Records: &contract.RecordEvidence{
+				Status: status, Digest: "digest", Fingerprints: []string{contract.RecordDigest([]byte("abc"))}}}}
+	}
+	a, b := observation("a", "available", 0), observation("b", "available", 2)
+	stale := observation("a", "available", 9)
+	stale.AttemptID = "old"
+	input := Result{RunStatus: "completed",
+		Assertions:  []RecordCheck{{Step: "a", AttemptID: a.AttemptID, Rule: rule}, {Step: "b", AttemptID: b.AttemptID, Rule: rule}},
+		Comparisons: []TaskComparison{{Pairs: []PairResult{{Repeat: 1, A: PairSide{Step: "a", Attempt: a.AttemptID}, B: PairSide{Step: "b", Attempt: b.AttemptID}}}}},
+	}
+	// Each worker receives the saved input for its own evaluation. Neither a
+	// restart nor a concurrent regrade should change another version's result.
+	for _, tc := range []struct {
+		name               string
+		tasks              []RemoteObservation
+		missing, duplicate bool
+	}{
+		{"first_version", []RemoteObservation{b, observation("a", "missing_output", 0)}, true, false},
+		{"regrade", []RemoteObservation{b, stale, a}, false, false},
+		{"restart", []RemoteObservation{a, b, stale}, false, false},
+		{"conflicting_rules", []RemoteObservation{a, b}, false, true},
+	} {
+		snapshot := input
+		snapshot.Remote = tc.tasks
+		if tc.duplicate {
+			other := snapshot.Assertions[0]
+			other.Rule.Required = []string{"other"}
+			snapshot.Assertions = append(snapshot.Assertions, other)
+		}
+		raw, err := json.Marshal(snapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := (&Worker{}).compute(t.Context(), Job{RunID: "same-run", Rule: HTTPTaskRule, FixedInputs: raw})
+			if err != nil {
+				t.Fatal(err)
+			}
+			group := got.Comparisons[0]
+			if group.A.ModelCalls != (MetricTotal{Known: 1, Sum: 0}) || group.B.ModelCalls != (MetricTotal{Known: 1, Sum: 2}) {
+				t.Fatalf("wrong task usage: %+v", group)
+			}
+			if tc.missing || tc.duplicate {
+				if group.Comparable != 0 || group.Delta != nil || group.A.Unverified != 1 {
+					t.Fatalf("scored without a unique check: %+v", group)
+				}
+			} else if group.Comparable != 1 || group.Delta == nil || *group.Delta != 0 || group.A.MatchedPasses != 1 || group.B.MatchedPasses != 1 {
+				t.Fatalf("lost matched HTTP observations: %+v", group)
 			}
 		})
 	}

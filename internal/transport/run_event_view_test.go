@@ -11,6 +11,32 @@ import (
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/persistence"
 )
 
+func TestTaskWaitDecisionIsIndependentAndRedacted(t *testing.T) {
+	for _, tc := range []struct{ action, executor, reason, want string }{
+		{"inspect", "task-http", "task_wait_timeout", "task_wait_timeout"},
+		{"stop", "task-http", "run_cancelled", "run_cancelled"},
+		{"start", "task-http", "task_wait_timeout", ""},
+		{"inspect", "other", "task_wait_timeout", ""},
+		{"inspect", "task-http", "private cause", ""},
+	} {
+		call := map[string]any{"action": tc.action, "executor": map[string]string{"id": tc.executor}, "wait_failure": tc.reason, "handle": "private handle"}
+		for kind, payload := range map[string]any{
+			"execution_call_recorded":    map[string]any{"call": call},
+			"execution_receipt_recorded": map[string]any{"fact": map[string]any{"call": call, "snapshot": map[string]any{"RemoteStatus": "succeeded", "Exited": true, "Reclaimed": true}}},
+		} {
+			body, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			view := publicEvent(persistence.RunEvent{Kind: kind, Payload: body})
+			encoded, err := json.Marshal(view)
+			if err != nil || view.WaitFailure != tc.want || view.ErrorCode != "" || bytes.Contains(encoded, []byte("private")) || kind == "execution_receipt_recorded" && view.RemoteStatus != "succeeded" {
+				t.Fatalf("wrong event projection: %s (%v)", encoded, err)
+			}
+		}
+	}
+}
+
 func TestPublicEventKeepsSeparateRemoteExitAndReclaim(t *testing.T) {
 	event := persistence.RunEvent{Kind: "execution_receipt_recorded", Payload: []byte(`{"fact":{"snapshot":{"RemoteStatus":"succeeded","Exited":true,"Reclaimed":false}}}`)}
 	view := publicEvent(event)
@@ -106,5 +132,45 @@ func TestPublicMiddlewareEvidence(t *testing.T) {
 		if label != "private-raw-response" && v.MiddlewareEvidence != label {
 			t.Fatal(label, v.MiddlewareEvidence)
 		}
+	}
+}
+
+func TestStartVersionEvidenceIsNotTheContractVersion(t *testing.T) {
+	for _, action := range []string{"start", "inspect", "stop"} {
+		data, err := json.Marshal(map[string]any{"fact": map[string]any{"call": map[string]any{"action": action, "tool": map[string]string{"id": "example", "version": "v12"}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := publicEvent(persistence.RunEvent{Kind: "execution_receipt_recorded", Payload: data})
+		if action == "start" {
+			if v.Software == nil || v.Software.Expected != "" || v.Software.Observed != "" || v.Software.Source != "" {
+				t.Fatalf("expected explicit unknown release: %+v", v.Software)
+			}
+		} else if v.Software != nil {
+			t.Fatalf("%s should not report a fresh release", action)
+		}
+	}
+}
+
+func TestLaunchTimesOnProgress(t *testing.T) {
+	for _, kind := range []string{"execution_call_recorded", "execution_receipt_recorded"} {
+		instant := time.Now().UTC()
+		body := map[string]any{"call": map[string]any{"action": "stop", "cleanup_deadline": instant}}
+		if kind == "execution_receipt_recorded" {
+			body = map[string]any{"fact": body}
+		}
+		data, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := publicEvent(persistence.RunEvent{Kind: kind, Payload: data})
+		if !v.CleanupDeadline.Equal(instant) || !v.Timing.WaitingAt.IsZero() {
+			t.Fatalf("unexpected control timing %+v", v)
+		}
+	}
+	data := []byte(`{"fact":{"call":{"action":"start"},"launch_timing":{"waiting_at":"2026-01-01T01:00:00Z"}}}`)
+	out, err := json.Marshal(publicEvent(persistence.RunEvent{Kind: "execution_receipt_recorded", Payload: data}))
+	if err != nil || !bytes.Contains(out, []byte("waiting_at")) || bytes.Contains(out, []byte("acquired_at")) || bytes.Contains(out, []byte("cleanup_deadline")) {
+		t.Fatalf("partial timing %s %v", out, err)
 	}
 }

@@ -73,14 +73,35 @@ func TestRateSpanRequiresMatchedWindows(t *testing.T) {
 		func(r *LoadRates) { r.StartSeq = 2 },
 		func(r *LoadRates) { r.Before.Responses = 0; r.Before.Failed = 0 },
 		func(r *LoadRates) { r.Recovery.Count = 1 },
+		// Both sides claim one sample but still name two different events.
+		func(r *LoadRates) { r.Before.Count, r.Recovery.Count = 1, 1 },
+		// Two intermediate windows and the intervention must fit between the phases.
+		func(r *LoadRates) { r.Recovery.First = 5 },
+		// Recovery covers the final window, so its last event must match.
+		func(r *LoadRates) { r.Recovery.First, r.Recovery.Last = 7, 8 },
 		func(r *LoadRates) { r.WidthMS = 501 },
 	} {
 		bad := rates
 		change(&bad)
 		p.Windows.Rates = &bad
-		if _, _, _, ok := p.RateSpan("before"); ok {
-			t.Fatal("invalid pair", bad)
+		for _, phase := range []string{"before", "recovery"} {
+			if _, _, _, ok := p.RateSpan(phase); ok {
+				t.Errorf("%s accepted invalid pair %+v", phase, bad)
+			}
 		}
+	}
+	// A shorter comparison may leave a trailing recovery sample. Extra
+	// unrelated events between samples do not invalidate either phase.
+	short := rates
+	short.Before.Count, short.Before.Last = 1, short.Before.First
+	short.Recovery.Count, short.Recovery.Last = 1, short.Recovery.First
+	p.Windows.Rates = &short
+	if _, _, d, ok := p.RateSpan("recovery"); !ok || d != 500*time.Millisecond {
+		t.Fatal("valid shorter matched spans rejected")
+	}
+	short.Recovery.First, short.Recovery.Last = 9, 9
+	if _, _, _, ok := p.RateSpan("before"); ok {
+		t.Fatal("no event left for the trailing recovery sample")
 	}
 	p.Windows.Rates = &rates
 	p.Windows.Status = "unverified"

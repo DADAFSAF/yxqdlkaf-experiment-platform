@@ -3,9 +3,9 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
-	"strings"
 	"testing"
 	"time"
 
@@ -34,7 +34,16 @@ func TestIntakeResponses(t *testing.T) {
 // Every subsequent scan uses the actual PostgreSQL event log.
 type missedReviewScan struct {
 	persistence.Runs
-	missed bool
+	missed    bool
+	committed chan struct{}
+}
+
+func (s *missedReviewScan) FinishReview(ctx context.Context, result persistence.ReviewResult) error {
+	if err := s.Runs.FinishReview(ctx, result); err != nil {
+		return err
+	}
+	close(s.committed)
+	return nil
 }
 
 func (s *missedReviewScan) OutstandingReviews(ctx context.Context) ([]persistence.ReviewResult, error) {
@@ -67,7 +76,7 @@ func checkRetryAndReview(t *testing.T, h http.Handler, db *sql.DB, plan planner.
 	}
 	replayCall(t, h, "plans", "", map[string]any{"retry_of": "first", "source_plan_id": plan.ID, "target_overrides": nil}, 400, nil)
 	replayCall(t, h, "plans", "", map[string]string{"retry_of": "first", "source_plan_id": plan.ID, "scenario_id": "other"}, 400, nil)
-	startSeq, stopSeq := recordReviewEvidence(t, runs)
+	startSeq, stopSeq := recordReviewEvidence(t, runs, plan.ID)
 	mux := http.NewServeMux()
 	worker := &runtime.TrafficRuntime{Reviews: &runtime.ReviewWorker{Store: runs}}
 	transport.RegisterReconciliation(mux, runs, worker, false)
@@ -123,7 +132,8 @@ func checkRetryAndReview(t *testing.T, h http.Handler, db *sql.DB, plan planner.
 	parent, cancel := context.WithCancel(ctx)
 	defer cancel()
 	worker.Parent = parent
-	worker.Reviews.Store = &missedReviewScan{Runs: runs}
+	scan := &missedReviewScan{Runs: runs, committed: make(chan struct{})}
+	worker.Reviews.Store = scan
 	worker.Gate = &runtime.AdmissionGate{}
 	var releases []executor.ProcessRef
 	worker.Reviews.Recovery = runtime.TrafficRecovery{Plans: persistence.Plans{DB: db}, Store: runs, ReleaseOriginal: func(a contract.RecoveryAttempt) error {
@@ -132,16 +142,16 @@ func checkRetryAndReview(t *testing.T, h http.Handler, db *sql.DB, plan planner.
 	}}
 	done := make(chan struct{})
 	go func() { defer close(done); worker.WatchReviews() }()
-	stopAt := time.Now().Add(6 * time.Second)
-	for time.Now().Before(stopAt) {
-		repeat, err = runs.Review(ctx, "first", v.ID)
-		if err != nil || repeat.State != "pending" {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	// Recovery uses the original deadline. The worker then has a separate
+	// five-second read/commit window. Don't cancel it on a stale pending read.
+	select {
+	case <-scan.committed:
+	case <-time.After(time.Until(v.Deadline.Add(5 * time.Second))):
+	case <-ctx.Done():
 	}
 	cancel()
 	<-done
+	repeat, err = runs.Review(ctx, "first", v.ID)
 	want := executor.ProcessRef{RunID: "first", AttemptID: "a", OperationID: "op", Handle: "pg-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
 	if len(releases) != 1 || releases[0] != want {
 		t.Fatalf("unexpected releases: %v", releases)
@@ -173,8 +183,17 @@ func checkRetryAndReview(t *testing.T, h http.Handler, db *sql.DB, plan planner.
 	if err != nil {
 		t.Fatal(err)
 	}
-	var refreshed planner.PlanRef
+	var refreshed struct {
+		planner.PlanRef
+		Steps []struct {
+			Provider contract.Ref
+			Basis    planner.SelectionBasis
+		}
+	}
 	replayCall(t, h, "plans", "", body, 201, &refreshed)
+	if len(refreshed.Steps) != 1 || refreshed.Steps[0].Basis != planner.DefaultProvider || refreshed.Steps[0].Provider != (contract.Ref{ID: "mitmdump-replay", Version: "v1"}) {
+		t.Fatalf("retry lost original selection: %+v", refreshed.Steps)
+	}
 	if refreshed.ID == plan.ID || refreshed.Digest != plan.Digest {
 		t.Fatal(refreshed)
 	}
@@ -262,18 +281,31 @@ func checkAdmissionResolution(t *testing.T, runs persistence.Runs, a persistence
 	}
 }
 
-func recordReviewEvidence(t *testing.T, runs persistence.Runs) (int64, int64) {
+func recordReviewEvidence(t *testing.T, runs persistence.Runs, planID string) (int64, int64) {
 	t.Helper()
 	ctx := t.Context()
+	snapshot, err := (persistence.Plans{DB: runs.DB}).Find(ctx, planID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding := snapshot.Execution.Steps[0].Binding
+	provider, err := json.Marshal(binding.ProviderImplementation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	executorRef, err := json.Marshal(binding.ExecutorImplementation)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := runs.DB.ExecContext(ctx, `UPDATE runs SET status='needs_review' WHERE run_id='first'`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := runs.DB.ExecContext(ctx, `INSERT INTO attempts(attempt_id,run_id,step_key,operation_type,attempt_no,operation_id,provider_ref,executor_ref,binding,binding_digest,status,deadline_at)
- VALUES('a','first','play','start',1,'op','{"id":"replay","version":"v1"}','{"id":"local-process","version":"v1"}','{}',repeat('b',64),'pending',now()+interval '1 minute')`); err != nil {
+ VALUES('a','first','play','start',1,'op',$1,$2,'{}',$3,'pending',now()+interval '1 minute')`, string(provider), string(executorRef), binding.ContractDigest); err != nil {
 		t.Fatal(err)
 	}
 	call := contract.ExecutionCall{RunID: "first", StepKey: "play", AttemptID: "a", OperationID: "op", RequestID: "start", Action: contract.ActionStart,
-		Provider: contract.Ref{ID: "replay", Version: "v1"}, Executor: contract.Ref{ID: "local-process", Version: "v1"}, BindingDigest: strings.Repeat("b", 64), Deadline: time.Now().Add(time.Minute)}
+		Provider: binding.ProviderImplementation, Executor: binding.ExecutorImplementation, BindingDigest: binding.ContractDigest, Deadline: time.Now().Add(time.Minute)}
 	const handle = "pg-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	save := func(fact contract.ReceiptFact) int64 {
 		t.Helper()

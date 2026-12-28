@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -53,14 +54,40 @@ func replayDatabase(t *testing.T) string {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		// A cancelled pgx call can return before PostgreSQL finishes releasing
+		// its locks. Wait only for this fixture's backends, not other tests.
+		if err := waitForReplayDisconnect(ctx, owner, schema); err != nil {
+			t.Errorf("cannot drop %s before test connections drain: %v", schema, err)
+			return
+		}
 		if _, err := owner.ExecContext(ctx, "DROP SCHEMA "+schema+" CASCADE"); err != nil {
 			t.Error(err)
 		}
 	})
 	q := u.Query()
 	q.Set("search_path", schema)
+	q.Set("application_name", schema)
 	u.RawQuery = q.Encode()
 	return u.String()
+}
+
+func waitForReplayDisconnect(ctx context.Context, owner *sql.DB, name string) error {
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		var active bool
+		err := owner.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1
+		)`, name).Scan(&active)
+		if err != nil || !active {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+		}
+	}
 }
 
 func testDeployment(t *testing.T) string {
@@ -113,6 +140,7 @@ func replayService(t *testing.T, settings config.DatabaseSettings) (http.Handler
 		t.Fatal(err)
 	}
 	if service, ok := handler.(*serviceWithShutdown); ok {
+		service.stop = sync.OnceFunc(service.stop)
 		t.Cleanup(service.Shutdown)
 	}
 	return handler, db
@@ -307,7 +335,24 @@ func TestReplaySampleAdmission(t *testing.T) {
 	if err := validate(); err != nil {
 		t.Fatal(err)
 	}
-	checkRetryAndReview(t, handler, db, plan)
+	if snapshot.Execution.Eligibility != planner.PreviewOnly {
+		t.Fatal("unbound traffic was executable")
+	}
+	// Exercise the planning routes with a registered execution binding and
+	// without a live worker. Refresh must check both original and current state.
+	registered := http.NewServeMux()
+	bound := settings
+	bound.RecordingExecutionPath = "test-binding"
+	if err := installPreview(registered, db, bound); err != nil {
+		t.Fatal(err)
+	}
+	var historical planner.PlanRef
+	replayCall(t, registered, "plans", "", map[string]string{"scenario_id": snapshot.Scenario.ID, "scenario_version": snapshot.Scenario.Version}, 201, &historical)
+	if historical.Digest == plan.Digest {
+		t.Fatal("preview eligibility was not hashed")
+	}
+	checkRetryAndReview(t, registered, db, historical)
+	replayCall(t, handler, "plans", "", map[string]string{"retry_of": "first", "source_plan_id": historical.ID}, 422, nil)
 	t.Run("frozen_replay_coverage", func(t *testing.T) {
 		checkFrozenReplayCoverage(t, db, freezeReplay(t, handler, "shop", first.Ref, 201, "missing"))
 	})

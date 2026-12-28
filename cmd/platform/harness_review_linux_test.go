@@ -10,11 +10,11 @@ import (
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/persistence"
 )
 
-func TestHarnessManualReviewAfterRestart(t *testing.T) {
-	upstream := &delayedHarness{}
+func TestRemoteTaskManualReviewAfterRestart(t *testing.T) {
+	upstream := &delayedTask{}
 	var reads atomic.Int32
 	var available, finished atomic.Bool
-	settings := harnessTestSettings(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	settings := remoteTestSettings(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			upstream.ServeHTTP(w, r)
 			return
@@ -29,13 +29,13 @@ func TestHarnessManualReviewAfterRestart(t *testing.T) {
 			status = "succeeded"
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"run_id": remoteTaskID, "status": status})
+		_ = json.NewEncoder(w).Encode(map[string]any{"job": remoteTaskID, "request": upstream.request.Load(), "status": status, "released": finished.Load()})
 	}))
 	var path string
 	var next persistence.Submission
 	if !t.Run("initial_query_failed", func(t *testing.T) {
 		h, db := replayService(t, settings)
-		path = launchHarnessTimeout(t, h)
+		path = launchRemoteTimeout(t, h)
 		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
 			var status string
 			if err := db.QueryRow("SELECT status,plan_id,digest FROM runs JOIN plans USING(plan_id)").Scan(&status, &next.PlanID, &next.PlanDigest); err != nil {
@@ -49,6 +49,10 @@ func TestHarnessManualReviewAfterRestart(t *testing.T) {
 	}) {
 		return
 	}
+	before := reads.Load()
+	if before == 0 {
+		t.Fatal("no automatic inspections")
+	}
 	available.Store(true)
 	h, db, err := configureService(t.Context(), settings, false)
 	if err != nil {
@@ -56,8 +60,8 @@ func TestHarnessManualReviewAfterRestart(t *testing.T) {
 	}
 	defer db.Close()
 	defer h.(*serviceWithShutdown).Shutdown()
-	if reads.Load() != 1 {
-		t.Fatalf("unexpected automatic inspection count %d", reads.Load())
+	if reads.Load() != before {
+		t.Fatalf("unexpected inspection on restart %d", reads.Load())
 	}
 
 	review := func(key, want string, expectedReads int32) {
@@ -84,10 +88,10 @@ func TestHarnessManualReviewAfterRestart(t *testing.T) {
 			t.Fatalf("repeat changed original review: %+v", repeat)
 		}
 	}
-	review("check-running", "needs_review", 2)
+	review("check-running", "needs_review", before+1)
 	replayCall(t, h, "runs", "test:next", next, 503, nil)
 	finished.Store(true)
-	review("check-completed", "confirmed", 3)
+	review("check-completed", "confirmed", before+2)
 	if upstream.started.Load() != 1 || upstream.stops.Load() != 0 {
 		t.Fatalf("starts=%d stops=%d", upstream.started.Load(), upstream.stops.Load())
 	}

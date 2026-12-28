@@ -23,7 +23,7 @@ import (
 )
 
 // The test child owns the real listener, instance lock and Runtime. Only the
-// remote Harness stays in the parent across process death.
+// remote HTTP task stays in the parent across process death.
 func TestTakeoverChild(t *testing.T) {
 	root := os.Getenv("PG_V3_CHILD_ROOT")
 	if root == "" {
@@ -91,14 +91,14 @@ func startTakeoverChild(t *testing.T, settings config.DatabaseSettings, root str
 	}
 }
 
-func TestHarnessProcessTakeover(t *testing.T) {
+func TestRemoteTaskProcessTakeover(t *testing.T) {
 	for _, mode := range []string{"start_lost", "kill", "shutdown", "paused", "rollback"} {
 		t.Run(mode, func(t *testing.T) { checkProcessTakeover(t, mode) })
 	}
 }
 
 func checkProcessTakeover(t *testing.T, mode string) {
-	upstream := &delayedHarness{terminalStatus: "cancelled"}
+	upstream := &delayedTask{terminalStatus: "cancelled"}
 	blockedPath := "/v1/tasks/" + remoteTaskID + "/cancel"
 	lostStart := mode == "start_lost" || mode == "rollback"
 	if lostStart {
@@ -107,7 +107,7 @@ func checkProcessTakeover(t *testing.T, mode string) {
 	reached := make(chan struct{}, 1)
 	release, unblock := context.WithCancel(t.Context())
 	defer unblock()
-	settings := harnessTestSettings(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	settings := remoteTestSettings(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != blockedPath {
 			upstream.ServeHTTP(w, r)
 			return
@@ -137,7 +137,7 @@ func checkProcessTakeover(t *testing.T, mode string) {
 	}
 	root := settings.StateDir
 	old := startTakeoverChild(t, settings, root)
-	plan := freezeHarnessTask(t, old)
+	plan := freezeRemoteTask(t, old)
 	body := map[string]string{"plan_id": plan.ID, "plan_digest": plan.Digest}
 	var accepted, repeat struct {
 		ID string `json:"run_id"`
@@ -146,7 +146,7 @@ func checkProcessTakeover(t *testing.T, mode string) {
 	select {
 	case <-reached:
 	case <-time.After(8 * time.Second):
-		t.Fatalf("Harness did not receive %s", blockedPath)
+		t.Fatalf("task service did not receive %s", blockedPath)
 	}
 	if mode == "shutdown" {
 		if err := old.cmd.Process.Signal(syscall.SIGTERM); err != nil {
@@ -256,14 +256,18 @@ func checkProcessTakeover(t *testing.T, mode string) {
 		err = db.QueryRowContext(t.Context(), `SELECT r.finished_at IS NULL AND r.slot_released_at IS NULL
             AND a.external_handle IS NULL AND NOT EXISTS (
                 SELECT 1 FROM run_events e WHERE e.run_id=r.run_id AND e.kind='execution_call_recorded'
-                AND e.payload #>> '{call,action}' IN ('inspect','stop'))
+                AND e.payload #>> '{call,action}' IN ('inspect','stop') AND COALESCE(e.payload #>> '{call,handle}','') NOT LIKE 'lookup:%')
             FROM runs r JOIN attempts a USING(run_id) WHERE r.run_id=$1`, accepted.ID).Scan(&isolated)
-		if err != nil || !isolated || upstream.started.Load() != 1 || upstream.stops.Load() != 0 {
+		if err != nil || !isolated || upstream.lookups.Load() != 1 || upstream.started.Load() != 1 || upstream.stops.Load() != 0 {
 			t.Fatalf("unresolved start: isolated=%v starts=%d stops=%d error=%v", isolated, upstream.started.Load(), upstream.stops.Load(), err)
 		}
 		return
 	}
 	upstream.confirmed.Store(true)
+	review := reviewOriginalTask(t, current, db, accepted.ID)
+	if review.State != "confirmed" {
+		t.Fatalf("original task not released: %+v", review)
+	}
 	verifyTimeoutReport(t, current, path, "cancelled")
 	if upstream.started.Load() != 1 || upstream.stops.Load() != 1 {
 		t.Fatalf("starts=%d stops=%d", upstream.started.Load(), upstream.stops.Load())

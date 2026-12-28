@@ -1,8 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/bootstrap"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/transport"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -26,14 +33,18 @@ func TestHTTPLoadPreview(t *testing.T) {
 	count := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.WriteHeader(204) })
 	target := httptest.NewServer(count)
 	defer target.Close()
-	settings, preview, params := loadFixture(t, count, target.URL)
+	settings, preview, params := loadFixture(t, target.URL)
+	script := []byte("export default function(sample, send){send(sample)}")
+	preview.Load.Targets[0].Script.SHA256 = fmt.Sprintf("%x", sha256.Sum256(script))
 	good := preview.Load.Targets[0]
 	settings.PreviewBindingsPath = replayConfig(t, preview)
 	h, db := replayService(t, settings)
+	files := map[string]any{}
 	freeze := func(project, endpoint, version string, values map[string]any, wantField string) planner.PlanRef {
 		t.Helper()
 		step := map[string]any{"id": "load", "target": endpoint, "capability": capability.HTTPLoadRef, "parameters": values,
 			"inputs": map[string]any{"sample": map[string]any{"artifact": contract.Ref{ID: "dataset", Version: version}}}}
+		maps.Copy(step["inputs"].(map[string]any), files)
 		var scene struct{ Configuration struct{ Ref contract.Ref } }
 		replayCall(t, h, "scenarios", "", map[string]any{"project_id": project, "name": "bench", "steps": []any{step}}, 201, &scene)
 		request := map[string]string{"scenario_id": scene.Configuration.Ref.ID, "scenario_version": scene.Configuration.Ref.Version}
@@ -94,19 +105,27 @@ func TestHTTPLoadPreview(t *testing.T) {
 		op.Inputs["sample"].Artifact.Version != "v2" || stored.Digest != plan.Digest {
 		t.Fatal("lost pinned load contract")
 	}
-	var problem struct{ Code string }
-	replayCall(t, h, "runs", plan.Generation+":load", map[string]string{"plan_id": plan.ID, "plan_digest": plan.Digest}, 422, &problem)
-	if problem.Code != "execution_binding_not_supported" {
-		t.Fatalf("unexpected rejection %q", problem.Code)
-	}
+	checkPreviewRejections(t, h, db, plan, preview)
 	var plans, runs int
 	if err := db.QueryRowContext(t.Context(), "SELECT (SELECT count(*) FROM plans),(SELECT count(*) FROM runs)").Scan(&plans, &runs); err != nil || plans != 1 || runs != 0 || calls.Load() != 0 {
 		t.Fatalf("plans=%d runs=%d external calls=%d err=%v", plans, runs, calls.Load(), err)
 	}
 	t.Run("latency_pair", func(t *testing.T) {
-		checkLatencyPreview(t, h, persistence.Plans{DB: db}, params)
+		checkLatencyPreview(t, h, persistence.Plans{DB: db}, params, preview)
 		if err := db.QueryRow("SELECT count(*) FROM runs").Scan(&runs); err != nil || runs != 0 || calls.Load() != 0 {
 			t.Fatalf("latency preview had side effects: runs=%d calls=%d err=%v", runs, calls.Load(), err)
+		}
+	})
+	t.Run("project_files", func(t *testing.T) {
+		files = uploadLoadFiles(t, h, db, script, params)
+		changed := maps.Clone(params)
+		changed["includeTimeouts"] = true
+		freeze("shop", "api", "v2", changed, "inputs.template")
+		pinned := freeze("shop", "api", "v2", params, "")
+		snapshot, err := (persistence.Plans{DB: db}).Find(t.Context(), pinned.ID)
+		var result capability.HTTPLoadIntent
+		if err != nil || json.Unmarshal(snapshot.Execution.Steps[0].Intent, &result) != nil || result.Script != files["script"].(map[string]any)["artifact"] || result.Template != files["template"].(map[string]any)["artifact"] || calls.Load() != 0 {
+			t.Fatalf("load lost file pins or started during preview: %v", err)
 		}
 	})
 	t.Run("isolated_window_ledger", func(t *testing.T) {
@@ -144,6 +163,11 @@ func checkLoadJournal(t *testing.T, store persistence.Runs, plan planner.Snapsho
 		t.Fatalf("launch without committed request: %v", err)
 	}
 	must(store.RecordCall(ctx, call))
+	duplicate := call
+	duplicate.RequestID = "another-start"
+	if err := store.RecordCall(ctx, duplicate); !errors.Is(err, persistence.ErrCallAlreadyRecorded) {
+		t.Fatalf("second native start for original attempt: %v", err)
+	}
 	must(store.ValidateStartDispatch(ctx, op, call))
 	changed := call
 	changed.Deadline = changed.Deadline.Add(-time.Second)
@@ -262,7 +286,7 @@ func checkControlDispatch(t *testing.T, store persistence.Runs, op contract.Oper
 	}
 }
 
-func checkLatencyPreview(t *testing.T, h http.Handler, plans persistence.Plans, params map[string]any) planner.Snapshot {
+func checkLatencyPreview(t *testing.T, h http.Handler, plans persistence.Plans, params map[string]any, preview config.PreviewSettings) planner.Snapshot {
 	var ordered planner.Snapshot
 	t.Helper()
 	load := map[string]any{"id": "load", "target": "api", "capability": capability.HTTPLoadRef, "parameters": params,
@@ -345,22 +369,15 @@ func checkLatencyPreview(t *testing.T, h http.Handler, plans persistence.Plans, 
 		if strings.Contains(string(view), "private-route") || !strings.Contains(string(view), "proxy-instance") || !strings.Contains(string(view), "while_running") {
 			t.Fatalf("incorrect public plan %s", view)
 		}
-		var problem struct{ Code string }
-		replayCall(t, h, "runs", ref.Generation+":blocked-"+ref.ID, map[string]string{"plan_id": ref.ID, "plan_digest": ref.Digest}, 422, &problem)
-		if problem.Code != "execution_binding_not_supported" {
-			t.Fatal(problem)
-		}
+		checkPreviewRejections(t, h, plans.DB, ref, preview)
 	}
 	return ordered
 }
 
-func loadFixture(t *testing.T, count http.Handler, endpoint string) (config.DatabaseSettings, config.PreviewSettings, map[string]any) {
+func loadFixture(t *testing.T, endpoint string) (config.DatabaseSettings, config.PreviewSettings, map[string]any) {
 	t.Helper()
-	settings := harnessTestSettings(t, count)
-	preview, err := config.ReadPreviewSettings(settings.PreviewBindingsPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	settings := config.DatabaseSettings{StateDir: testDeployment(t), URL: replayDatabase(t), Generation: "test", ArtifactRoot: t.TempDir()}
+	preview := &config.PreviewSettings{}
 	reg := func(id string) config.Registration {
 		return config.Registration{Authority: "infra", ID: id, Revision: "r1"}
 	}
@@ -386,4 +403,63 @@ func loadFixture(t *testing.T, count http.Handler, endpoint string) (config.Data
 		"windowMs": 1000, "stableMs": 5000, "maxAgeMs": 1500, "missingToleranceMs": 0,
 		"minStartsPerSecond": 4, "maxDroppedPerWindow": 0, "stopErrorBps": 500, "minSuccessBps": 9900, "maxP95Ms": 220, "includeTimeouts": false}
 	return settings, *preview, params
+}
+
+func uploadLoadFiles(t *testing.T, h http.Handler, db *sql.DB, script []byte, params any) map[string]any {
+	t.Helper()
+	var js, template struct{ Ref contract.Ref }
+	req := httptest.NewRequest(http.MethodPost, "/api/v3/project-scripts?project_id=shop", bytes.NewReader(script))
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("X-Sample-Name", "workload.js")
+	req.Header.Set("Idempotency-Key", "workload-original")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != 201 || json.Unmarshal(w.Body.Bytes(), &js) != nil {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	body, err := json.Marshal(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayCall(t, h, "parameter-templates?project_id=shop", "load-template", body, 201, &template)
+	for _, ref := range []contract.Ref{js.Ref, template.Ref} {
+		item, err := (persistence.ArtifactIndex{DB: db}).Find(t.Context(), ref)
+		if err != nil || !item.Retained || item.ExpiresAt != nil {
+			t.Fatalf("temporary retention applied to reusable project file %v: %v", ref, err)
+		}
+	}
+	files := map[string]any{}
+	files["script"] = map[string]any{"artifact": js.Ref}
+	files["template"] = map[string]any{"artifact": template.Ref}
+	return files
+}
+
+func checkPreviewRejections(t *testing.T, h http.Handler, db *sql.DB, ref planner.PlanRef, preview config.PreviewSettings) {
+	t.Helper()
+	body := map[string]string{"plan_id": ref.ID, "plan_digest": ref.Digest}
+	var problem struct{ Code string }
+	replayCall(t, h, "runs", ref.Generation+":unconfigured-"+ref.ID, body, 503, &problem)
+	if problem.Code != "run_execution_unconfigured" {
+		t.Fatal(problem)
+	}
+	dir, policies, err := bootstrap.LoadExecutionCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	checks := 0
+	service := &runtime.TrafficRuntime{Generation: ref.Generation, Policies: policies, Parent: t.Context(), Store: persistence.Runs{DB: db}, Plans: persistence.Plans{DB: db}, DeploymentPaused: func() (bool, error) { return false, nil },
+		CheckPlan: func(ctx context.Context, s planner.Snapshot) error {
+			checks++
+			return bootstrap.ValidateTrafficPlan(ctx, dir, preview, persistence.ArtifactIndex{DB: db}, s)
+		}}
+	mux := http.NewServeMux()
+	transport.RegisterRunSubmission(mux, service, false)
+	replayCall(t, mux, "runs", ref.Generation+":blocked-"+ref.ID, body, 422, &problem)
+	if problem.Code != "execution_binding_not_supported" || checks != 1 {
+		t.Fatalf("rejection %v checks %d", problem, checks)
+	}
+	var n int
+	if err := db.QueryRowContext(t.Context(), "SELECT count(*) FROM runs WHERE plan_id=$1", ref.ID).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("runs %d: %v", n, err)
+	}
 }

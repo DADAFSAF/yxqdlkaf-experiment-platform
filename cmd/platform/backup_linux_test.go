@@ -26,11 +26,12 @@ import (
 // The second database is disposable. Never use --clean or replace an existing schema.
 func TestMaintenanceBackup(t *testing.T) {
 	destination := os.Getenv("PG_V3_RESTORE_TEST_DATABASE_URL")
-	if destination == "" {
-		t.Skip("requires a separate disposable restore database and pg_dump/pg_restore")
+	reader := os.Getenv("PG_V3_RESTORE_READER_URL")
+	if destination == "" || reader == "" {
+		t.Skip("requires a disposable restore database, its read-only role and pg_dump/pg_restore")
 	}
-	upstream := &delayedHarness{terminalStatus: "cancelled"}
-	settings := harnessTestSettings(t, upstream)
+	upstream := &delayedTask{terminalStatus: "cancelled"}
+	settings := remoteTestSettings(t, upstream)
 	parent := t.TempDir()
 	var run string
 	var stream struct {
@@ -40,7 +41,7 @@ func TestMaintenanceBackup(t *testing.T) {
 	var sample artifact.Record
 	if !t.Run("source", func(t *testing.T) {
 		h, db := replayService(t, settings)
-		run = launchHarnessTimeout(t, h)
+		run = launchRemoteTimeout(t, h)
 		waitForCleanupPending(t, h, run, "cancelled")
 		upstream.confirmed.Store(true)
 		verifyTimeoutReport(t, h, run, "cancelled")
@@ -96,17 +97,22 @@ func TestMaintenanceBackup(t *testing.T) {
 	}
 	alterDump(t, dir, digest, m)
 	restored := restoreTestPoint(t, destination, dir, m, digest)
-	if reader := os.Getenv("PG_V3_RESTORE_READER_URL"); reader != "" {
-		u, e := url.Parse(reader)
-		if e != nil {
-			t.Fatal("invalid read-only verification URL")
-		}
-		q := u.Query()
-		q.Set("search_path", m.Schema)
-		u.RawQuery = q.Encode()
-		restored.URL = u.String()
-	}
 	restored.ReadOnlyArtifactRoot = mountVerificationPoint(t, dir)
+	adminURL := restored.URL
+	t.Run("owner", func(t *testing.T) { rejectRestoreService(t, restored) })
+	u, e := url.Parse(reader)
+	if e != nil {
+		t.Fatal("invalid read-only verification URL")
+	}
+	q := u.Query()
+	q.Set("search_path", m.Schema)
+	u.RawQuery = q.Encode()
+	restored.URL = u.String()
+	t.Run("source_connection", func(t *testing.T) {
+		bad := restored
+		bad.URL = settings.URL
+		rejectRestoreService(t, bad)
+	})
 	wrong := restored
 	wrong.RestoredManifestSHA256 = strings.Repeat("0", 64)
 	invalid, wrongDB, err := configureService(t.Context(), wrong, false)
@@ -126,12 +132,14 @@ func TestMaintenanceBackup(t *testing.T) {
 	if err = db.QueryRow("SELECT current_setting('transaction_read_only')::boolean").Scan(&ro); err != nil || !ro {
 		t.Fatal("restored connection is writable", err)
 	}
-	if os.Getenv("PG_V3_RESTORE_READER_URL") != "" {
-		var writable bool
-		if err = db.QueryRow("SELECT has_table_privilege('runs','INSERT,UPDATE,DELETE')").Scan(&writable); err != nil || writable {
-			t.Fatal("verification role can edit Runs", err)
-		}
+	var writable bool
+	if err = db.QueryRow("SELECT has_table_privilege('runs','INSERT,UPDATE,DELETE')").Scan(&writable); err != nil || writable {
+		t.Fatal("verification role can edit Runs", err)
 	}
+	t.Run("identity", func(t *testing.T) { checkRestoreIdentity(t, db, m) })
+	t.Run("privilege_drift", func(t *testing.T) {
+		checkRestorePrivilegeDrift(t, h, restored, adminURL, m.Schema)
+	})
 	ready := httptest.NewRecorder()
 	h.ServeHTTP(ready, httptest.NewRequest("GET", "/readyz", nil))
 	var status struct {
@@ -205,6 +213,7 @@ func addBackupFixture(t *testing.T, s config.DatabaseSettings, db *sql.DB, run s
 	if err != nil {
 		t.Fatal(err)
 	}
+	recordFixtureUses(t, db, run, sample.Ref.ID)
 	return sample
 }
 
@@ -310,7 +319,10 @@ func TestBackupSnapshotExcludesLaterVersion(t *testing.T) {
 	if len(snapshot.Versions) != 1 || snapshot.Versions[0].File != first.Ref {
 		t.Fatal("unstable snapshot scope")
 	}
-	if persistence.CheckRestoredIndex(t.Context(), db, snapshot) == nil {
+	// Keep the later-version check independent of the source identity guard.
+	other := snapshot
+	other.Database += "_another"
+	if persistence.CheckRestoredIndex(t.Context(), db, other) == nil {
 		t.Fatal("accepted a later version in the live index")
 	}
 	restored := restoreTestPoint(t, destination, dir, backupManifest{BackupSnapshot: snapshot}, "")

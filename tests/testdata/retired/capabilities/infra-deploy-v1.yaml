@@ -1,0 +1,15 @@
+kind: Capability
+metadata:
+  id: infra.middleware.deploy
+  version: v1
+  name: Infra 中间件部署确认
+  category: ops
+  tags: [infra, middleware]
+spec:
+  adapter: infra-middleware
+  defaultProvider: {id: infra-middleware, version: v1}
+  targetKind: infra-middleware
+  parameters: {}
+  inputs: []
+  outputs: []
+  requiredActions: [start, inspect]

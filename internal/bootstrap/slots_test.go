@@ -42,7 +42,7 @@ func TestDeploymentSlots(t *testing.T) {
 func TestRecordingCapacityBeforeReadiness(t *testing.T) {
 	reg := config.Registration{ID: "fixture", Authority: "fixture", Revision: "1"}
 	settings := config.PreviewSettings{Location: reg, RecordingToolSHA256: strings.Repeat("a", 64), Targets: []config.HTTPTarget{{Registration: reg, ProjectID: "shop", URL: "https://fixture.invalid"}}}
-	step := planner.ExecutionStep{ID: "one", Target: targetIdentity(reg)}
+	step := planner.ExecutionStep{ID: "one", Capability: recordingRef, Target: targetIdentity(reg)}
 	step.Binding.ExecutorImplementation.ID = capability.NativeExecutor
 	next := step
 	next.ID = "two"
@@ -73,13 +73,13 @@ func TestCaptureOpenOverlapAdmission(t *testing.T) {
 	capture := planner.ExecutionStep{ID: "capture", Capability: contract.Ref{ID: capability.HTTPRecordID, Version: "v1"}}
 	capture.Binding.ExecutorImplementation.ID = capability.NativeExecutor
 	capture.Target.ResourceID = "source"
-	task := planner.ExecutionStep{ID: "task", Capability: capability.HarnessTaskRef, Dependencies: []scenario.Dependency{{Step: "capture", Gate: scenario.WhileRunning}}}
+	task := planner.ExecutionStep{ID: "task", Capability: capability.HTTPTaskRef, AdapterContract: contract.Ref{ID: capability.HTTPTaskAdapter, Version: "v1"}, Dependencies: []scenario.Dependency{{Step: "capture", Gate: scenario.WhileRunning}}}
 	task.Target.ResourceID = "agent"
-	task.Binding.ExecutorImplementation.ID = capability.HarnessExecutor
+	task.Binding.ExecutorImplementation.ID = "remote-task"
 	d := recordingDeployment{
-		pools:   map[string]planner.StartCapacity{capability.NativeExecutor: {Pool: "native", Slots: 1, UntilExit: true}, capability.HarnessExecutor: {Pool: "remote", Slots: 1}},
+		pools:   map[string]planner.StartCapacity{capability.NativeExecutor: {Pool: "native", Slots: 1, UntilExit: true}, "remote-task": {Pool: "remote", Slots: 1}},
 		targets: map[string]config.HTTPTarget{"source": {ProjectID: "shop"}},
-		harness: &harnessDeployment{targets: map[string]config.HarnessTarget{"agent": {ProjectID: "shop"}}},
+		tasks:   map[string]config.HTTPTask{"agent": {ProjectID: "shop"}},
 	}
 	plan := planner.Execution{ProjectID: "shop", Steps: []planner.ExecutionStep{task, capture}}
 	if err := d.checkExecution(t.Context(), plan); err == nil {
@@ -89,6 +89,11 @@ func TestCaptureOpenOverlapAdmission(t *testing.T) {
 	if err := d.checkExecution(t.Context(), plan); err != nil {
 		t.Fatal(err)
 	}
+	plan.Steps[0].Binding.InspectOnly = true
+	if err := d.checkExecution(t.Context(), plan); err == nil {
+		t.Fatal("accepted child without stop")
+	}
+	plan.Steps[0].Binding.InspectOnly = false
 	plan.Steps[1].StopAfter = &scenario.Dependency{Step: task.ID, Gate: scenario.AfterSuccess}
 	if err := d.checkExecution(t.Context(), plan); err != nil {
 		t.Fatal(err)

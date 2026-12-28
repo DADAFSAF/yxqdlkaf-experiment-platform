@@ -21,8 +21,18 @@ func TestK6Intervention(t *testing.T) {
 	if os.Getenv("PG_V3_TEST_TOXIPROXY") == "" {
 		t.Skip("requires isolated Toxiproxy 2.13.0")
 	}
-	for _, mode := range []string{"paired_normal", "paired_missing_window", "paired_before", "paired_after", "paired_gap", "paired_cancel", "paired_outage"} {
-		t.Run(mode, func(t *testing.T) { testK6(t, mode) })
+	interventionCases(t, testK6)
+}
+
+// Exercise the same k6 and PostgreSQL paths when only the proxy binary is absent.
+func TestK6InterventionContract(t *testing.T) {
+	interventionCases(t, func(t *testing.T, mode string) { testK6WithProxy(t, mode, pairedProxyFixture) })
+}
+
+func interventionCases(t *testing.T, run func(*testing.T, string)) {
+	t.Helper()
+	for _, mode := range []string{"paired_counter", "paired_counter_wrong", "paired_counter_zero", "paired_normal", "paired_prepared", "paired_prepare_failed", "paired_missing_window", "paired_before", "paired_after", "paired_gap", "paired_cancel", "paired_outage"} {
+		t.Run(mode, func(t *testing.T) { run(t, mode) })
 	}
 }
 
@@ -56,6 +66,11 @@ type interventionRouter struct {
 	gap      bool
 }
 
+func (r interventionRouter) Collect(ctx context.Context, c contract.CollectCall) (contract.CollectReceipt, error) {
+	return r.ExecutionRouter.(interface {
+		Collect(context.Context, contract.CollectCall) (contract.CollectReceipt, error)
+	}).Collect(ctx, c)
+}
 func (r interventionRouter) Start(ctx context.Context, c contract.StartCall) (contract.StartReceipt, error) {
 	out, err := r.ExecutionRouter.Start(ctx, c)
 	if err == nil && out.Delivery == contract.Dispatched && c.Intent.Provider.ID == capability.ToxiproxyImplementation {
@@ -81,14 +96,6 @@ func checkLoadIntervention(t *testing.T, settings config.DatabaseSettings, db *s
 	rt := service.(*runtime.TrafficRuntime)
 	if mode == "paired_missing_window" {
 		rt.Store = &missingLoadWindow{Runs: runs}
-	}
-	// Permit just the fixture already frozen and rejected at the public API.
-	// All launches, live windows and cleanup use the actual Linux deployment.
-	rt.CheckPlan = func(_ context.Context, p planner.Snapshot) error {
-		if p.ID != plan.ID || p.Digest != plan.Digest {
-			return runtime.ErrUnsupportedPlan
-		}
-		return nil
 	}
 	failure := make(chan error, 1)
 	rt.ReportError = func(e error) { failure <- e }
@@ -120,10 +127,22 @@ func checkLoadIntervention(t *testing.T, settings config.DatabaseSettings, db *s
 			break
 		}
 	}
+	if mode == "paired_outage" {
+		if !ledger.dropped.Load() {
+			t.Fatal("did not exercise storage outage")
+		}
+	} else if injected.Load() == (mode == "paired_before") {
+		t.Fatal("unexpected intervention dispatch")
+	}
+	checkInterventionEvents(t, ctx, db, run.RunID, mode)
+}
+
+func checkInterventionEvents(t *testing.T, ctx context.Context, db *sql.DB, id, mode string) {
+	t.Helper()
 	var status, code string
 	var creates, ready, confirmed, recovered int
 	var lifetime float64
-	err = db.QueryRowContext(ctx, `SELECT s.status,COALESCE(s.error_code,''),
+	err := db.QueryRowContext(ctx, `SELECT s.status,COALESCE(s.error_code,''),
  count(*) FILTER(WHERE e.kind='execution_call_recorded' AND e.step_key='delay' AND e.payload#>>'{call,action}'='start'),
  count(*) FILTER(WHERE e.kind='step_ready' AND e.payload ? 'load_observation_seq'),
  count(*) FILTER(WHERE e.kind='proxy_removal_confirmed'),
@@ -132,23 +151,23 @@ func checkLoadIntervention(t *testing.T, settings config.DatabaseSettings, db *s
     (e.payload#>>'{result,latency,window_end}')::timestamptz-(e.payload#>>'{result,latency,window_start}')::timestamptz=interval '500 milliseconds'),
  COALESCE(extract(epoch FROM (max(e.observed_at) FILTER(WHERE e.kind='proxy_removal_confirmed') -
     min(e.observed_at) FILTER(WHERE e.kind='execution_receipt_recorded' AND e.step_key='delay' AND e.payload#>>'{fact,call,action}'='start'))),0)
- FROM step_runs s JOIN run_events e USING(run_id) WHERE s.run_id=$1 AND s.step_key='delay' GROUP BY s.status,s.error_code`, run.RunID).Scan(&status, &code, &creates, &ready, &confirmed, &recovered, &lifetime)
+ FROM step_runs s JOIN run_events e USING(run_id) WHERE s.run_id=$1 AND s.step_key='delay' GROUP BY s.status,s.error_code`, id).Scan(&status, &code, &creates, &ready, &confirmed, &recovered, &lifetime)
 	proxyOK(t, err)
 	t.Logf("delay=%s code=%s ready=%d starts=%d confirmed=%d recovery=%d lifetime=%.3fs", status, code, ready, creates, confirmed, recovered, lifetime)
-	checkInterventionReport(t, ctx, db, run.RunID, mode)
+	checkInterventionReport(t, ctx, db, id, mode)
 	if mode == "paired_before" {
-		if status != "skipped" || injected.Load() || creates+confirmed+recovered != 0 {
+		if status != "skipped" || creates+confirmed+recovered != 0 {
 			t.Fatal("unexpected intervention after early exit")
 		}
 		return
 	}
 	if mode == "paired_outage" {
-		if !ledger.dropped.Load() || creates != 1 || confirmed != 1 || recovered != 0 || code != "storage_outage" {
+		if creates != 1 || confirmed != 1 || recovered != 0 || code != "storage_outage" {
 			t.Fatal("storage interruption not reconciled")
 		}
 		return
 	}
-	if !injected.Load() || creates != 1 || ready != 1 || confirmed != 1 {
+	if creates != 1 || ready != 1 || confirmed != 1 {
 		t.Fatal("missing original creation or cleanup")
 	}
 	if mode == "paired_normal" || mode == "paired_missing_window" {

@@ -7,6 +7,7 @@ import (
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/config"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/capability"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/planner"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/scenario"
 )
 
@@ -64,6 +65,18 @@ func TestLatencyRouteRegistration(t *testing.T) {
 		material, err := deployment.resolve(t.Context(), step, p)
 		if err != nil {
 			t.Fatal(err)
+		}
+		frozen := planner.ExecutionStep{AdapterContract: material.AdapterContract, Binding: material.Binding,
+			Target: material.Target, Intent: material.Intent, Limits: material.Limits, Cleanup: material.Cleanup, BudgetMS: material.BudgetMS}
+		adapter := previewAdapters[step.Capability]
+		if !adapter.matchesTrafficBinding(frozen, material) {
+			t.Fatal("rejected original route")
+		}
+		for _, cleanup := range []json.RawMessage{nil, []byte(`{"proxy_name":"different"}`)} {
+			frozen.Cleanup = cleanup
+			if adapter.matchesTrafficBinding(frozen, material) {
+				t.Fatal("accepted missing or changed removal route")
+			}
 		}
 		return material.Binding.ContractDigest
 	}

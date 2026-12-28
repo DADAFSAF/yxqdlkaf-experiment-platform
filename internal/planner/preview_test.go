@@ -15,16 +15,17 @@ import (
 
 func TestResolveExplicitZeroFalseAndEmptyList(t *testing.T) {
 	schema := map[string]contract.Parameter{
-		"count":    {Type: "integer", Default: 30},
+		"count":    {AllowOverride: true, Type: "integer", Default: 30},
 		"enabled":  {Type: "boolean", Default: true},
-		"tags":     {Type: "array", Default: []string{"default"}},
+		"tags":     {AllowOverride: true, Type: "array", Default: []string{"default"}},
 		"optional": {Type: "string"},
 	}
 	saved := map[string]json.RawMessage{"count": json.RawMessage("8"), "enabled": json.RawMessage("false")}
+	if _, err := ResolveParameters("step", schema, saved, map[string]json.RawMessage{"enabled": json.RawMessage("true")}, ParameterPolicy{}); err == nil {
+		t.Fatal("undeclared override accepted")
+	}
 	overrides := map[string]json.RawMessage{"count": json.RawMessage("0"), "tags": json.RawMessage("[]")}
-	values, err := ResolveParameters("step", schema, saved, overrides, ParameterPolicy{
-		AllowOverride: map[string]bool{"count": true, "tags": true},
-	})
+	values, err := ResolveParameters("step", schema, saved, overrides, ParameterPolicy{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,8 +70,7 @@ func TestPreviewServiceFreezesEffectiveParameterAndRejectsLimit(t *testing.T) {
 		Scenarios: singleScene{sc}, Catalog: directory,
 		Freezer: Freezer{Store: store, CurrentGeneration: func(context.Context) (string, error) { return "g1", nil }},
 		Policies: map[contract.Ref]ParameterPolicy{capability: {
-			AllowOverride: map[string]bool{"durationSeconds": true},
-			HardBounds:    map[string]ParameterBounds{"durationSeconds": {Maximum: &limit}},
+			HardBounds: map[string]ParameterBounds{"durationSeconds": {Maximum: &limit}},
 		}},
 		ResolveCandidate: func(_ context.Context, step scenario.Step, provider contract.Provider) (StepMaterial, error) {
 			resolverCalls++

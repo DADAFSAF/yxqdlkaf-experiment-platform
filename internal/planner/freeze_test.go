@@ -132,3 +132,27 @@ func (s *previewStore) Find(_ context.Context, id string) (Snapshot, error) {
 	}
 	return result, nil
 }
+
+func TestDigestKeepsToolIdentitySeparateFromSelection(t *testing.T) {
+	e := testExecution()
+	initial, err := ExecutionDigest(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, basis := range []SelectionBasis{DefaultProvider, ExplicitProvider, UniqueProvider} {
+		e.Steps[0].Basis = basis
+		if got, err := ExecutionDigest(e); err != nil || got != initial || e.Steps[0].Basis != basis {
+			t.Fatalf("basis %s changed execution or was erased: %v", basis, err)
+		}
+	}
+	originalSHA := e.Steps[0].Binding.ToolArtifactSHA256
+	e.Steps[0].Binding.ToolArtifactSHA256 = strings.Repeat("c", 64)
+	if changed, err := ExecutionDigest(e); err != nil || changed == initial {
+		t.Fatal("same contract with a different executable must change the execution digest", err)
+	}
+	e.Steps[0].Binding.ToolArtifactSHA256 = originalSHA
+	e.Steps[0].Binding.Provider.Version = "v2"
+	if changed, err := ExecutionDigest(e); err != nil || changed == initial {
+		t.Fatal("changed tool version must change execution digest", err)
+	}
+}

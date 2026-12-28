@@ -7,7 +7,12 @@ on:
       - go.sum
       - .go-version
       - scripts/check/**
+      - tests/test_architecture_gate.py
       - catalog/**
+      - contracts/**
+      - migrations/**
+      - config/**
+      - integrations/**
       - .github/workflows/go.yml
   push:
     paths:
@@ -16,7 +21,12 @@ on:
       - go.sum
       - .go-version
       - scripts/check/**
+      - tests/test_architecture_gate.py
       - catalog/**
+      - contracts/**
+      - migrations/**
+      - config/**
+      - integrations/**
       - .github/workflows/go.yml
 permissions:
   contents: read
@@ -37,6 +47,9 @@ jobs:
           --health-interval 3s --health-timeout 3s --health-retries 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-go@v5
         with:
           go-version-file: .go-version
@@ -48,5 +61,7 @@ jobs:
           fi
       - run: python3 scripts/check/project.py go
         env:
+          PG_ARCH_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          PG_ARCH_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           PG_V3_TEST_DATABASE_URL: postgres://v3check:ephemeral_ci@127.0.0.1:${{ job.services.postgres.ports[5432] }}/proving_ground_test?sslmode=disable
           PG_V3_RESTORE_TEST_DATABASE_URL: postgres://v3check:ephemeral_ci@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres?sslmode=disable

@@ -44,6 +44,11 @@ func TestAmbiguousWritesNeverReplayOrPublishPartialReceipts(t *testing.T) {
 		{"lost after save", "create -", "{}", "", 0},
 		{"truncated", "submit --key k -", plan, `{"run_id":"abc"`, 202},
 		{"empty receipt", "submit --key k -", plan, `{}`, 202},
+		{"two runs", "submit --key k -", plan, `{"run_id":"other","run_\u0069d":"abc","status":"accepted"}`, 202},
+		{"conflicting intake error", "submit --key k -", plan, `{"code":"persistence_unavailable","CODE":"run_intake_paused"}`, 503},
+		{"wrong refusal status", "submit --key k -", plan, `{"code":"run_intake_paused"}`, 502},
+		{"wrong refusal operation", "create -", "{}", `{"code":"run_intake_paused"}`, 503},
+		{"mixed scenario", "create -", `{"project_id":"shop"}`, `{"configuration":{"project_id":"shop","ref":{"id":"other","id":"abc","version":"v1"}}}`, 201},
 		{"retry returned original run", "submit --key k --retry-of old -", plan, `{"run_id":"old","status":"failed"}`, 202},
 		{"wrong status", "submit --key k -", plan, `{"run_id":"abc","status":"accepted"}`, 200},
 		{"wrong first version", "create -", `{"project_id":"shop"}`, `{"configuration":{"project_id":"shop","ref":{"id":"abc","version":"v2"}}}`, 201},
@@ -79,7 +84,7 @@ func TestAmbiguousWritesNeverReplayOrPublishPartialReceipts(t *testing.T) {
 			if code == 0 || out != "" || !strings.Contains(diag, "outcome unconfirmed") || count.Load() != 1 {
 				t.Fatal(code, out, diag, count.Load())
 			}
-			if tc.status == 503 && !strings.Contains(diag, "HTTP 503: "+tc.response) {
+			if tc.status == 503 && tc.name != "conflicting intake error" && !strings.Contains(diag, "HTTP 503: "+tc.response) {
 				t.Fatal(diag)
 			}
 		})
@@ -227,5 +232,55 @@ func TestAmbiguousPlanNeverSent(t *testing.T) {
 		if code, out, _ := invoke(t, s, input, "submit", "--key", "key", "-"); code == 0 || out != "" {
 			t.Fatal(extra)
 		}
+	}
+}
+
+func TestRunHandoffReceipts(t *testing.T) {
+	stream := strings.Repeat("a", 64)
+	cancel := "cancel --event-stream-version " + stream + " --key stop --reason manual r"
+	const pending = `{"run_id":"r","request_id":"q","status":"running"`
+	const report = `{"run_id":"r","report_id":"r-report","version":"v1"`
+	published := report + `,"state":"completed","event_stream_version":"` + stream + `"`
+	for _, tc := range []struct {
+		name, command, reply string
+		status               int
+		accept               bool
+	}{
+		{"registered only", cancel, pending + `,"stop_requested":false,"open_recovery_case":false}`, 202, true},
+		{"repeated intent", cancel, pending + `,"stop_requested":true,"stop_intent_id":"first","open_recovery_case":false}`, 202, true},
+		{"terminal with open case", cancel, `{"run_id":"r","request_id":"q","status":"failed","stop_requested":false,"open_recovery_case":true}`, 200, true},
+		{"missing decision", cancel, pending + `,"open_recovery_case":false}`, 202, false},
+		{"missing recovery state", cancel, pending + `,"stop_requested":false}`, 202, false},
+		{"intent missing", cancel, pending + `,"stop_requested":true,"open_recovery_case":false}`, 202, false},
+		{"contradictory intent", cancel, pending + `,"stop_requested":false,"open_recovery_case":false,"stop_intent_id":"first"}`, 202, false},
+		{"overwritten stop", cancel, pending + `,"stop_requested":true,"STOP_REQUESTED":false,"open_recovery_case":false}`, 202, false},
+		{"overwritten result", "report r", published + `,"result":{"run_status":"running","run_status":"completed"}}`, 200, false},
+		{"overwritten stream", "events --event-stream-version " + stream + " --after-seq 0 r", `{"event_stream_version":"old","event_stream_version":"` + stream + `","events":[],"next_after_seq":0,"has_more":false}`, 200, false},
+		{"overwritten event", "events --event-stream-version " + stream + " --after-seq 0 r", `{"event_stream_version":"` + stream + `","events":[{"seq":9,"seq":1}],"next_after_seq":1,"has_more":false}`, 200, false},
+		{"user keys", "report r", published + `,"result":{"run_status":"completed","values":{"SKU":1,"sku":2,"商品":9007199254740993}}}`, 200, true},
+		{"published", "report r", published + `,"result":{"run_status":"cancelled"}}`, 200, true},
+		{"report identity only", "report r", report + `}`, 200, false},
+		{"no result", "report r", published + `,"result":null}`, 200, false},
+		{"still running", "report r", published + `,"result":{"run_status":"running"}}`, 200, false},
+		{"missing stream", "report r", report + `,"state":"completed","result":{"run_status":"failed"}}`, 200, false},
+		{"unpublished", "report r", report + `,"state":"pending","event_stream_version":"` + stream + `","result":{"run_status":"failed"}}`, 200, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.reply)
+			}))
+			defer srv.Close()
+			code, out, diag := invoke(t, srv, "", strings.Fields(tc.command)...)
+			if calls.Load() != 1 || (code == 0) != tc.accept || tc.accept && strings.TrimSpace(out) != tc.reply || !tc.accept && out != "" {
+				t.Fatalf("calls=%d code=%d stdout=%q diagnostic=%q", calls.Load(), code, out, diag)
+			}
+			if !tc.accept && tc.command == cancel && !strings.Contains(diag, "outcome unconfirmed") {
+				t.Fatal(diag)
+			}
+		})
 	}
 }

@@ -14,6 +14,20 @@ import (
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
 )
 
+func TestVerifiedToolFailureReasons(t *testing.T) {
+	root := t.TempDir()
+	source, target := filepath.Join(root, "tool"), filepath.Join(root, "verified")
+	if err := copyExecutable(t.Context(), source, target, nil, 100); !errors.Is(err, contract.ErrToolUnavailable) {
+		t.Fatalf("absent: %v", err)
+	}
+	if err := os.WriteFile(source, []byte("changed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyExecutable(t.Context(), source, target, make([]byte, 32), 100); !errors.Is(err, contract.ErrToolMismatch) {
+		t.Fatalf("digest: %v", err)
+	}
+}
+
 func TestLocalProcessVerifiedStartAndStop(t *testing.T) {
 	cgroup := os.Getenv("PG_V3_TEST_CGROUP")
 	if cgroup == "" {

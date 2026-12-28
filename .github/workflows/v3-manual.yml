@@ -4,6 +4,7 @@ on:
     paths:
       - docs/planning/proving-ground-v3-implementation.md
       - scripts/check/doc_anchors.py
+      - scripts/check/delivery.py
       - scripts/package_release.py
       - infra-deploy.yml
       - tests/test_v3_checks.py
@@ -12,6 +13,7 @@ on:
     paths:
       - docs/planning/proving-ground-v3-implementation.md
       - scripts/check/doc_anchors.py
+      - scripts/check/delivery.py
       - scripts/package_release.py
       - infra-deploy.yml
       - tests/test_v3_checks.py

@@ -40,6 +40,10 @@ func TestStepSchedulerDrainsAfterCommitFailure(t *testing.T) {
 	store := blockedStepStore{entered: make(chan string, 3), release: map[string]chan struct{}{"first": make(chan struct{}), "peer": make(chan struct{})}, failure: errors.New("step transaction failed")}
 	r := TrafficRuntime{Parent: t.Context(), Store: store}
 	plan := planner.Execution{Steps: []planner.ExecutionStep{{ID: "first"}, {ID: "peer"}, {ID: "third"}}}
+	for i := range plan.Steps {
+		plan.Steps[i].Capability = contract.Ref{ID: capability.HTTPReplayID, Version: "v1"}
+		plan.Steps[i].AdapterContract = contract.Ref{ID: capability.HTTPReplayAdapter, Version: "v1"}
+	}
 	done := make(chan error, 1)
 	// Expired steps have no external attempt, but still need durable completion.
 	go func() {
@@ -81,21 +85,34 @@ func TestStepSchedulerDrainsAfterCommitFailure(t *testing.T) {
 }
 
 func TestSharedStepResources(t *testing.T) {
-	recorder := planner.ExecutionStep{ID: "capture", Capability: contract.Ref{ID: capability.HTTPRecordID}}
+	recorder := planner.ExecutionStep{ID: "capture", Capability: contract.Ref{ID: capability.HTTPRecordID, Version: "v1"}, AdapterContract: contract.Ref{ID: capability.HTTPRecordAdapter, Version: "v1"}}
 	active := activeSteps{"capture": recorder}
 	budget := newModelAllowance(planner.Execution{})
 	recorder.ID = "another"
-	if !active.conflicts(recorder, budget) {
+	recorder.Capability = contract.Ref{ID: "quality.trace", Version: "v1"}
+	policies, err := NewStepPolicies(map[contract.Ref]contract.Ref{recorder.Capability: recorder.AdapterContract, active["capture"].Capability: recorder.AdapterContract})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resources := map[string]string{}
+	for _, s := range []planner.ExecutionStep{recorder, active["capture"]} {
+		policy, err := policies.policyFor(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resources[s.ID] = policy.exclusive
+	}
+	if !active.conflicts(recorder, budget, resources) {
 		t.Fatal("recorder port reused concurrently")
 	}
-	if active.conflicts(planner.ExecutionStep{ID: "replay", Capability: contract.Ref{ID: capability.HTTPReplayID}}, budget) {
+	if active.conflicts(planner.ExecutionStep{ID: "replay", Capability: contract.Ref{ID: capability.HTTPReplayID}}, budget, resources) {
 		t.Fatal("independent replay blocked")
 	}
 	first := planner.ExecutionStep{ID: "one", Limits: map[string]int64{"model_calls": 1}}
 	second := planner.ExecutionStep{ID: "two", Limits: first.Limits}
 	budget = newModelAllowance(planner.Execution{Steps: []planner.ExecutionStep{first, second}, ModelBudget: &planner.ModelBudget{Limit: 1}})
 	active = activeSteps{"one": first}
-	if !active.conflicts(second, budget) {
+	if !active.conflicts(second, budget, resources) {
 		t.Fatal("second task consumed unsettled model allowance")
 	}
 }

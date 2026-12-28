@@ -27,6 +27,11 @@ func TestTrafficRecoveryClosesOnlyStepsWithConfirmedNonDelivery(t *testing.T) {
 			StartRecorded: true}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			for i := range tc.attempt {
+				a := &tc.attempt[i]
+				a.RunID, a.OperationType, a.BindingDigest = "run", "start", "frozen"
+				a.Provider, a.Executor = recoveryTestBinding().ProviderImplementation, recoveryTestBinding().ExecutorImplementation
+			}
 			store := &trafficRecoveryFixture{}
 			recovery := TrafficRecovery{Store: store, Plans: store}
 			err := recovery.Sweep(t.Context(), []contract.RecoveryRun{{RunID: "run", PlanID: "plan",
@@ -49,7 +54,7 @@ type trafficRecoveryFixture struct {
 
 func (f *trafficRecoveryFixture) Find(context.Context, string) (planner.Snapshot, error) {
 	return planner.Snapshot{Execution: planner.Execution{Steps: []planner.ExecutionStep{
-		{ID: "record", Capability: contract.Ref{ID: capability.HTTPRecordID, Version: "v1"}},
+		{ID: "record", Binding: recoveryTestBinding(), Capability: contract.Ref{ID: capability.HTTPRecordID, Version: "v1"}, AdapterContract: contract.Ref{ID: capability.HTTPRecordAdapter, Version: "v1"}},
 	}}}, nil
 }
 
@@ -68,7 +73,7 @@ func (f *trafficRecoveryFixture) CompleteTrafficRun(context.Context, string, boo
 }
 
 func TestRecoveryRequiresNativeRelease(t *testing.T) {
-	attempt := contract.RecoveryAttempt{RunID: "run", StepKey: "record", AttemptID: "attempt", OperationID: "operation",
+	attempt := contract.RecoveryAttempt{OperationType: "start", Provider: recoveryTestBinding().ProviderImplementation, BindingDigest: "frozen", RunID: "run", StepKey: "record", AttemptID: "attempt", OperationID: "operation",
 		Handle: "native", StartRecorded: true, Reclaimed: true, Executor: contract.Ref{ID: capability.NativeExecutor, Version: "v1"}}
 	pending := []contract.RecoveryRun{{RunID: "run", PlanID: "plan", Status: "running", TerminalIncomplete: true, Attempts: []contract.RecoveryAttempt{attempt}}}
 	store := &trafficRecoveryFixture{}
@@ -95,4 +100,8 @@ func TestRecoveryRequiresNativeRelease(t *testing.T) {
 	if err := recovery.Sweep(t.Context(), pending); err != nil || !store.finished || calls != 2 || len(store.steps) != 1 || store.steps[0].FailureCode != "recovery_result_unconfirmed" {
 		t.Fatalf("release retry: %v %+v", err, store)
 	}
+}
+
+func recoveryTestBinding() planner.ExecutionBinding {
+	return planner.ExecutionBinding{ContractDigest: "frozen", ProviderImplementation: contract.Ref{ID: "tool", Version: "v1"}, ExecutorImplementation: contract.Ref{ID: capability.NativeExecutor, Version: "v1"}}
 }

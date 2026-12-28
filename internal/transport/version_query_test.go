@@ -54,7 +54,7 @@ func (p *versionProbe) ListEvidence(context.Context, string, string, int) ([]str
 func TestVersionQueryScope(t *testing.T) {
 	p := &versionProbe{}
 	mux := http.NewServeMux()
-	for _, err := range []error{RegisterRunQueries(mux, p, "generation"), RegisterRunReports(mux, p, "generation"), RegisterEvidenceQueries(mux, p, nil), RegisterScenarios(mux, p, false)} {
+	for _, err := range []error{RegisterRunQueries(mux, p, "generation"), RegisterRunReports(mux, p, "generation"), RegisterEvidenceQueries(mux, p, nil, false), RegisterScenarios(mux, p, false)} {
 		if err != nil {
 			t.Fatal(err)
 		}

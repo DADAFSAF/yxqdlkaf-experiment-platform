@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -12,12 +14,14 @@ import (
 	"time"
 
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/config"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/bootstrap"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/capability"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/persistence"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/planner"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/runtime"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/scenario"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/transport"
 )
 
 func resetApproval() *config.ResetApproval {
@@ -33,16 +37,33 @@ func resetSelection(target config.LoadTarget) scenario.ResetRequest {
 	return scenario.ResetRequest{Step: "load", Target: ref(target.Registration), Machine: ref(target.Machine), Scope: ref(target.ResetScope), Approval: ref(target.ResetApproval.Registration)}
 }
 
+// Reproduce an archived preview in an isolated database. Production can
+// read this plan, but cannot create it or turn it into an executable plan.
+func archivedResetPreview(t *testing.T, settings config.DatabaseSettings, db *sql.DB) http.Handler {
+	t.Helper()
+	directory, err := bootstrap.LoadCatalog()
+	proxyOK(t, err)
+	deployment, err := config.ReadPreviewSettings(settings.PreviewBindingsPath)
+	proxyOK(t, err)
+	freezer := planner.Freezer{Store: persistence.Plans{DB: db}, CurrentGeneration: func(context.Context) (string, error) { return settings.Generation, nil }}
+	service, err := bootstrap.RecordingPreview(directory, persistence.Scenarios{DB: db}, freezer, *deployment, previewFiles{ArtifactIndex: persistence.ArtifactIndex{DB: db}})
+	proxyOK(t, err)
+	mux := http.NewServeMux()
+	proxyOK(t, transport.RegisterPreview(mux, directory, service, bootstrap.DefaultRecordingBudgetMS, false))
+	return mux
+}
+
 func TestResetPreview(t *testing.T) {
 	rejectTraffic := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("preview performed a remote operation") })
 	target := httptest.NewServer(rejectTraffic)
 	defer target.Close()
-	settings, preview, params := loadFixture(t, rejectTraffic, target.URL)
+	settings, preview, params := loadFixture(t, target.URL)
 	grant := resetApproval()
 	grant.ExpectedMount = &contract.ResetBaseline{RootUUID: "private-root-uuid", MountStatus: "root_lvm"}
 	preview.Load.Targets[0].ResetApproval = grant
 	settings.PreviewBindingsPath = replayConfig(t, preview)
 	h, db := replayService(t, settings)
+	archive := archivedResetPreview(t, settings, db)
 	selection := resetSelection(preview.Load.Targets[0])
 	step := map[string]any{"id": "load", "target": "api", "capability": capability.HTTPLoadRef, "parameters": params,
 		"inputs": map[string]any{"sample": map[string]any{"artifact": contract.Ref{ID: "dataset", Version: "v2"}}}}
@@ -68,7 +89,7 @@ func TestResetPreview(t *testing.T) {
 			Code, Field string
 			Step        string `json:"step_key"`
 		}
-		replayCall(t, h, "plans", "", save(&bad), 422, &rejection)
+		replayCall(t, archive, "plans", "", save(&bad), 422, &rejection)
 		if rejection.Code != "invalid_plan" || rejection.Field != "reset" || rejection.Step != "load" {
 			t.Fatalf("unlocalized rejection %+v", rejection)
 		}
@@ -90,7 +111,7 @@ func TestResetPreview(t *testing.T) {
 	request := map[string]any{"scenario_id": src["scenario_id"], "scenario_version": src["scenario_version"],
 		"target_overrides": map[string]string{"load": "other-service"}}
 	var rejection struct{ Field string }
-	replayCall(t, h, "plans", "", request, 422, &rejection)
+	replayCall(t, archive, "plans", "", request, 422, &rejection)
 	if rejection.Field != "reset" {
 		t.Fatalf("target override lost reset guard: %+v", rejection)
 	}
@@ -101,7 +122,7 @@ func TestResetPreview(t *testing.T) {
 	unapproved := save(&other)
 	step["target"] = selection.Target.ID
 	rejection.Field = ""
-	replayCall(t, h, "plans", "", unapproved, 422, &rejection)
+	replayCall(t, archive, "plans", "", unapproved, 422, &rejection)
 	if rejection.Field != "reset" {
 		t.Fatalf("missing approval: %+v", rejection)
 	}
@@ -110,8 +131,18 @@ func TestResetPreview(t *testing.T) {
 	if ordinary.Reset != nil {
 		t.Fatal("deployment approval implicitly requested reset")
 	}
+	var missing struct {
+		Field string
+		Step  string `json:"step_key"`
+	}
+	replayCall(t, h, "plans", "", src, 422, &missing)
+	var count int
+	proxyOK(t, db.QueryRowContext(t.Context(), "SELECT count(*) FROM plans").Scan(&count))
+	if missing.Field != "reset" || missing.Step != "load" || count != 1 {
+		t.Fatalf("unexpected reset preview: %+v plans=%d", missing, count)
+	}
 	var raw json.RawMessage
-	replayCall(t, h, "plans", "", src, 201, &raw)
+	replayCall(t, archive, "plans", "", src, 201, &raw)
 	read := func() projection {
 		t.Helper()
 		var view projection
@@ -136,7 +167,7 @@ func TestResetPreview(t *testing.T) {
 		"dependencies": []any{map[string]string{"step": "load", "gate": "while_running"}}}
 	var paired struct{ Configuration struct{ Ref contract.Ref } }
 	replayCall(t, h, "scenarios", "", map[string]any{"project_id": "shop", "name": "paired", "reset": selection, "steps": []any{fault, step}}, 201, &paired)
-	replayCall(t, h, "plans", "", map[string]string{"scenario_id": paired.Configuration.Ref.ID, "scenario_version": paired.Configuration.Ref.Version}, 201, &raw)
+	replayCall(t, archive, "plans", "", map[string]string{"scenario_id": paired.Configuration.Ref.ID, "scenario_version": paired.Configuration.Ref.Version}, 201, &raw)
 	if !reflect.DeepEqual(read().Reset, r) {
 		t.Fatal("intervention changed reset selection")
 	}
@@ -181,5 +212,36 @@ func TestResetPreview(t *testing.T) {
 		FROM runs r WHERE run_id='reset-pending'`).Scan(&isolated)
 	if err != nil || !isolated {
 		t.Fatalf("recovery lost isolation or created an operation: %v", err)
+	}
+}
+
+func TestRetiredResetPreview(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("retired route contacted") }))
+	defer target.Close()
+	for _, mode := range []string{"provider", "executor"} {
+		t.Run(mode, func(t *testing.T) {
+			settings, preview, params := loadFixture(t, target.URL)
+			load := &preview.Load.Targets[0]
+			load.ResetApproval = resetApproval()
+			route := fixtureResetRoute(target.URL)
+			if mode == "provider" {
+				route.Provider.ID = "infra-machine-reset"
+			} else {
+				route.Executor.ID = "infra-http"
+			}
+			load.ResetApproval.Route = &route
+			settings.PreviewBindingsPath = replayConfig(t, preview)
+			h, db := replayService(t, settings)
+			step := map[string]any{"id": "load", "target": "api", "capability": capability.HTTPLoadRef, "parameters": params, "inputs": map[string]any{"sample": map[string]any{"artifact": contract.Ref{ID: "dataset", Version: "v2"}}}}
+			var scene struct{ Configuration struct{ Ref contract.Ref } }
+			replayCall(t, h, "scenarios", "", map[string]any{"project_id": "shop", "name": "retired", "steps": []any{step}, "reset": resetSelection(*load)}, 201, &scene)
+			var refusal struct{ Field string }
+			replayCall(t, h, "plans", "", map[string]string{"scenario_id": scene.Configuration.Ref.ID, "scenario_version": scene.Configuration.Ref.Version}, 422, &refusal)
+			var runs int
+			proxyOK(t, db.QueryRowContext(t.Context(), "SELECT count(*) FROM runs").Scan(&runs))
+			if refusal.Field != "reset" || runs != 0 {
+				t.Fatalf("retired reset field=%q runs=%d", refusal.Field, runs)
+			}
+		})
 	}
 }

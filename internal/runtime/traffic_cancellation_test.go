@@ -82,9 +82,13 @@ type cancelStoreFixture struct {
 	TrafficStore
 	write   func(context.Context) (persistence.CancelResult, error)
 	findErr error
+	find    func(context.Context) (persistence.CancelResult, error)
 }
 
-func (f cancelStoreFixture) FindCancellation(context.Context, string, string, persistence.Cancellation) (persistence.CancelResult, error) {
+func (f cancelStoreFixture) FindCancellation(ctx context.Context, _ string, _ string, _ persistence.Cancellation) (persistence.CancelResult, error) {
+	if f.find != nil {
+		return f.find(ctx)
+	}
 	if f.findErr != nil {
 		return persistence.CancelResult{}, f.findErr
 	}
@@ -109,5 +113,24 @@ func TestInvalidCancellationPreservesStartPermit(t *testing.T) {
 	}
 	if worker.Err() != nil || call.Permit.Claim(t.Context(), call.Identity()) != nil {
 		t.Fatal("invalid cancellation interrupted the original run")
+	}
+}
+
+func TestCancellationLookupTimeoutPreservesActiveRun(t *testing.T) {
+	deadline := time.Now().Add(time.Minute)
+	gate := testStartGate(t, deadline, nil)
+	call := authorizeStart(t, gate, "step", "request", deadline, time.Time{})
+	worker, stop := context.WithCancelCause(t.Context())
+	defer stop(nil)
+	control := &trafficRunControl{gate: gate, stop: stop}
+	service := TrafficRuntime{active: control, Store: cancelStoreFixture{find: func(ctx context.Context) (persistence.CancelResult, error) {
+		<-ctx.Done()
+		return persistence.CancelResult{}, ctx.Err()
+	}}}
+	request, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	_, err := service.Cancel(request, "run", "first", persistence.Cancellation{Reason: "timeout before write"})
+	if !errors.Is(err, context.DeadlineExceeded) || control.outage != nil || worker.Err() != nil || call.Permit.Claim(t.Context(), call.Identity()) != nil {
+		t.Fatalf("request timeout affected active Run: err=%v, worker=%v", err, worker.Err())
 	}
 }

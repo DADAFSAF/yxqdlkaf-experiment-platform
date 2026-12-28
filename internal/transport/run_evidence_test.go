@@ -1,11 +1,15 @@
 package transport
 
 import (
+	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/artifact"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/persistence"
 )
 
@@ -58,7 +62,18 @@ func TestUploadRejectsAmbiguousHeaders(t *testing.T) {
 
 func TestEvidenceRejectsInvalidIdentity(t *testing.T) {
 	mux := http.NewServeMux()
-	if err := RegisterEvidenceQueries(mux, &reviewEvidence{}, nil); err != nil {
+	// EXP-06 replays this exact test on the baseline before the writable
+	// flag was added. Both versions must reject the same malformed IDs.
+	var err error
+	switch register := any(RegisterEvidenceQueries).(type) {
+	case func(*http.ServeMux, RunEvidenceSource, OpenEvidenceBody, bool) error:
+		err = register(mux, &reviewEvidence{}, nil, false)
+	case func(*http.ServeMux, RunEvidenceSource, OpenEvidenceBody) error:
+		err = register(mux, &reviewEvidence{}, nil)
+	default:
+		t.Fatalf("unsupported evidence registration signature %T", register)
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	for _, path := range []string{"%00/evidence", "run/evidence/%ff", "run/evidence/%20e/content"} {
@@ -67,5 +82,56 @@ func TestEvidenceRejectsInvalidIdentity(t *testing.T) {
 		if w.Code != 400 {
 			t.Errorf("%s: got %d", path, w.Code)
 		}
+	}
+}
+
+type deniedEvidenceIndex struct {
+	artifact.Index
+	artifact.LifecycleIndex
+	state artifact.Availability
+}
+
+func (d deniedEvidenceIndex) FindLifecycle(context.Context, contract.Ref) (artifact.LifecycleRecord, error) {
+	return artifact.LifecycleRecord{State: d.state}, nil
+}
+
+func TestEvidenceDownloadUsesStateObservedAtOpen(t *testing.T) {
+	bodies, err := artifact.OpenLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bodies.Close()
+	ref := contract.Ref{ID: "sample", Version: "1"}
+	for _, tc := range []struct {
+		state artifact.Availability
+		code  string
+	}{
+		{artifact.Excluded, "artifact_excluded_from_restore"},
+		{artifact.CleanupPending, "artifact_cleanup_pending"},
+	} {
+		t.Run(string(tc.state), func(t *testing.T) {
+			index := deniedEvidenceIndex{state: tc.state}
+			publisher, err := artifact.NewPublisher(bodies, index)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lifecycle, err := artifact.NewLifecycle(publisher, index)
+			if err != nil {
+				t.Fatal(err)
+			}
+			source := &reviewEvidence{file: persistence.IndexedArtifact{Availability: string(artifact.Available), Record: artifact.Record{Ref: ref}}}
+			mux := http.NewServeMux()
+			err = RegisterEvidenceQueries(mux, source, func(ctx context.Context, file persistence.IndexedArtifact) (io.ReadCloser, error) {
+				return lifecycle.Open(ctx, file.Ref)
+			}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/v3/runs/run/evidence/evidence/content?report_id=report&report_version=v1", nil))
+			if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), tc.code) {
+				t.Fatalf("%d %s", w.Code, w.Body.String())
+			}
+		})
 	}
 }

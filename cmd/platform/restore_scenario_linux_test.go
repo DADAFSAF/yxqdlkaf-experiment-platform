@@ -14,6 +14,8 @@ import (
 	"testing"
 
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/config"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/catalog"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/instance"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/persistence"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/scenario"
 	"github.com/jackc/pgx/v5"
@@ -112,6 +114,77 @@ func scenarioCopySettings(t *testing.T, target, dir string, m backupManifest, di
 	}
 	settings.StateDir = s.StateDir
 	return settings, s.URL
+}
+
+// Only the history and scenario-copy routes are needed when the inspector's
+// tool registrations do not match the version that created the backup.
+func TestRestoreScenarioWithoutCatalog(t *testing.T) {
+	target := os.Getenv("PG_V3_SCENARIO_TEST_DATABASE_URL")
+	if target == "" || os.Getenv("PG_V3_SCENARIO_WRITER_URL") == "" {
+		t.Skip("requires a disposable copy database and its restricted scenario writer")
+	}
+	s := config.DatabaseSettings{URL: replayDatabase(t), StateDir: t.TempDir(), Generation: "copy", ArtifactRoot: t.TempDir()}
+	if _, err := (instance.IntakeStore{Root: s.StateDir, Generation: s.Generation}).Update("init"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(s.ArtifactRoot, "objects"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	_, source, err := configureService(t.Context(), s, true)
+	if source != nil {
+		defer source.Close()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := scenario.Ref{ID: "history", Version: "1"}
+	initial, err := (persistence.Scenarios{DB: source}).Append(t.Context(), scenario.Definition{
+		Ref: ref, ProjectID: "archived", Name: "historical configuration",
+		Steps: []scenario.Step{{ID: "capture", Target: "local", Capability: scenario.Ref{ID: "traffic.http.record", Version: "v1"}}},
+	}, "", "api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := t.TempDir()
+	point, sum, err := maintenanceBackup(t.Context(), s, parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copySettings, _ := scenarioCopySettings(t, target, filepath.Join(parent, point.Point), point, sum)
+	h, db, err := configureWithCatalog(t.Context(), copySettings, false, func() (*catalog.Catalog, error) {
+		return nil, errors.New("unavailable inspector catalog")
+	})
+	if db != nil {
+		defer db.Close()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.(*serviceWithShutdown).Shutdown()
+	ready := httptest.NewRecorder()
+	h.ServeHTTP(ready, httptest.NewRequest("GET", "/readyz", nil))
+	var status struct {
+		Status, Mode string
+		Point        string `json:"point_id"`
+		Accepting    *bool  `json:"accepting_runs"`
+	}
+	if ready.Code != 200 || json.Unmarshal(ready.Body.Bytes(), &status) != nil || status.Point != point.Point ||
+		status.Status != "isolated_ready" || status.Mode != "scenario_test" || status.Accepting == nil || *status.Accepting {
+		t.Fatal(ready.Body.String())
+	}
+	var saved, duplicate scenario.Version
+	replayCall(t, h, "scenarios/history/versions/1", "", nil, 200, &saved)
+	if saved.Digest != initial.Digest {
+		t.Fatal("historical digest changed")
+	}
+	draft := saved.Definition
+	draft.Ref, draft.From = scenario.Ref{}, &ref
+	replayCall(t, h, "scenarios", "", draft, 201, &duplicate)
+	if !duplicate.Definition.Ref.Valid() || duplicate.Definition.Ref.ID == ref.ID || duplicate.Definition.From == nil || *duplicate.Definition.From != ref {
+		t.Fatal("invalid copy identity")
+	}
+	replayCall(t, h, "plans", "", draft, 503, nil)
+	replayCall(t, h, "runs", "copy:new", struct{}{}, 503, nil)
 }
 
 func verifyScenarioCopy(t *testing.T, target, dir string, m backupManifest, digest string, ro http.Handler, run, plan, originalStream string) {

@@ -4,7 +4,10 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -12,9 +15,48 @@ import (
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/persistence"
 )
 
+func TestDeploymentRecordRejectsPipe(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "record")
+	if err := syscall.Mkfifo(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := readRestoreFile(path)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("accepted pipe instead of a deployment record")
+		}
+	case <-time.After(time.Second):
+		// Release a blocked open even when running against the old implementation.
+		if f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NONBLOCK, 0); err == nil {
+			f.Close()
+		}
+		t.Fatal("opening recovery evidence blocked on a pipe")
+	}
+}
+
+func TestRestoreRejectsAmbiguousEvidence(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "restore.json")
+	for _, body := range []string{
+		`{"operations":[{"operation_id":"op","result":"pending","result":"released"}]}`,
+		`{"operations":[{"operation_id":"op","result":"pending"}],"operations":[]}`,
+	} {
+		if err := os.WriteFile(file, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readRestoreFile(file); err == nil {
+			t.Error("accepted contradictory restore evidence")
+		}
+	}
+}
+
 func TestDeploymentRestore(t *testing.T) {
 	var starts atomic.Int32
-	settings := harnessTestSettings(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	settings := remoteTestSettings(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			starts.Add(1)
 		}
@@ -23,7 +65,7 @@ func TestDeploymentRestore(t *testing.T) {
 	var body, freshBody persistence.Submission
 	if !t.Run("backup", func(t *testing.T) {
 		h, db := replayService(t, settings)
-		plan := freezeHarnessTask(t, h)
+		plan := freezeRemoteTask(t, h)
 		body = persistence.Submission{PlanID: plan.ID, PlanDigest: plan.Digest}
 		// The backup contains a committed Run with no external start intent.
 		_, err := (persistence.Runs{DB: db}).Accept(t.Context(), persistence.Admission{
@@ -101,7 +143,7 @@ func TestDeploymentRestore(t *testing.T) {
 		if problem.Code != "plan_generation_changed" {
 			t.Fatal(problem)
 		}
-		fresh := freezeHarnessTask(t, h)
+		fresh := freezeRemoteTask(t, h)
 		freshBody = persistence.Submission{PlanID: fresh.ID, PlanDigest: fresh.Digest}
 		replayCall(t, h, "runs", "restored:blocked", freshBody, 503, nil)
 		if err := manageIntake(settings.StateDir, "open", ""); err == nil {

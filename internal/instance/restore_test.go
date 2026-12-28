@@ -23,6 +23,13 @@ func TestRestoreResumesWithoutRotatingOrDroppingOperations(t *testing.T) {
 		t.Fatal("restored over open deployment")
 	}
 	update(old, "pause")
+	for _, point := range []string{".partial-123", "../old", ".", "..", " p1 ", "p/q", `p\q`} {
+		bad := base
+		bad.Point = point
+		if _, err := next.Restore("begin-restore", bad, nil); err == nil {
+			t.Fatalf("began restore with unpublished or invalid point %q", point)
+		}
+	}
 	if _, err := next.Restore("begin-restore", base, nil); err != nil {
 		t.Fatal(err)
 	}

@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
-	"fmt"
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -76,72 +78,108 @@ func (s interruptedChild) CompleteTrafficStep(ctx context.Context, c persistence
 	return nil
 }
 
-func TestHarnessReadyGate(t *testing.T) {
-	for _, mode := range []string{"ready", "missing", "live", "restart", "restart_once"} {
-		observe, live := mode != "missing", mode == "live"
+func TestHTTPTaskReadyGate(t *testing.T) {
+	for _, mode := range []string{"ready", "lost_ready", "missing", "live", "gap", "restart", "restart_once", "exit_then_running", "exit_then_live", "running_released", "live_released", "running_bad_flag", "live_bad_flag"} {
+		badRelease := mode == "running_released" || mode == "running_bad_flag"
+		stale := mode == "exit_then_running" || mode == "exit_then_live" || badRelease
+		loseObservation := mode == "gap" || mode == "live_released" || mode == "live_bad_flag"
+		observe, live := mode != "missing" && !stale, mode == "live" || loseObservation
 		restart := mode == "restart" || mode == "restart_once"
 		t.Run(mode, func(t *testing.T) {
 			var starts, reads, stops atomic.Int32
-			var cleanup, pending atomic.Bool
-			settings := harnessTestSettings(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var cleanup, pending, gap atomic.Bool
+			var ids sync.Map
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				status := "succeeded"
-				var id string
-				switch r.Method {
-				case http.MethodPost:
-					if live && r.URL.Path == fmt.Sprintf("/v1/tasks/%032x/cancel", 2) {
-						stops.Add(1)
-						id = fmt.Sprintf("%032x", 2)
-						status = "cancel_requested"
-						w.WriteHeader(http.StatusAccepted)
-						break
-					}
-					if r.URL.Path != "/v1/tasks" {
-						t.Errorf("unexpected stop %s", r.URL.Path)
-						http.NotFound(w, r)
+				if r.Method == http.MethodPost && r.URL.Path == "/jobs" {
+					id := r.Header.Get("Idempotency-Key")
+					if id == "" {
+						t.Error("no key")
+						w.WriteHeader(400)
 						return
 					}
-					id = fmt.Sprintf("%032x", starts.Add(1))
-					status = "running"
+					number := starts.Add(1)
+					ids.Store(id, number)
+					if mode == "lost_ready" && number == 1 {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
 					w.WriteHeader(http.StatusAccepted)
-				case http.MethodGet:
-					id = r.URL.Path[len("/v1/tasks/"):]
-					if live && id == fmt.Sprintf("%032x", 2) {
-						if stops.Load() == 0 {
-							status = "running"
-						} else {
-							confirmed := cleanup.Load()
-							fmt.Fprintf(w, `{"run_id":"%s","status":"cancelled","result":{"remote_execution_state":"confirmed","worker_exit_confirmed":%t}}`, id, confirmed)
-							if !confirmed {
-								pending.Store(true)
-							}
-							return
-						}
-					}
-					if id == fmt.Sprintf("%032x", 1) {
-						if reads.Add(1) == 1 {
-							status = "queued"
-						} else if observe && starts.Load() == 1 && reads.Load() < 5 {
-							status = "running"
-						}
-					}
-				default:
+					json.NewEncoder(w).Encode(map[string]string{"job": id})
+					return
+				}
+				id := strings.TrimPrefix(r.URL.Path, "/jobs/")
+				number, ok := ids.Load(id)
+				if !ok {
+					t.Error("unknown task")
 					http.NotFound(w, r)
 					return
 				}
-				fmt.Fprintf(w, `{"run_id":"%s","status":"%s"}`, id, status)
+				if live && number == int32(2) && r.Method == http.MethodDelete {
+					stops.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				if r.Method != http.MethodGet {
+					t.Error("unexpected control")
+					http.NotFound(w, r)
+					return
+				}
+				phase, released := "OK", true
+				if stale && number == int32(1) {
+					switch reads.Add(1) {
+					case 1:
+						if mode == "running_bad_flag" {
+							json.NewEncoder(w).Encode(map[string]any{"job": id, "phase": "BUSY", "released": "true"})
+							return
+						}
+						if badRelease {
+							phase = "BUSY" // contradicts the release flag
+						} else {
+							released = false // exited but not yet reclaimed
+						}
+					case 2:
+						if !badRelease {
+							phase, released = "BUSY", false
+						}
+					}
+				}
+				if loseObservation && number == int32(1) && starts.Load() == 2 && !gap.Swap(true) {
+					if mode == "live_bad_flag" {
+						json.NewEncoder(w).Encode(map[string]any{"job": id, "phase": "BUSY", "released": 1})
+						return
+					}
+					if mode == "live_released" {
+						json.NewEncoder(w).Encode(map[string]any{"job": id, "phase": "BUSY", "released": true})
+						return
+					}
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				if number == int32(1) && observe && reads.Add(1) < 8 && (starts.Load() == 1 || loseObservation && stops.Load() == 0) {
+					phase, released = "BUSY", false
+				}
+				if live && number == int32(2) {
+					phase, released = "BUSY", false
+					if stops.Load() > 0 {
+						phase, released = "STOP", cleanup.Load()
+						if !released {
+							pending.Store(true)
+						}
+					}
+				}
+				json.NewEncoder(w).Encode(map[string]any{"job": id, "phase": phase, "released": released})
 			}))
-			cfg, err := config.ReadPreviewSettings(settings.PreviewBindingsPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			cfg.Harness.Targets[0].Readiness = contract.HarnessRunningV1
+			t.Cleanup(server.Close)
+			task := config.HTTPTask{Registration: config.Registration{Authority: "test", ID: "fixture", Revision: "1"}, ProjectID: "shop", Origin: server.URL, Readiness: contract.TaskRunningV1,
+				Start: "/jobs", Inspect: "/jobs/{handle}", Stop: "/jobs/{handle}", StopMethod: "DELETE", RequestKey: "request", TimeoutKey: "ttl", Handle: "job", Status: "phase", Released: "released",
+				States: map[string]string{"OK": "succeeded", "BUSY": "running", "STOP": "cancelled", "FAIL": "failed"}}
 			gateName := "when_ready"
-			if live || mode == "restart" {
-				cfg.Harness.Targets[0].Readiness = contract.HarnessLiveV1
+			if live || mode == "restart" || mode == "exit_then_live" {
+				task.Readiness = contract.TaskLiveV1
 				gateName = "while_running"
 			}
-			settings.PreviewBindingsPath = replayConfig(t, cfg)
+			settings := config.DatabaseSettings{StateDir: testDeployment(t), URL: replayDatabase(t), Generation: "test", ArtifactRoot: t.TempDir(), PreviewBindingsPath: replayConfig(t, config.PreviewSettings{HTTPTasks: []config.HTTPTask{task}})}
 			_, db, err := configureService(t.Context(), settings, true)
 			if err != nil {
 				t.Fatal(err)
@@ -167,10 +205,13 @@ func TestHarnessReadyGate(t *testing.T) {
 			}
 			transport.RegisterRunSubmission(mux, service, false)
 			step := func(key string) map[string]any {
-				return map[string]any{"id": key, "target": "fixture", "capability": contract.Ref{ID: "agent.harness.task", Version: "v1"}, "parameters": map[string]int{"timeoutSeconds": 10}}
+				return map[string]any{"id": key, "target": "fixture", "capability": contract.Ref{ID: "task.http.execute", Version: "v1"}, "parameters": map[string]int{"timeoutSeconds": 10}}
 			}
 
 			store := hiddenReadyAck{runs, new(atomic.Int32), make(chan struct{}), make(chan struct{})}
+			if stale {
+				close(store.release)
+			}
 			service.(*runtime.TrafficRuntime).Store = store
 			interrupted := interruptedChild{store, make(chan struct{}), make(chan struct{}), service.(*runtime.TrafficRuntime).Parent.Done()}
 			if restart {
@@ -179,7 +220,7 @@ func TestHarnessReadyGate(t *testing.T) {
 			child := step("child")
 			child["dependencies"] = []map[string]string{{"step": "parent", "gate": gateName}}
 			steps := []any{step("parent"), child}
-			if !observe {
+			if mode == "missing" {
 				success, terminal := step("success"), step("terminal")
 				success["dependencies"] = []map[string]string{{"step": "child", "gate": "after_success"}}
 				terminal["dependencies"] = []map[string]string{{"step": "child", "gate": "after_terminal"}}
@@ -203,6 +244,9 @@ func TestHarnessReadyGate(t *testing.T) {
 				close(store.release)
 				if err != nil || page.Snapshot.Steps[0].Ready == nil || page.Snapshot.Steps[1].Schedulable != nil {
 					t.Fatalf("unexpected timing: %+v %v", page.Snapshot.Steps, err)
+				}
+				if parent := page.Snapshot.Steps[0]; parent.Effective == nil || parent.Effective.After(*parent.Ready) {
+					t.Fatal("readiness predates the confirmed start")
 				}
 			}
 			if restart {
@@ -244,8 +288,8 @@ func TestHarnessReadyGate(t *testing.T) {
 					var retained bool
 					err := db.QueryRowContext(t.Context(), `SELECT count(*)=1 AND bool_and(
  payload#>>'{result,remote_task,status}'='succeeded'
- AND payload#>>'{result,remote_task,harness_run_id}'=$2)
- FROM run_events WHERE run_id=$1 AND step_key='child' AND kind='step_finished'`, run.ID, fmt.Sprintf("%032x", 2)).Scan(&retained)
+ AND payload#>>'{result,remote_task,task_id}'=(SELECT operation_id FROM attempts WHERE run_id=$1 AND step_key='child'))
+ FROM run_events WHERE run_id=$1 AND step_key='child' AND kind='step_finished'`, run.ID).Scan(&retained)
 					if err != nil || !retained {
 						t.Fatalf("original remote result missing: %v", err)
 					}
@@ -259,8 +303,26 @@ func TestHarnessReadyGate(t *testing.T) {
 					return
 				}
 				if live {
+					if loseObservation && (!gap.Load() || reads.Load() >= 8) {
+						t.Fatal("stop did not follow the first observation gap")
+					}
 					if starts.Load() != 2 || stops.Load() != 1 || child.ErrorCode != "dependency_lost" || page.Snapshot.Status != "failed" {
 						t.Fatalf("lost dependency: %+v starts=%d stops=%d", page.Snapshot, starts.Load(), stops.Load())
+					}
+					return
+				}
+				if stale {
+					wantReads := int32(3) // exit, stale running, release
+					if badRelease {
+						wantReads = 2 // contradictory response, release
+					}
+					if reads.Load() != wantReads || page.Snapshot.Steps[0].Status != "succeeded" ||
+						child.Status != "skipped" || page.Snapshot.Status != "failed" {
+						t.Fatalf("release not verified: reads=%d run=%s parent=%s child=%s", reads.Load(), page.Snapshot.Status, page.Snapshot.Steps[0].Status, child.Status)
+					}
+					if starts.Load() != 1 || stops.Load() != 0 || store.writes.Load() != 0 ||
+						page.Snapshot.Steps[0].Ready != nil || child.Schedulable != nil || child.ErrorCode != "prerequisite_unavailable" {
+						t.Fatalf("invalid readiness: starts=%d ready=%d child=%s error=%s", starts.Load(), store.writes.Load(), child.Status, child.ErrorCode)
 					}
 					return
 				}
@@ -314,36 +376,19 @@ func TestHarnessReadyGate(t *testing.T) {
 
 // A readiness event can qualify a third step while both workers are busy.
 func TestReadyWhileWorkersBusy(t *testing.T) {
-	var starts atomic.Int32
-	var release atomic.Bool
-	settings := harnessTestSettings(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		status := "running"
-		var id string
-		if r.Method == http.MethodPost && r.URL.Path == "/v1/tasks" {
-			id = fmt.Sprintf("%032x", starts.Add(1))
-			w.WriteHeader(http.StatusAccepted)
-		} else if r.Method == http.MethodGet {
-			id = r.URL.Path[len("/v1/tasks/"):]
-			if release.Load() {
-				status = "succeeded"
-			}
-		} else {
-			http.NotFound(w, r)
-			return
-		}
-		fmt.Fprintf(w, `{"run_id":"%s","status":"%s"}`, id, status)
-	}))
+	var calls admissionCalls
+	calls.hold.Store(true)
+	settings := admissionTaskSettings(t, &calls)
 	cfg, err := config.ReadPreviewSettings(settings.PreviewBindingsPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.Harness.Targets[0].Readiness = contract.HarnessRunningV1
+	cfg.HTTPTasks[0].Readiness = contract.TaskRunningV1
 	settings.PreviewBindingsPath = replayConfig(t, cfg)
 	h, db := replayService(t, settings)
-	defer release.Store(true)
+	defer calls.hold.Store(false)
 	step := func(key string, seconds int) map[string]any {
-		return map[string]any{"id": key, "target": "fixture", "capability": contract.Ref{ID: "agent.harness.task", Version: "v1"}, "parameters": map[string]int{"timeoutSeconds": seconds}}
+		return map[string]any{"id": key, "target": "fixture", "capability": contract.Ref{ID: "task.http.execute", Version: "v1"}, "parameters": map[string]int{"timeoutSeconds": seconds}}
 	}
 	child := step("child", 1)
 	child["dependencies"] = []map[string]string{{"step": "left", "gate": "when_ready"}, {"step": "right", "gate": "when_ready"}}
@@ -366,17 +411,18 @@ func TestReadyWhileWorkersBusy(t *testing.T) {
 			break
 		}
 	}
-	release.Store(true)
+	calls.hold.Store(false)
 	report := awaitReplay(t, h, run.ID)
 	var skipped bool
 	err = db.QueryRowContext(t.Context(), `SELECT status='skipped' AND error_code='deadline_exceeded'
       AND (SELECT count(*) FROM run_events WHERE run_id=$1 AND step_key='child' AND kind='step_schedulable')=1
+      AND (SELECT count(*) FROM run_events WHERE run_id=$1 AND kind='step_ready' AND step_key IN ('left','right'))=2
       AND NOT EXISTS (SELECT 1 FROM attempts WHERE run_id=$1 AND step_key='child')
       FROM step_runs WHERE run_id=$1 AND step_key='child'`, run.ID).Scan(&skipped)
 	if err != nil || !skipped {
 		t.Errorf("queued step should expire without a new window or attempt: %v", err)
 	}
-	if !expired || starts.Load() != 2 || report.RunStatus != "failed" || report.Reason != "deadline_exceeded" {
-		t.Fatalf("expired while queued=%t starts=%d status=%s reason=%s", expired, starts.Load(), report.RunStatus, report.Reason)
+	if !expired || calls.starts.Load() != 2 || report.RunStatus != "failed" || report.Reason != "deadline_exceeded" {
+		t.Fatalf("expired while queued=%t starts=%d status=%s reason=%s", expired, calls.starts.Load(), report.RunStatus, report.Reason)
 	}
 }

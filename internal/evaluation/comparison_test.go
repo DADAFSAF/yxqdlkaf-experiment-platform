@@ -54,3 +54,63 @@ func TestComparisonRequiresFrozenConditions(t *testing.T) {
 		t.Fatal("different tool versions accepted")
 	}
 }
+
+func TestComparisonChecksSemanticInput(t *testing.T) {
+	step := func(input string) planner.ExecutionStep {
+		return planner.ExecutionStep{Binding: planner.ExecutionBinding{Comparison: &contract.ComparisonProfile{ContextField: "context"}},
+			Parameters: map[string]planner.FrozenParameter{"input": {Value: []byte(input)}}}
+	}
+	a := step(`{"context":"a","task":"x"}`)
+	for _, tc := range []struct{ input, want string }{
+		{`{"context":"\u0061","task":"x"}`, "missing_context_contrast"},
+		{`{"context":"b","task":"\u0078"}`, ""},
+		{`{"context":null,"task":"x"}`, "missing_context_contrast"},
+		{`{"context":"  ","task":"x"}`, "missing_context_contrast"},
+		{`{"context":true,"task":"x"}`, "missing_context_contrast"},
+		{`{"context":"b","task":true}`, "input_changed"},
+	} {
+		if got := comparisonMismatch(a, step(tc.input)); got != tc.want {
+			t.Errorf("%s: got %q want %q", tc.input, got, tc.want)
+		}
+	}
+}
+
+func TestComparisonUsesUniqueLegacyObservationOnly(t *testing.T) {
+	r := Result{Comparisons: []TaskComparison{{Pairs: []PairResult{{Repeat: 1, A: PairSide{Step: "a"}, B: PairSide{Step: "b"}}}}}}
+	for _, step := range []string{"a", "b"} {
+		r.Remote = append(r.Remote, RemoteObservation{Step: step, OperationID: step, Status: "succeeded"})
+		r.Assertions = append(r.Assertions, RecordCheck{Step: step, OperationID: step, Status: "passed"})
+	}
+	group := &r.Comparisons[0]
+	r.evaluateComparisons()
+	if group.Comparable != 1 || group.Delta == nil || *group.Delta != 0 {
+		t.Fatalf("unique historical pair lost: %+v", group)
+	}
+	r.Remote = append(r.Remote, r.Remote[0])
+	r.evaluateComparisons()
+	if group.Comparable != 0 || group.Delta != nil || group.A.Unverified != 1 {
+		t.Fatalf("ambiguous historical pair counted: %+v", group)
+	}
+	r.Comparisons[0].Pairs[0].A.Attempt = "a1"
+	r.Remote[0].AttemptID = "a1"
+	r.Remote[2].AttemptID = "old-a"
+	r.evaluateComparisons()
+	if group.Comparable != 0 || group.Pairs[0].A.Reason != "missing_bound_assertion" {
+		t.Fatalf("unbound historical check reused: %+v", group)
+	}
+}
+
+func TestComparisonRejectsReusedAttemptBetweenRepetitions(t *testing.T) {
+	r := Result{Comparisons: []TaskComparison{{}}}
+	group := &r.Comparisons[0]
+	side := func(step, attempt string) PairSide {
+		r.Remote = append(r.Remote, RemoteObservation{Step: step, AttemptID: attempt, OperationID: step, Status: "succeeded"})
+		r.Assertions = append(r.Assertions, RecordCheck{Step: step, AttemptID: attempt, OperationID: step, Status: "passed"})
+		return PairSide{Step: step, Attempt: attempt}
+	}
+	group.Pairs = []PairResult{{Repeat: 1, A: side("a1", "shared"), B: side("b1", "b1")}, {Repeat: 2, A: side("a2", "a2"), B: side("b2", "shared")}}
+	r.evaluateComparisons()
+	if group.Comparable != 0 || group.Excluded != 2 || group.Delta != nil || group.Pairs[0].Exclusion != "reused_execution" || group.Pairs[1].Exclusion != "reused_execution" {
+		t.Fatalf("attempt reused under distinct remote handles: %+v", group)
+	}
+}

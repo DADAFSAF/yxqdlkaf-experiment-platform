@@ -5,6 +5,11 @@ from pathlib import Path
 import subprocess
 import sys
 
+if __package__:
+    from .architecture import architecture
+else:
+    from architecture import architecture
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -34,7 +39,12 @@ def go_checks():
         name: sorted((ROOT / name).rglob("*.go")) for name in scopes
     }
     files = [str(path.relative_to(ROOT)) for paths in files_by_scope.values() for path in paths]
-    statuses = [gofmt(files)]
+    statuses = [
+        gofmt(files),
+        run([sys.executable, "-m", "unittest", "discover", "-s", "tests",
+             "-p", "test_architecture_gate.py"]).returncode,
+        architecture(run),
+    ]
     packages = [f"./{name}/..." for name, paths in files_by_scope.items() if paths]
     if not packages:
         print("vet/build/test: skipped (no platform Go packages)")

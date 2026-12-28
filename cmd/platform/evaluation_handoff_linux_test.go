@@ -1,7 +1,6 @@
 package main
 
 import (
-	"net/http"
 	"testing"
 
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/evaluation"
@@ -10,8 +9,14 @@ import (
 
 func TestEvaluationHandoff(t *testing.T) {
 	ctx := t.Context()
-	h, db := replayService(t, harnessTestSettings(t, http.NotFoundHandler()))
-	plan := freezeHarnessTask(t, h)
+	calls := new(admissionCalls)
+	h, db := replayService(t, admissionTaskSettings(t, calls))
+	plan := freezeAdmissionTask(t, h)
+	t.Cleanup(func() {
+		if calls.total.Load() != 0 {
+			t.Error("evaluation dispatched a tool")
+		}
+	})
 	h.(*serviceWithShutdown).Shutdown() // Exercise the durable queue without a competing worker.
 	exec := func(query string, args ...any) {
 		t.Helper()

@@ -3,6 +3,7 @@ package catalog
 import (
 	"io/fs"
 	"os"
+
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -51,6 +52,7 @@ func TestLoadAndSearch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	matches := catalog.Search(Query{Category: "traffic", Tags: []string{"http"}, Text: "录制"})
 	if len(matches) != 2 || matches[0].Metadata.Version != "v1" || matches[1].Metadata.Version != "v2" {
 		t.Fatalf("unexpected search results: %+v", matches)
@@ -79,6 +81,8 @@ func TestInvalidDeclarations(t *testing.T) {
 		{"zero duration", recordFile, "default: 300", "default: 0", "spec.parameters.durationSeconds.default"},
 		{"unknown output", recordFile, "type: http-capture", "type: missing", "spec.outputs[0].type"},
 		{"unknown implementation", toolFile, "implementation: mitmdump", "implementation: missing", "spec.implementation"},
+		{"unknown executor", toolFile, "executor: local-process", "executor: missing", "spec.executor"},
+		{"missing adapter", recordFile, "adapter: http-traffic-record", "adapter: missing", "spec.adapter"},
 		{"missing stop", toolFile, "start, inspect, stop, collect", "start, inspect, collect", "missing stop"},
 		{"unknown capability", toolFile, "traffic.http.record", "missing", "spec.supports[0]"},
 		{"wrong default", recordFile, "defaultProvider: {id: mitmdump, version: v1}", "defaultProvider: {id: mitmdump, version: v2}", "spec.defaultProvider"},

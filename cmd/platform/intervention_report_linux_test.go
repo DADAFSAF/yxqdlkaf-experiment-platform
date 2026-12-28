@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -115,6 +116,18 @@ func (s *missingLoadWindow) CompleteTrafficRun(ctx context.Context, run string, 
  WHERE sample.run_id=$1 AND sample.step_key='load' AND sample.kind='load_observation'
  AND delay.run_id=sample.run_id AND delay.step_key='delay' AND delay.kind='step_finished'
  AND (sample.payload->>'window_end')::timestamptz=(delay.payload#>>'{result,latency,window_end}')::timestamptz RETURNING sample.seq`, run).Scan(&seq)
+	if err == sql.ErrNoRows {
+		var status, code, end string
+		var windows int
+		if reason := s.DB.QueryRowContext(ctx, `SELECT status, COALESCE(error_code,''),
+ (SELECT count(*) FROM run_events WHERE run_id=$1 AND step_key='load' AND kind='load_observation'),
+ COALESCE((SELECT payload#>>'{result,latency,window_end}' FROM run_events
+ WHERE run_id=$1 AND step_key='delay' AND kind='step_finished' ORDER BY seq DESC LIMIT 1),'')
+ FROM step_runs WHERE run_id=$1 AND step_key='delay'`, run).Scan(&status, &code, &windows, &end); reason != nil {
+			return fmt.Errorf("read missing-window fixture prerequisites: %w", reason)
+		}
+		return fmt.Errorf("no recovery window to corrupt: delay=%s code=%s observations=%d end=%q: %w", status, code, windows, end, err)
+	}
 	if err != nil {
 		return err
 	}

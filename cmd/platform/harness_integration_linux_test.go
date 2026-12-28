@@ -1,67 +1,75 @@
 package main
 
 import (
-	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/config"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/capability"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/evaluation"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/planner"
 )
 
-// delayedHarness acknowledges cancellation before returning trustworthy exit evidence.
-type delayedHarness struct {
-	started, stops atomic.Int32
-	confirmed      atomic.Bool
-	terminalStatus string
-	ambiguous      bool
+// delayedTask keeps the original job alive across controller restarts.
+// A stop acknowledgement never proves that this job has been reclaimed.
+type delayedTask struct {
+	started, stops, lookups atomic.Int32
+	confirmed               atomic.Bool
+	request                 atomic.Value
+	terminalStatus          string
+	ambiguous               bool
 }
 
-const remoteTaskID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const remoteTaskID = "assigned-42"
 
-func (d *delayedHarness) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func (d *delayedTask) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	const task = "/v1/tasks/" + remoteTaskID
 	w.Header().Set("Content-Type", "application/json")
-	reply := map[string]any{"run_id": remoteTaskID, "status": "running"}
+	reply := map[string]any{"job": remoteTaskID, "status": "running"}
 	switch r.Method + " " + r.URL.Path {
 	case "POST /v1/tasks":
+		var payload struct{ Request string }
+		if json.NewDecoder(r.Body).Decode(&payload) != nil || payload.Request == "" || r.Header.Get("Idempotency-Key") != payload.Request {
+			http.Error(w, "missing original request", 400)
+			return
+		}
+		d.request.Store(payload.Request)
 		d.started.Add(1)
 		w.WriteHeader(http.StatusAccepted)
 	case "POST " + task + "/cancel":
 		d.stops.Add(1)
-		reply["status"] = "cancel_requested"
 		w.WriteHeader(http.StatusAccepted)
 	case "GET " + task:
 		if d.stops.Load() > 0 {
 			reply["status"] = d.terminalStatus
-			result := map[string]any{"remote_execution_state": "confirmed", "worker_exit_confirmed": "false"}
-			if d.confirmed.Load() {
-				result["worker_exit_confirmed"] = true
-			}
-			reply["result"] = result
+			reply["released"] = d.confirmed.Load()
 			if d.ambiguous && !d.confirmed.Load() {
-				reply["result"] = json.RawMessage(`{"worker_exit_confirmed":false,"worker_exit_confirmed":true,"remote_execution_state":"confirmed"}`)
+				// Conflicting duplicate names must not count as a release.
+				body, _ := json.Marshal(map[string]any{"request": d.request.Load(), "job": remoteTaskID, "status": d.terminalStatus})
+				_, _ = w.Write(append(body[:len(body)-1], []byte(`,"released":false,"released":true}`)...))
+				return
 			}
 		}
 	default:
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/by-key/") && strings.TrimPrefix(r.URL.Path, "/by-key/") == d.request.Load() {
+			d.lookups.Add(1)
+		}
 		http.NotFound(w, r)
 		return
 	}
+	reply["request"] = d.request.Load()
 	_ = json.NewEncoder(w).Encode(reply)
 }
 
-func freezeHarnessTask(t *testing.T, h http.Handler) planner.PlanRef {
+func freezeRemoteTask(t *testing.T, h http.Handler) planner.PlanRef {
 	t.Helper()
-	step := map[string]any{"id": "check", "target": "fixture", "capability": contract.Ref{ID: "agent.harness.task", Version: "v1"}, "parameters": map[string]int{"timeoutSeconds": 2}}
+	step := map[string]any{"id": "check", "target": "fixture", "capability": capability.HTTPTaskRef, "parameters": map[string]int{"timeoutSeconds": 2}}
 	var scene struct{ Configuration struct{ Ref contract.Ref } }
 	replayCall(t, h, "scenarios", "", map[string]any{"project_id": "shop", "name": "timeout", "steps": []any{step}}, 201, &scene)
 	var plan planner.PlanRef
@@ -69,39 +77,39 @@ func freezeHarnessTask(t *testing.T, h http.Handler) planner.PlanRef {
 	return plan
 }
 
-func launchHarnessTimeout(t *testing.T, h http.Handler) string {
+func launchRemoteTimeout(t *testing.T, h http.Handler) string {
 	t.Helper()
-	plan := freezeHarnessTask(t, h)
+	plan := freezeRemoteTask(t, h)
 	var run struct {
 		ID string `json:"run_id"`
 	}
-	replayCall(t, h, "runs", "test:harness-timeout", map[string]string{"plan_id": plan.ID, "plan_digest": plan.Digest}, 202, &run)
+	replayCall(t, h, "runs", "test:remote-timeout", map[string]string{"plan_id": plan.ID, "plan_digest": plan.Digest}, 202, &run)
 	return "runs/" + run.ID
 }
 
-func TestHarnessEndDecisionBeforeCleanup(t *testing.T) {
+func TestRemoteTaskEndDecisionBeforeCleanup(t *testing.T) {
 	for _, manual := range []bool{false, true} {
-		reason := "harness_wait_deadline_exceeded"
+		reason := "task_wait_timeout"
 		if manual {
 			reason = "run_cancelled"
 		}
 		t.Run(reason, func(t *testing.T) {
-			upstream := &delayedHarness{terminalStatus: "cancelled"}
+			upstream := &delayedTask{terminalStatus: "cancelled"}
 			var observed atomic.Int32
 			// Keep the task running after stop acknowledgement until the test releases it.
-			settings := harnessTestSettings(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			settings := remoteTestSettings(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodGet {
 					observed.CompareAndSwap(0, 1)
 				}
 				if r.Method == http.MethodGet && upstream.stops.Load() > 0 && !upstream.confirmed.Load() {
 					w.Header().Set("Content-Type", "application/json")
-					_ = json.NewEncoder(w).Encode(map[string]string{"run_id": remoteTaskID, "status": "running"})
+					_ = json.NewEncoder(w).Encode(map[string]any{"request": upstream.request.Load(), "job": remoteTaskID, "status": "running"})
 					return
 				}
 				upstream.ServeHTTP(w, r)
 			}))
 			h, _ := replayService(t, settings)
-			path := launchHarnessTimeout(t, h)
+			path := launchRemoteTimeout(t, h)
 			wait := func(counter *atomic.Int32) {
 				t.Helper()
 				until := time.Now().Add(8 * time.Second)
@@ -148,55 +156,75 @@ func TestHarnessEndDecisionBeforeCleanup(t *testing.T) {
 	}
 }
 
-func TestHarnessTimeoutRetainsIsolation(t *testing.T) {
-	t.Run("live", func(t *testing.T) { verifyHarnessTimeout(t, false, "cancelled", false) })
-	t.Run("restart", func(t *testing.T) { verifyHarnessTimeout(t, true, "cancelled", false) })
-	t.Run("duplicate_exit", func(t *testing.T) { verifyHarnessTimeout(t, true, "cancelled", true) })
-	t.Run("late_success", func(t *testing.T) { verifyHarnessTimeout(t, true, "succeeded", false) })
+func TestRemoteTaskTimeoutRetainsIsolation(t *testing.T) {
+	t.Run("live", func(t *testing.T) { verifyRemoteTimeout(t, false, "cancelled", false) })
+	t.Run("restart", func(t *testing.T) { verifyRemoteTimeout(t, true, "cancelled", false) })
+	t.Run("duplicate_exit", func(t *testing.T) { verifyRemoteTimeout(t, true, "cancelled", true) })
+	t.Run("late_success", func(t *testing.T) { verifyRemoteTimeout(t, true, "succeeded", false) })
 }
 
-func verifyHarnessTimeout(t *testing.T, restart bool, remoteStatus string, ambiguous bool) {
-	upstream := &delayedHarness{terminalStatus: remoteStatus, ambiguous: ambiguous}
-	settings := harnessTestSettings(t, upstream)
-	var path string
-	var current *sql.DB
-	start := func(t *testing.T) http.Handler {
-		h, db := replayService(t, settings)
-		current = db
-		path = launchHarnessTimeout(t, h)
-		waitForCleanupPending(t, h, path, remoteStatus)
-		return h
-	}
-	var h http.Handler
-	if restart {
-		// Close the first service and its database pool while the upstream is still pending.
-		if !t.Run("before", func(t *testing.T) { start(t) }) {
-			return
+func verifyRemoteTimeout(t *testing.T, restart bool, remoteStatus string, ambiguous bool) {
+	upstream := &delayedTask{terminalStatus: remoteStatus, ambiguous: ambiguous}
+	settings := remoteTestSettings(t, upstream)
+	h, db := replayService(t, settings)
+	path := launchRemoteTimeout(t, h)
+	if ambiguous {
+		// The duplicate release field invalidates the entire observation.
+		// It cannot create a pending-exit fact or a release fact.
+		var rejected bool
+		for end := time.Now().Add(6 * time.Second); time.Now().Before(end); time.Sleep(25 * time.Millisecond) {
+			proxyOK(t, db.QueryRowContext(t.Context(), `SELECT EXISTS (
+				SELECT 1 FROM run_events e JOIN runs r USING(run_id)
+				WHERE e.kind='execution_receipt_recorded' AND e.payload#>>'{fact,call,action}'='inspect'
+				AND e.payload#>>'{fact,delivery}'='unknown' AND e.payload#>>'{fact,snapshot}' IS NULL
+				AND e.payload#>>'{fact,error_code}' IS NOT NULL AND r.slot_released_at IS NULL
+				AND e.seq>(SELECT max(seq) FROM run_events WHERE kind='execution_call_recorded'
+				AND payload#>>'{call,action}'='stop'))`).Scan(&rejected))
+			if rejected {
+				break
+			}
 		}
-		handler, db, err := configureService(t.Context(), settings, false)
-		if err != nil {
-			t.Fatal(err)
+		if !rejected {
+			t.Fatal("duplicate release flag was not rejected after stop")
 		}
-		t.Cleanup(func() { db.Close() })
-		t.Cleanup(handler.(*serviceWithShutdown).Shutdown)
-		h = handler
-		current = db
 	} else {
-		h = start(t)
+		waitForCleanupPending(t, h, path, remoteStatus)
 	}
 	var pending struct {
 		Reason string `json:"outcome_reason"`
 		Stop   bool   `json:"stop_requested"`
 	}
 	replayCall(t, h, path, "", nil, 200, &pending)
-	if pending.Reason != "harness_wait_deadline_exceeded" || pending.Stop {
+	if pending.Reason != "task_wait_timeout" || pending.Stop {
 		t.Fatalf("lost original decision before release: %+v", pending)
 	}
 	replayCall(t, h, path+"/report", "", nil, 409, nil)
-	upstream.confirmed.Store(true)
+	if restart {
+		// Leave the original stop unconfirmed at shutdown. Only explicit
+		// evidence may release this Run once it enters manual review.
+		h.(*serviceWithShutdown).Shutdown()
+		proxyOK(t, db.Close())
+		handler, reopened, err := configureService(t.Context(), settings, false)
+		proxyOK(t, err)
+		defer reopened.Close()
+		defer handler.(*serviceWithShutdown).Shutdown()
+		h, db = handler, reopened
+		var isolated bool
+		proxyOK(t, reopened.QueryRow("SELECT status='needs_review' AND slot_released_at IS NULL FROM runs").Scan(&isolated))
+		if !isolated {
+			t.Fatal("pending cleanup lost its slot")
+		}
+		upstream.confirmed.Store(true)
+		review := reviewOriginalTask(t, h, reopened, strings.TrimPrefix(path, "runs/"))
+		if review.State != "confirmed" {
+			t.Fatalf("release not confirmed: %+v", review)
+		}
+	} else {
+		upstream.confirmed.Store(true)
+	}
 	verifyTimeoutReport(t, h, path, remoteStatus)
 	if remoteStatus == "succeeded" {
-		verifyLateRecords(t, h, current, path)
+		checkLateSuccessReport(t, h, db, path)
 	}
 	if upstream.started.Load() != 1 || upstream.stops.Load() != 1 {
 		t.Fatalf("expected one submit and one stop, got %d and %d", upstream.started.Load(), upstream.stops.Load())
@@ -243,11 +271,11 @@ func verifyTimeoutReport(t *testing.T, h http.Handler, path, remoteStatus string
 			t.Fatalf("invalid report, status %d", w.Code)
 		}
 		r := report.Result
-		if r.RunStatus != "failed" || r.Reason != "harness_wait_deadline_exceeded" || len(r.Remote) != 1 || r.Remote[0].TaskID != remoteTaskID || r.Remote[0].Status != remoteStatus {
+		if r.RunStatus != "failed" || r.Reason != "task_wait_timeout" || len(r.Remote) != 1 || r.Remote[0].OperationID != remoteTaskID || r.Remote[0].TaskID != "" || r.Remote[0].Status != remoteStatus {
 			t.Fatalf("unexpected timeout outcome: %s, %s, remote tasks %d", r.RunStatus, r.Reason, len(r.Remote))
 		}
 		remote := r.Remote[0]
-		if remote.AttemptID == "" || remote.LocalStatus != "failed" || remote.LocalErrorCode != "harness_wait_deadline_exceeded" {
+		if remote.AttemptID == "" || remote.LocalStatus != "failed" || remote.LocalErrorCode != "task_wait_timeout" {
 			t.Fatalf("remote observation lost its frozen local outcome: %+v", remote)
 		}
 		var run struct {
@@ -256,30 +284,23 @@ func verifyTimeoutReport(t *testing.T, h http.Handler, path, remoteStatus string
 			}
 		}
 		replayCall(t, h, path, "", nil, 200, &run)
-		if len(run.Steps) != 1 || run.Steps[0].Code != "harness_wait_deadline_exceeded" {
+		if len(run.Steps) != 1 || run.Steps[0].Code != "task_wait_timeout" {
 			t.Fatalf("cleanup obscured the original timeout: %+v", run.Steps)
-		}
-		if remoteStatus == "succeeded" {
-			replayCall(t, h, path+"/reevaluate", "verify-original-attempt",
-				map[string]string{"rule_version": evaluation.HarnessRule}, http.StatusAccepted, nil)
 		}
 		return
 	}
 	t.Fatal("report was not published after confirmed cleanup")
 }
 
-func harnessTestSettings(t *testing.T, upstream http.Handler) config.DatabaseSettings {
+func remoteTestSettings(t *testing.T, upstream http.Handler) config.DatabaseSettings {
 	dsn := replayDatabase(t)
 	t.Helper()
 	server := httptest.NewServer(upstream)
 	t.Cleanup(server.Close)
-	token := filepath.Join(t.TempDir(), "token")
-	if err := os.WriteFile(token, []byte(strings.Repeat("x", 40)), 0600); err != nil {
-		t.Fatal(err)
-	}
-	loc := config.Registration{Authority: "infra", ID: "fixture", Revision: "one"}
-	preview := config.PreviewSettings{Location: loc, Harness: &config.HarnessSettings{
-		Registration: loc, BaseURL: server.URL, TokenFile: token, Targets: []config.HarnessTarget{{Registration: loc, ProjectID: "shop", ProfileRef: "fixture"}},
-	}}
+	task := config.HTTPTask{Registration: config.Registration{Authority: "test", ID: "fixture", Revision: "one"}, ProjectID: "shop", Origin: server.URL,
+		Start: "/v1/tasks", Lookup: "/by-key/{operation}", Inspect: "/v1/tasks/{handle}", Stop: "/v1/tasks/{handle}/cancel", StopMethod: "POST",
+		RequestKey: "request", TimeoutKey: "ttl", Handle: "job", Status: "status", Released: "released",
+		States: map[string]string{"running": "running", "cancelled": "cancelled", "succeeded": "succeeded", "failed": "failed"}}
+	preview := config.PreviewSettings{HTTPTasks: []config.HTTPTask{task}}
 	return config.DatabaseSettings{StateDir: testDeployment(t), URL: dsn, Generation: "test", ArtifactRoot: t.TempDir(), PreviewBindingsPath: replayConfig(t, preview)}
 }

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/persistence"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/planner"
 )
@@ -24,7 +25,7 @@ type uncertainStore struct {
 }
 
 func (s *uncertainStore) Find(context.Context, string) (planner.Snapshot, error) {
-	return planner.Snapshot{PlanRef: planner.PlanRef{ID: "plan", Digest: "digest", Generation: "g"}, Execution: planner.Execution{Steps: []planner.ExecutionStep{{ID: "step", BudgetMS: 1000}}}}, nil
+	return planner.Snapshot{PlanRef: planner.PlanRef{ID: "plan", Digest: "digest", Generation: "g"}, Execution: planner.Execution{Steps: []planner.ExecutionStep{{ID: "step", Capability: contract.Ref{ID: "traffic.http.record", Version: "v1"}, AdapterContract: contract.Ref{ID: "http-traffic-record", Version: "v1"}, BudgetMS: 1000}}}}, nil
 }
 
 func (s *uncertainStore) FindAccepted(_ context.Context, key string, _ persistence.Submission) (persistence.AcceptedRun, error) {
@@ -205,4 +206,42 @@ func TestPauseAfterPreflightBlocksFinalAdmission(t *testing.T) {
 	if err := <-done; !errors.Is(err, ErrIntakePaused) || store.attempts != 0 || r.Gate.slot.Load() != nil {
 		t.Fatalf("admitted after pause: attempts=%d error=%v", store.attempts, err)
 	}
+}
+
+func TestAdmissionGateBeforePreflight(t *testing.T) {
+	store := &uncertainStore{original: persistence.Admission{IdempotencyKey: "old:accepted", RunID: "prior"}}
+	gate := &AdmissionGate{}
+	calls := 0
+	preflightErr := errors.New("tool unavailable")
+	r := TrafficRuntime{Parent: t.Context(), Store: store, Plans: store, Generation: "g", Gate: gate,
+		DeploymentPaused: func() (bool, error) { return false, nil },
+		CheckPlan:        func(context.Context, planner.Snapshot) error { calls++; return preflightErr }}
+	request := persistence.Submission{PlanID: "plan", PlanDigest: "digest"}
+	check := func(key string, want error, checks int) {
+		t.Helper()
+		run, err := r.Submit(t.Context(), key, request)
+		if !errors.Is(err, want) || (want == nil && run.RunID != "prior") || calls != checks || store.attempts != 0 || gate.slot.Load() != nil {
+			t.Fatalf("key=%q run=%q err=%v checks=%d commits=%d", key, run.RunID, err, calls, store.attempts)
+		}
+	}
+	check("g:retry", ErrRecoveryPending, 0)
+	gate.SetPaused(true)
+	check("old:accepted", nil, 0)
+	check("old:new", ErrSubmissionGeneration, 0)
+	r.Generation = "new"
+	check("new:stale", ErrPlanGeneration, 0)
+	r.Generation = "g"
+	check("g:retry", ErrIntakePaused, 0)
+	gate.SetPaused(false)
+	if _, err := gate.Refresh(t.Context(), recoveryReader(noRecovery)); err != nil {
+		t.Fatal(err)
+	}
+	check("g:retry", preflightErr, 1)
+	r.CheckPlan = func(context.Context, planner.Snapshot) error {
+		calls++
+		gate.Invalidate()
+		return nil
+	}
+	check("g:retry", ErrRecoveryPending, 2)
+	check("g:retry", ErrRecoveryPending, 2)
 }

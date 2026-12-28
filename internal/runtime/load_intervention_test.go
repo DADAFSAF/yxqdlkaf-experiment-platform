@@ -1,11 +1,18 @@
 package runtime
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/artifact"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/capability"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/persistence"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/planner"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/scenario"
 )
 
 // A stale or overlapping window must never be promoted by a new interval,
@@ -99,4 +106,163 @@ func TestLoadRecoveryWaitsForCompleteWindow(t *testing.T) {
 			t.Fatal("missed first complete window")
 		}
 	})
+}
+
+type interventionLedger struct {
+	ExecutionLedger
+	ExecutionRouter
+	duringConfirmation func()
+	calls              int
+}
+
+func (l *interventionLedger) StoreIntent(context.Context, contract.OperationIntent, []artifact.ProtectedInput) error {
+	return nil
+}
+
+func (l *interventionLedger) ConfirmIntent(context.Context, contract.OperationIntent, []artifact.ProtectedInput) error {
+	l.duringConfirmation()
+	return nil
+}
+
+func (l *interventionLedger) RecordCall(context.Context, contract.ExecutionCall) error {
+	l.calls++
+	return errors.New("stop at audit boundary")
+}
+
+func TestInterventionKeepsOriginalIntervalDuringConfirmation(t *testing.T) {
+	store, err := artifact.OpenLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	index := &handoffIndex{}
+	pub, err := artifact.NewPublisher(store, index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lifecycle, err := artifact.NewLifecycle(pub, index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"renew", "gap_and_recover"} {
+		t.Run(name, func(t *testing.T) {
+			deadline := time.Now().UTC().Add(time.Minute)
+			now := time.Now().UTC().Add(-3 * time.Second)
+			g := testStartGate(t, deadline, func() time.Time { return now })
+			defer g.Close()
+			g.load = &loadDependency{child: "delay", done: make(chan struct{}), width: time.Second, age: 30 * time.Second, stable: time.Second, deadline: deadline, minStarts: 1, stopErrorBPS: 1000}
+			push := func(n int64) bool {
+				start := now
+				now = now.Add(time.Second)
+				return g.acceptLoad(contract.LoadObservation{Start: start, End: now, ReceivedAt: now, Covered: true, Starts: n})
+			}
+			if !push(1) {
+				t.Fatal("missing initial interval")
+			}
+			// Deterministically change the evidence while the original intent is in storage.
+			ledger := &interventionLedger{duringConfirmation: func() {
+				if name == "gap_and_recover" && push(0) {
+					t.Fatal("gap did not revoke readiness")
+				}
+				if !push(1) {
+					t.Fatal("live gate should be ready again")
+				}
+			}}
+			op := contract.OperationIntent{RunID: "run", StepKey: "delay", AttemptID: "a", OperationID: "fault", Action: contract.ActionStart, Deadline: deadline, Payload: []byte(`{"duration_seconds":1,"recovery_ms":1000}`)}
+			handoff, err := PrepareIntent(t.Context(), lifecycle, ledger, op, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := TrafficRuntime{Dispatch: RecordedDispatch{Ledger: ledger, Router: ledger}}
+			var result persistence.TrafficCompletion
+			step := planner.ExecutionStep{ID: op.StepKey, Limits: map[string]int64{"control_budget_ms": 10000}}
+			err = r.executeLatency(t.Context(), op, handoff, &trafficRunControl{gate: g}, step, &result)
+			if name == "renew" {
+				if ledger.calls != 1 {
+					t.Fatalf("continuous renewal blocked launch: %v", err)
+				}
+				return
+			}
+			if err != nil || result.FailureCode != "dependency_lost" || ledger.calls != 0 || result.AttemptID != op.AttemptID {
+				t.Fatalf("old intervention after gap: calls=%d failure=%q attempt=%q err=%v", ledger.calls, result.FailureCode, result.AttemptID, err)
+			}
+		})
+	}
+}
+
+func TestLoadRecoveryRejectsInterruptedWait(t *testing.T) {
+	// The last sample is visible when the waiter gets the lock back, but
+	// the step's budget or cancellation has already ended the intervention.
+	now := time.Now().UTC()
+	g := testStartGate(t, now.Add(time.Minute), func() time.Time { return now })
+	defer g.Close()
+	g.load = &loadDependency{child: "delay", done: make(chan struct{}), width: time.Second, age: time.Minute, stable: time.Second, deadline: now.Add(time.Minute), minStarts: 1}
+	push := func() {
+		now = now.Add(time.Second)
+		if !g.acceptLoad(contract.LoadObservation{Start: now.Add(-time.Second), End: now, ReceivedAt: now, Covered: true, Starts: 1}) {
+			t.Fatal("missing continuous load")
+		}
+	}
+	push()
+	live, ok := g.currentInterval("delay")
+	if !ok {
+		t.Fatal("missing original interval")
+	}
+	removed := now
+	cancelled, stop := context.WithCancel(t.Context())
+	stop()
+	expired, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	push()
+	for _, ctx := range []context.Context{cancelled, expired} {
+		if end, ok := g.recoveryCoverage(ctx, live, removed, time.Second); ok || !end.IsZero() {
+			t.Errorf("reported recovery after %v: %v", ctx.Err(), end)
+		}
+	}
+}
+
+type unfinishedIntervention struct{ trafficRecoveryFixture }
+
+func (*unfinishedIntervention) UnfinishedTrafficSteps(context.Context, string) (map[string]bool, error) {
+	return map[string]bool{"delay": true}, nil
+}
+
+func TestInterventionRestartAtDispatchBoundary(t *testing.T) {
+	binding := planner.ExecutionBinding{
+		ProviderImplementation: contract.Ref{ID: capability.ToxiproxyImplementation, Version: "v1"},
+		ExecutorImplementation: contract.Ref{ID: capability.ProxyExecutor, Version: "v1"},
+		ContractDigest:         "original",
+	}
+	plan := frozenPolicyPlan{
+		{ID: "load", Capability: capability.HTTPLoadRef, AdapterContract: originalSteps.adapters[capability.HTTPLoadRef]},
+		{ID: "delay", Capability: capability.NetworkLatencyRef, AdapterContract: originalSteps.adapters[capability.NetworkLatencyRef], Binding: binding,
+			Dependencies: []scenario.Dependency{{Step: "load", Gate: scenario.WhileRunning}},
+			Intent:       []byte(`{"latency_ms":10}`), Limits: map[string]int64{"control_budget_ms": 10000}},
+	}
+	for _, name := range []string{"intent_only", "call_recorded_cleanup_expired"} {
+		t.Run(name, func(t *testing.T) {
+			store := &unfinishedIntervention{}
+			ledger := &interventionLedger{}
+			review := false
+			r := TrafficRecovery{Store: store, Plans: plan, Dispatch: RecordedDispatch{Ledger: ledger, Router: ledger},
+				MarkReview: func(context.Context, string) error { review = true; return nil }}
+			a := contract.RecoveryAttempt{OperationType: "start", RunID: "run", StepKey: "delay", AttemptID: "a", OperationID: "fault",
+				Provider: binding.ProviderImplementation, Executor: binding.ExecutorImplementation, BindingDigest: binding.ContractDigest}
+			if name != "intent_only" {
+				expired := time.Now().Add(-time.Second)
+				a.StartRecorded, a.CleanupDeadline = true, &expired
+			}
+			err := r.Sweep(t.Context(), []contract.RecoveryRun{{RunID: "run", PlanID: "plan", Status: "running", TerminalIncomplete: true, Attempts: []contract.RecoveryAttempt{a}}})
+			if ledger.calls != 0 {
+				t.Fatal("restart dispatched a new operation")
+			}
+			if a.StartRecorded {
+				if !errors.Is(err, ErrProxyRemovalPending) || !review || store.finished || len(store.steps) != 0 {
+					t.Fatalf("unknown delivery lost isolation: review=%v finished=%v err=%v", review, store.finished, err)
+				}
+			} else if err != nil || review || !store.finished || len(store.steps) != 1 || store.steps[0].AttemptID != a.AttemptID || store.steps[0].FailureCode != "recovery_not_dispatched" {
+				t.Fatalf("intent-only recovery: steps=%+v review=%v err=%v", store.steps, review, err)
+			}
+		})
+	}
 }

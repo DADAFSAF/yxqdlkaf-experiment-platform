@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/catalog"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/persistence"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/planner"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/runtime"
@@ -191,5 +192,18 @@ func TestFrozenBindingDiagnostic(t *testing.T) {
 		if w.Code != 422 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got["code"] != "execution_binding_not_supported" || got["step_key"] != "record" || got["field"] != "parameters.durationSeconds" || got["detail"] != "value outside capability limits" {
 			t.Fatalf("%s: %d %s", route, w.Code, w.Body.String())
 		}
+	}
+}
+
+func TestLegacyPlanDoesNotInferSelection(t *testing.T) {
+	w := httptest.NewRecorder()
+	step := planner.ExecutionStep{ID: "old", Binding: planner.ExecutionBinding{Provider: contract.Ref{ID: "tool", Version: "v1"}}}
+	writePlanView(w, http.StatusOK, planner.Snapshot{Execution: planner.Execution{Steps: []planner.ExecutionStep{step}}})
+	var p struct{ Steps []map[string]json.RawMessage }
+	if err := json.Unmarshal(w.Body.Bytes(), &p); err != nil || len(p.Steps) != 1 {
+		t.Fatal(w.Body.String())
+	}
+	if _, ok := p.Steps[0]["basis"]; ok || p.Steps[0]["provider"] == nil {
+		t.Fatal(w.Body.String())
 	}
 }

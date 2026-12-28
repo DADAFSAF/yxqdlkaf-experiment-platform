@@ -66,7 +66,7 @@ func waitForTableLock(t *testing.T, db *sql.DB, done <-chan error, table string)
 }
 
 func TestOnlineBackupCleanup(t *testing.T) {
-	s := harnessTestSettings(t, http.NotFoundHandler())
+	s := remoteTestSettings(t, http.NotFoundHandler())
 	s.BackupRoot = t.TempDir()
 	h, db := replayService(t, s)
 	request := func(ctx context.Context, task string, out io.Writer) error {
@@ -192,7 +192,7 @@ func waitForOnlyPoint(t *testing.T, parent, point string) {
 }
 
 func TestOnlineBackupShutdown(t *testing.T) {
-	s := harnessTestSettings(t, http.NotFoundHandler())
+	s := remoteTestSettings(t, http.NotFoundHandler())
 	s.BackupRoot = t.TempDir()
 	_, initDB, err := configureService(t.Context(), s, true)
 	if initDB != nil {
@@ -229,7 +229,7 @@ func TestOnlineBackupShutdown(t *testing.T) {
 }
 
 func TestOnlineCleanupResumesPending(t *testing.T) {
-	s := harnessTestSettings(t, http.NotFoundHandler())
+	s := remoteTestSettings(t, http.NotFoundHandler())
 	s.BackupRoot = t.TempDir()
 	_, db := replayService(t, s)
 	local, err := artifact.OpenLocalStore(s.ArtifactRoot)
@@ -281,7 +281,7 @@ func TestOnlineCleanupResumesPending(t *testing.T) {
 // Deleting a page changes the candidate set. Pagination must not skip the
 // next version or claim the explicitly retained version.
 func TestOnlineCleanupPagination(t *testing.T) {
-	s := harnessTestSettings(t, http.NotFoundHandler())
+	s := remoteTestSettings(t, http.NotFoundHandler())
 	s.BackupRoot = t.TempDir()
 	_, db := replayService(t, s)
 	_, err := db.Exec(`

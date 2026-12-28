@@ -82,6 +82,13 @@ func TestLinuxComparisonRun(t *testing.T) {
 		verdicts["effect"] != "failed" || verdicts["business"] != "unverified" || len(report.Evidence) != 1 || report.Evidence[0].Status != "verified" {
 		t.Fatalf("unexpected comparison report %+v", report)
 	}
+	t.Run("initial_file_version", func(t *testing.T) {
+		var id, version, step string
+		err := db.QueryRowContext(t.Context(), `SELECT COALESCE(fixed_inputs#>>'{evidence_snapshot,0,file,id}',''),COALESCE(fixed_inputs#>>'{evidence_snapshot,0,file,version}',''),COALESCE(fixed_inputs#>>'{evidence_snapshot,0,step_key}','') FROM evaluations WHERE run_id=$1 AND initial`, run.ID).Scan(&id, &version, &step)
+		if err != nil || id != report.Evidence[0].File.ID || version != report.Evidence[0].File.Version || step != "diff" {
+			t.Fatalf("terminal evidence not frozen: %s %s %s %v", id, version, step, err)
+		}
+	})
 	t.Run("evidence_output", func(t *testing.T) {
 		id := report.Evidence[0].ID
 		var source string
@@ -213,6 +220,9 @@ func TestLinuxComparisonRun(t *testing.T) {
 	if err != nil || attempts != 1 || released != 2 {
 		t.Fatalf("unexpected custody: attempts=%d released=%d err=%v", attempts, released, err)
 	}
+	t.Run("report_retention", func(t *testing.T) {
+		testReportRetention(t, handler.(*serviceWithShutdown), db, settings.ArtifactRoot, plan)
+	})
 	handler.(*serviceWithShutdown).Shutdown()
 	if err := db.Close(); err != nil {
 		t.Fatal(err)

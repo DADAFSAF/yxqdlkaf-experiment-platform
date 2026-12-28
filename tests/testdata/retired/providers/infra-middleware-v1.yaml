@@ -1,0 +1,9 @@
+kind: Provider
+metadata: {id: infra-middleware, version: v1}
+spec:
+  implementation: infra-middleware
+  supports:
+    - {capability: infra.middleware.preflight, version: v1}
+    - {capability: infra.middleware.deploy, version: v1}
+  operations: [start, inspect]
+  executor: infra-http

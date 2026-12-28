@@ -69,12 +69,7 @@ func TestLoadCatalogAndFreeze(t *testing.T) {
 	if !ok {
 		t.Fatal("missing load provider")
 	}
-	p := map[string]json.RawMessage{}
-	if err := json.Unmarshal([]byte(`{"iterationsPerSecond":3,"maxVUs":6,"durationSeconds":30,"windowMs":1000,"stableMs":3000,
- "maxAgeMs":2000,"missingToleranceMs":0,"minStartsPerSecond":4,"maxDroppedPerWindow":0,
- "stopErrorBps":200,"minSuccessBps":9900,"maxP95Ms":120,"includeTimeouts":false}`), &p); err != nil {
-		t.Fatal(err)
-	}
+	p := loadTestParameters(t)
 	if _, err := planner.ResolveParameters("test", decl.Parameters, p, nil, planner.ParameterPolicy{}); err != nil {
 		t.Fatal(err)
 	}
@@ -107,6 +102,20 @@ func TestLoadCatalogAndFreeze(t *testing.T) {
 		return digest
 	}
 	original := freeze(loadFixture())
+	s := loadFixture()
+	w := &contract.WorkloadTarget{Mode: "docker", Socket: "/run/engine.sock", Image: "tool@sha256:" + strings.Repeat("a", 64)}
+	s.Load.Execution = &config.LoadExecutionSettings{Workload: w}
+	docker := freeze(s)
+	w.Mode, w.Namespace, w.Node = "k8s", "test", "worker"
+	job := freeze(s)
+	w.Node = "other"
+	if docker == original || job == original || job == docker || freeze(s) == job {
+		t.Fatal("changed workload retained original plan")
+	}
+	w.Image = "tool:latest"
+	if _, err := validateRecordingDeployment(s); err == nil {
+		t.Fatal("accepted unpinned image")
+	}
 	for name, edit := range map[string]func(*config.LoadTarget){
 		"source":   func(t *config.LoadTarget) { t.ObservationSource.Revision = "r2" },
 		"script":   func(t *config.LoadTarget) { t.Script.Version = "v2" },
@@ -163,4 +172,15 @@ func TestResetApprovalBoundary(t *testing.T) {
 			}
 		})
 	}
+}
+
+func loadTestParameters(t *testing.T) map[string]json.RawMessage {
+	t.Helper()
+	p := map[string]json.RawMessage{}
+	if err := json.Unmarshal([]byte(`{"iterationsPerSecond":3,"maxVUs":6,"durationSeconds":30,"windowMs":1000,"stableMs":3000,
+ "maxAgeMs":2000,"missingToleranceMs":0,"minStartsPerSecond":4,"maxDroppedPerWindow":0,
+ "stopErrorBps":200,"minSuccessBps":9900,"maxP95Ms":120,"includeTimeouts":false}`), &p); err != nil {
+		t.Fatal(err)
+	}
+	return p
 }

@@ -7,12 +7,38 @@ import (
 	"errors"
 	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/dispatch"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/executor"
 )
+
+type blockedTranslation struct{}
+
+func (blockedTranslation) Prepare(ctx context.Context, _ contract.OperationIntent) (executor.ProcessSpec, error) {
+	<-ctx.Done()
+	return executor.ProcessSpec{}, ctx.Err()
+}
+
+func TestTranslationFailureTimestamp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		until := time.Now().Add(time.Second)
+		ctx, cancel := context.WithDeadline(t.Context(), until)
+		defer cancel()
+		p := Process{strategy: blockedTranslation{}}
+		c := contract.StartCall{RequestID: "request", Permit: livePermit{deadline: until}, Intent: contract.OperationIntent{
+			Action: contract.ActionStart, RunID: "run", AttemptID: "attempt", OperationID: "original",
+		}}
+		got, err := p.Start(ctx, c)
+		if !errors.Is(err, context.DeadlineExceeded) || got.Delivery != contract.NotDispatched ||
+			!got.ObservedAt.Equal(until) || got.Timing != (contract.LaunchTiming{}) ||
+			got.RequestID != c.RequestID || got.OperationID != c.Intent.OperationID || got.AttemptID != c.Intent.AttemptID || got.RunID != c.Intent.RunID {
+			t.Fatalf("refusal=%+v err=%v", got, err)
+		}
+	})
+}
 
 func TestOriginalProcessControlThroughDispatcher(t *testing.T) {
 	cgroup := os.Getenv("PG_V3_TEST_CGROUP")
@@ -148,4 +174,43 @@ func (p livePermit) Check(context.Context, contract.StartIdentity) error {
 }
 func (p livePermit) Claim(ctx context.Context, identity contract.StartIdentity) error {
 	return p.Check(ctx, identity)
+}
+
+func TestInvalidStartPreservesRequestIdentity(t *testing.T) {
+	for name, starter := range map[string]dispatch.Starter{
+		"task": HTTPTask{}, "reset": ResetHTTP{}, "latency": &Toxiproxy{}, "process": &Process{},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := contract.StartCall{RequestID: "request", Permit: livePermit{deadline: time.Now().Add(time.Minute)},
+				Intent: contract.OperationIntent{Action: contract.ActionStart, RunID: "run", AttemptID: "attempt", OperationID: "original", ExternalKey: "original"}}
+			before := time.Now()
+			r, err := starter.Start(t.Context(), c)
+			if err == nil || r.Delivery != contract.NotDispatched || r.Handle != "" || r.Timing != (contract.LaunchTiming{}) ||
+				r.ObservedAt.Before(before) || r.ObservedAt.After(time.Now()) || r.RequestID != c.RequestID ||
+				r.RunID != c.Intent.RunID || r.AttemptID != c.Intent.AttemptID || r.OperationID != c.Intent.OperationID {
+				t.Fatalf("invalid payload receipt=%+v err=%v", r, err)
+			}
+		})
+	}
+}
+
+func TestProcessControlRefusalTime(t *testing.T) {
+	// Expose only the required interface. A rejected cooperative stop must
+	// neither fall through to a forced stop nor claim the process exited.
+	p, err := NewProcess(struct{ ProcessExecutor }{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []contract.Action{contract.ActionStop, contract.ActionStart} {
+		c := contract.ControlCall{Action: action, RequestID: "request", RunID: "run", AttemptID: "attempt",
+			OperationID: "original", Handle: "process", NormalStop: action == contract.ActionStop}
+		before := time.Now()
+		got, err := p.Control(t.Context(), c)
+		if err == nil || got.Delivery != contract.NotDispatched || got.Snapshot != nil ||
+			got.ObservedAt.Before(before) || got.ObservedAt.After(time.Now()) ||
+			got.RequestID != c.RequestID || got.Action != action || got.RunID != c.RunID ||
+			got.AttemptID != c.AttemptID || got.OperationID != c.OperationID {
+			t.Errorf("control refusal=%+v err=%v", got, err)
+		}
+	}
 }

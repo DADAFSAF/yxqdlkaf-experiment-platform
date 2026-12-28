@@ -56,13 +56,19 @@ def validate(text):
     return errors, len(links)
 
 
+def validate_manual(text):
+    # A repeated suffix used to disappear behind the first archive boundary.
+    boundaries = [number for number, line in prose_lines(text) if line.rstrip() == ARCHIVE_HEADING]
+    if not boundaries:
+        return ["missing archive heading"], 0
+    if len(boundaries) != 1:
+        return [f"duplicate archive heading at lines {boundaries}"], 0
+    maintained = "\n".join(text.splitlines()[: boundaries[0]])
+    return validate(maintained)
+
+
 def main():
-    text = MANUAL.read_text(encoding="utf-8-sig")
-    if not re.search(rf"^{re.escape(ARCHIVE_HEADING)}$", text, re.MULTILINE):
-        print(f"{MANUAL}: missing archive heading", file=sys.stderr)
-        return 1
-    maintained = re.split(rf"^{re.escape(ARCHIVE_HEADING)}$", text, maxsplit=1, flags=re.MULTILINE)[0]
-    errors, count = validate(maintained + ARCHIVE_HEADING + "\n")
+    errors, count = validate_manual(MANUAL.read_text(encoding="utf-8-sig"))
     for error in errors:
         print(f"{MANUAL}: {error}", file=sys.stderr)
     if errors:

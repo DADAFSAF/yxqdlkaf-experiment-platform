@@ -68,9 +68,9 @@ func TestPublicationKeepsBodyWhenCommitIsUnconfirmed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	orphans, err := lifecycle.ScanOrphans(t.Context())
-	if err != nil || len(orphans) != 0 {
-		t.Fatalf("unconfirmed index write was treated as an orphan: %v, %v", orphans, err)
+	inventory, err := lifecycle.ScanInventory(t.Context())
+	if err != nil || len(inventory.Orphans) != 0 {
+		t.Fatalf("unconfirmed index write was treated as an orphan: %v, %v", inventory, err)
 	}
 }
 
@@ -182,5 +182,41 @@ func TestRetryRequiresDurableStateAndVerifiedRunOutput(t *testing.T) {
 		if !errors.Is(err, want) || retry != (Record{}) || index.writes != 1 || calls > 1 {
 			t.Fatalf("runtime=%v: record=%+v err=%v writes=%d conversions=%d", runtimeOutput, retry, err, index.writes, calls)
 		}
+	}
+}
+
+func TestUnconfirmedUploadRetryReusesOriginalBody(t *testing.T) {
+	root := t.TempDir()
+	index := &publicationIndex{commitErr: ErrIndexCommitUnknown}
+	publisher, err := NewPublisher(openTestStore(t, root), index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := PublicationSpec{ProjectID: "shop", Identity: PublicationIdentity{UploadKey: "original"}, Kind: contract.Ref{ID: "capture", Version: "v1"}}
+	filters := 0
+	upload := func(text, clean string) (Record, error) {
+		return publisher.Upload(t.Context(), spec, strings.NewReader(text), 64, func(context.Context, *os.File) ([]byte, error) { filters++; return []byte(clean), nil })
+	}
+	if _, err := upload("original", "first-clean"); !errors.Is(err, ErrIndexCommitUnknown) {
+		t.Fatal(err)
+	}
+	pending := publisher.unconfirmed[spec.Identity]
+	if !pending.Body.Valid() {
+		t.Fatal("original body not retained")
+	}
+	if _, err := upload("changed", "other-clean"); !errors.Is(err, ErrPublicationConflict) || index.writes != 1 {
+		t.Fatalf("changed request entered registration: %v", err)
+	}
+	if _, err := upload("original", "different-filter-output"); !errors.Is(err, ErrIndexCommitUnknown) {
+		t.Fatal(err)
+	}
+	index.commitErr, index.persist = nil, true
+	got, err := upload("original", "different-filter-output")
+	if err != nil || got.Body != pending.Body || len(publisher.unconfirmed) != 0 || filters != 1 {
+		t.Fatalf("original body not reused or confirmed: %+v %v", got, err)
+	}
+	entries, err := os.ReadDir(filepath.Join(root, objectsDir))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("published additional files: %v %v", entries, err)
 	}
 }

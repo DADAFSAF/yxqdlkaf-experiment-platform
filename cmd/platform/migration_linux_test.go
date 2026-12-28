@@ -27,7 +27,7 @@ func TestMigrationProtectsPreviousBatch(t *testing.T) {
 	if target == "" {
 		t.Skip("requires a disposable restore database and PostgreSQL clients")
 	}
-	s := harnessTestSettings(t, http.NotFoundHandler())
+	s := remoteTestSettings(t, http.NotFoundHandler())
 	useInitializationSettings(t, s)
 	t.Setenv("PROVING_GROUND_BACKUP_ROOT", "")
 	t.Setenv("PROVING_GROUND_RECORDING_EXECUTION", "")
