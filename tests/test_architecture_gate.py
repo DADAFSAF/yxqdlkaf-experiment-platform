@@ -39,6 +39,21 @@ class ArchitectureGateTests(unittest.TestCase):
                 self.assertEqual((old / "contract_test.go").read_text(), source)
                 self.assertEqual((old / "helper_test.go").read_text(), "old helper")
 
+    def test_harness_replay_changes_only_the_import(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "executor"
+            folder.mkdir()
+            source = Path(tmp) / "harness_http_test.go"
+            fixture = folder / "harness_http_fixture_test.go"
+            current = b'harness "github.com/DADAFSAF/yxqdlkaf-sdk/harness-sdk/go"'
+            legacy = b'harness "github.com/DADAFSAF/yxqdlkaf-agent-harness/clients/go"'
+            assertion = b'\r\n)\r\nfunc TestProof() { check() }'
+            source.write_bytes(b'import (\r\n\t' + current + assertion)
+            fixture.write_bytes(legacy)
+            self.assertEqual(guard.contract_source(source, folder), b'import (\r\n\t' + legacy + assertion)
+            fixture.write_bytes(current)
+            self.assertEqual(guard.contract_source(source, folder), source.read_bytes())
+
     def test_missing_base_does_not_skip_candidate(self):
         run = Mock(return_value=subprocess.CompletedProcess([], 0))
         with (
@@ -66,10 +81,13 @@ class ArchitectureGateTests(unittest.TestCase):
             path = Path(d) / guard.CHECKER
             path.mkdir(parents=True)
             (path / "main.go").write_text("package main", encoding="utf-8")
-            run = Mock(side_effect=[subprocess.CompletedProcess([], 1),
-                                    subprocess.CompletedProcess([], 0)])
-            self.assertEqual(guard.replay_rules(Path(d), run), 1)
-            self.assertEqual(run.call_count, 2)
+            for codes in ((1, 0), (0, 1, 0), (0, 0, 1)):
+                run = Mock(side_effect=[subprocess.CompletedProcess([], code) for code in codes])
+                self.assertEqual(guard.replay_rules(Path(d), run), 1)
+                self.assertEqual(run.call_count, len(codes))
+                self.assertEqual(run.call_args_list[0].kwargs["cwd"], Path(d))
+                if not codes[0]:
+                    self.assertEqual(run.call_args_list[1].kwargs["cwd"], guard.ROOT)
 
     def test_missing_skipped_or_failed_contract_rejected(self):
         case = "TestArchitectureReceiptLoss"

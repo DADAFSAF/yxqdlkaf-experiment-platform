@@ -3,7 +3,6 @@ import io
 import json
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 import zipfile
@@ -80,6 +79,23 @@ def contract_facts(directory, label):
     return facts
 
 
+def contract_source(test, target):
+    """Keep candidate assertions but use the baseline fixture's Go request type."""
+    source = test.read_bytes()
+    if test.name != "harness_http_test.go" or target.name != "executor":
+        return source
+    fixture = target / "harness_http_fixture_test.go"
+    if not fixture.exists():
+        return source
+    current = b'harness "github.com/DADAFSAF/yxqdlkaf-sdk/harness-sdk/go"'
+    legacy = b'harness "github.com/DADAFSAF/yxqdlkaf-agent-harness/clients/go"'
+    imports = [line.strip() for line in fixture.read_bytes().splitlines()]
+    if legacy in imports and current not in imports:
+        print("replay: use baseline Harness import for executor fixture")
+        return re.sub(rb'(?m)^(\s*)' + re.escape(current) + rb'(?=\r?$)', rb'\g<1>' + legacy, source)
+    return source
+
+
 def replay_contracts(folder, candidate):
     if not (folder / "internal/runtime").is_dir():
         print("baseline has no V3 runtime; contract comparison UNVERIFIED")
@@ -96,7 +112,7 @@ def replay_contracts(folder, candidate):
             names = set(re.findall(r"^func\s+(Test\w+)\s*\(", test.read_text(encoding="utf-8"), re.MULTILINE))
             selected = names & required
             if selected:
-                shutil.copyfile(test, target / test.name)
+                (target / test.name).write_bytes(contract_source(test, target))
                 copied.update(selected)
         if copied != required:
             print(f"missing candidate contract sources in {pkg}: {sorted(required - copied)}")
@@ -119,9 +135,11 @@ def replay_rules(folder, run):
         print("rule sources identical")
         return 0
     print("old rules against candidate; prior rejection must be reviewed", flush=True)
-    # go run file list retains the candidate as the current working directory.
-    production = sorted(str(p) for p in old.glob("*.go") if not p.name.endswith("_test.go"))
-    old_result = run(["go", "run", *production])
+    # Compile inside the baseline module for internal imports. Scan the candidate.
+    binary = folder / ("baseline-check.exe" if os.name == "nt" else "baseline-check")
+    old_result = run(["go", "build", "-o", str(binary), "./tests/architecture"], cwd=folder)
+    if old_result.returncode == 0:
+        old_result = run([str(binary)], cwd=ROOT)
     old_tests = run(["go", "test", "-count=1", "./tests/architecture"], cwd=folder)
     return int(bool(old_result.returncode or old_tests.returncode))
 
