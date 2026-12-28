@@ -42,6 +42,27 @@ const (
 	Excluded Availability = "excluded_from_backup"
 )
 
+// Keep ErrUnavailable compatible with callers that recheck live metadata.
+// The report worker needs the status observed at admission, even if cleanup
+// finishes before the report is published.
+type unavailableVersion struct{ state Availability }
+
+func (e unavailableVersion) Error() string { return ErrUnavailable.Error() }
+func (e unavailableVersion) Unwrap() error { return ErrUnavailable }
+
+// UnavailableState returns the persisted reason for a rejected version read.
+// A generic admission failure has no proven file state.
+func UnavailableState(err error) (Availability, bool) {
+	var denied unavailableVersion
+	if errors.As(err, &denied) {
+		switch denied.state {
+		case Missing, Corrupt, CleanupPending, Excluded:
+			return denied.state, true
+		}
+	}
+	return "", false
+}
+
 // LifecycleRecord includes the durable version state and the deadline decision.
 type LifecycleRecord struct {
 	Record
@@ -53,7 +74,7 @@ type LifecycleRecord struct {
 // BeginCleanup must also protect active durable uses in the same write.
 type LifecycleIndex interface {
 	FindLifecycle(context.Context, contract.Ref) (LifecycleRecord, error)
-	IndexedBodyKeys(context.Context) (map[string]bool, error)
+	IndexedBodyKeys(context.Context) (map[string]BodyExpectation, error)
 	Retain(context.Context, contract.Ref) error
 	BeginCleanup(context.Context, contract.Ref) error
 	HasUnreleasedUses(context.Context, contract.Ref) (bool, error)
@@ -107,7 +128,7 @@ func (l *Lifecycle) OpenPublished(ctx context.Context, published Record) (io.Rea
 }
 
 func (l *Lifecycle) open(ctx context.Context, ref contract.Ref, expected *Record) (io.ReadCloser, error) {
-	record, err := l.beginRead(ctx, ref)
+	record, err := l.beginRead(ctx, ref, expected != nil && expected.Identity.AttemptID != "")
 	if err != nil {
 		return nil, err
 	}
@@ -117,7 +138,7 @@ func (l *Lifecycle) open(ctx context.Context, ref contract.Ref, expected *Record
 		l.endRead(ref)
 		return nil, ErrIntegrity
 	}
-	reader, err := l.publisher.bodies.OpenVerified(ctx, record.Body)
+	reader, err := l.openChecked(ctx, ref, record.Body, record.State)
 	if err != nil {
 		l.endRead(ref)
 		return nil, err
@@ -125,7 +146,37 @@ func (l *Lifecycle) open(ctx context.Context, ref contract.Ref, expected *Record
 	return &protectedReader{ReadCloser: reader, release: func() { l.endRead(ref) }}, nil
 }
 
-func (l *Lifecycle) beginRead(ctx context.Context, ref contract.Ref) (LifecycleRecord, error) {
+// openChecked is used while a reader protects this exact version. Only a
+// confirmed absence or byte mismatch changes availability. Cancellation
+// and transient storage errors are not evidence of a damaged artifact.
+func (l *Lifecycle) openChecked(ctx context.Context, ref contract.Ref, body Body, from Availability) (io.ReadCloser, error) {
+	reader, err := l.publisher.bodies.OpenVerified(ctx, body)
+	if err == nil {
+		// Only an exact producer recheck can enter with a recorded gap.
+		// A failed or ambiguous state change cannot release the workspace.
+		if from != Available {
+			if changeErr := l.index.ChangeAvailability(ctx, ref, from, Available); changeErr != nil {
+				return nil, errors.Join(changeErr, reader.Close())
+			}
+		}
+		return reader, nil
+	}
+	var state Availability
+	switch {
+	case errors.Is(err, ErrBodyMissing):
+		state = Missing
+	case errors.Is(err, ErrIntegrity):
+		state = Corrupt
+	default:
+		return nil, err
+	}
+	if from == state {
+		return nil, err
+	}
+	return nil, errors.Join(err, l.index.ChangeAvailability(ctx, ref, from, state))
+}
+
+func (l *Lifecycle) beginRead(ctx context.Context, ref contract.Ref, producer bool) (LifecycleRecord, error) {
 	if err := l.enter(ctx); err != nil {
 		return LifecycleRecord{}, err
 	}
@@ -134,11 +185,12 @@ func (l *Lifecycle) beginRead(ctx context.Context, ref contract.Ref) (LifecycleR
 	if err != nil {
 		return LifecycleRecord{}, err
 	}
-	if record.State == Expired || record.State == Available && record.ExpiredForNewUse {
+	recheck := producer && (record.State == Missing || record.State == Corrupt)
+	if record.State == Expired || (record.State == Available || recheck) && record.ExpiredForNewUse {
 		return LifecycleRecord{}, ErrPastRetention
 	}
-	if record.State != Available || !record.Available {
-		return LifecycleRecord{}, ErrUnavailable
+	if !recheck && (record.State != Available || !record.Available) {
+		return LifecycleRecord{}, unavailableVersion{state: record.State}
 	}
 	l.readers[ref]++
 	return record, nil
@@ -165,8 +217,32 @@ func (l *Lifecycle) Retain(ctx context.Context, ref contract.Ref) error {
 	if err := l.enter(ctx); err != nil {
 		return err
 	}
-	defer l.leave()
 	record, err := l.index.FindLifecycle(ctx, ref)
+	if err == nil && record.State == Available {
+		// Keep cleanup out of this version without blocking unrelated writes during verification.
+		l.readers[ref]++
+	}
+	l.leave()
+	if err != nil {
+		return err
+	}
+	if record.State != Available {
+		return ErrUnavailable
+	}
+	defer l.endRead(ref)
+	reader, err := l.openChecked(ctx, ref, record.Body, record.State)
+	if err != nil {
+		return err
+	}
+	if err := reader.Close(); err != nil {
+		return err
+	}
+	if err := l.enter(ctx); err != nil {
+		return err
+	}
+	defer l.leave()
+	// Recheck the decision while serialized with other retainers and cleanup.
+	record, err = l.index.FindLifecycle(ctx, ref)
 	if err != nil {
 		return err
 	}

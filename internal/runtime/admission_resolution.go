@@ -10,16 +10,17 @@ import (
 )
 
 type pendingAdmission struct {
-	slot     *RunSlot
-	cancel   context.CancelFunc
-	revision uint64
+	admission persistence.Admission
+	slot      *RunSlot
+	cancel    context.CancelFunc
+	revision  uint64
 }
 
 // resolveLater retains a single candidate under r.mu. Its lifetime belongs to
 // the service, independently of the submitting connection.
 func (r *TrafficRuntime) resolveLater(slot *RunSlot, admission persistence.Admission, xid string, plan planner.Snapshot) {
 	ctx, cancel := context.WithCancel(r.Parent)
-	p := &pendingAdmission{slot: slot, cancel: cancel}
+	p := &pendingAdmission{admission: admission, slot: slot, cancel: cancel}
 	r.pending = p
 	r.workers.Go(func() {
 		defer cancel()
@@ -65,7 +66,7 @@ func (r *TrafficRuntime) finishAdmission(p *pendingAdmission, revision uint64, a
 		return false
 	}
 	r.pending = nil
-	_, err = r.startAccepted(p.slot, accepted, plan)
+	_, err = r.startAccepted(p.slot, accepted, plan, p.admission)
 	if err != nil && r.ReportError != nil {
 		r.ReportError(err)
 	}

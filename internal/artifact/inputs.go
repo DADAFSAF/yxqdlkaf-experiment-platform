@@ -65,7 +65,7 @@ func (l *Lifecycle) ProtectInputs(ctx context.Context, requested map[string]cont
 
 	result := &InputProtection{lifecycle: l, inputs: inputs}
 	for _, input := range result.inputs {
-		reader, err := l.publisher.bodies.OpenVerified(ctx, input.Body)
+		reader, err := l.openChecked(ctx, input.Ref, input.Body, Available)
 		if err != nil {
 			result.Release()
 			return nil, fmt.Errorf("verify input slot %q: %w", input.Slot, err)

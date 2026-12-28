@@ -21,12 +21,13 @@ type loadReadinessStore interface {
 // Later observations renew or revoke the live gate, never the scheduling budget.
 type pairedLoadJournal struct {
 	store     loadReadinessStore
+	windows   LoadJournal // includes the independent reader when configured
 	state     *trafficRunControl
 	published bool
 }
 
 func (j *pairedLoadJournal) RecordLoadWindow(ctx context.Context, w contract.LoadObservation) error {
-	ready, err := j.state.gate.CommitLoad(ctx, j.store, w)
+	ready, err := j.state.gate.CommitLoad(ctx, j.windows, w)
 	if err != nil || !ready || j.published {
 		return err
 	}
@@ -140,13 +141,13 @@ func (r *TrafficRuntime) executeLatency(ctx context.Context, op contract.Operati
 		return handoff.Discard()
 	}
 	startCtx, cancel := context.WithDeadline(ctx, cutoff)
-	started, persisted, startErr := r.start(startCtx, op, handoff, state)
+	started, persisted, startErr := r.start(startCtx, op, handoff, state, interval.lost)
 	cancel()
 	if persisted {
 		result.AttemptID = op.AttemptID
 	}
 	if started.Stored && started.Fact.Delivery == contract.NotDispatched {
-		result.FailureCode = "step_not_dispatched"
+		result.FailureCode = notDispatchedCode(started.Fact.ErrorCode, "step_not_dispatched")
 		return nil
 	}
 	if !persisted || started.Fact.ResultID == "" {

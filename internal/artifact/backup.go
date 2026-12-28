@@ -10,7 +10,7 @@ import (
 // CopyVersion copies into a private, unpublished backup volume. The original
 // key is retained so the restored index can resolve it without any rewrites.
 func (v *ReadOnlyVolume) CopyVersion(ctx context.Context, target *LocalStore, body Body) (err error) {
-	if !isHex(body.Key, 16) || !body.Integrity.valid() {
+	if !body.Valid() {
 		return ErrInvalidBody
 	}
 	source, err := v.store.openBody(body.Key)

@@ -11,6 +11,7 @@ import (
 // UploadFilter converts a private, temporary input to publishable data.
 type UploadFilter func(context.Context, *os.File) ([]byte, error)
 
+// ErrInvalidSample indicates that the selected upload format rejected the input.
 var ErrInvalidSample = errors.New("invalid sample for the selected format")
 
 // Upload identifies retries by original bytes, even if filtering is lossy.
@@ -31,6 +32,10 @@ func (p *Publisher) Upload(ctx context.Context, spec PublicationSpec, src io.Rea
 	if old, found, err := p.lookupUpload(ctx, spec.Identity, digest); err != nil || found {
 		return old, err
 	}
+	return p.publishFilteredUpload(ctx, spec, raw, limit, filter)
+}
+
+func (p *Publisher) publishFilteredUpload(ctx context.Context, spec PublicationSpec, raw stagedBody, limit int64, filter UploadFilter) (Record, error) {
 	file, err := p.bodies.root.Open(raw.path)
 	if err != nil {
 		return Record{}, err
@@ -54,6 +59,10 @@ func (p *Publisher) lookupUpload(ctx context.Context, id PublicationIdentity, di
 	}
 	record, err := p.index.Lookup(ctx, id)
 	if errors.Is(err, ErrNotIndexed) {
+		if candidate, retry := p.unconfirmed[id]; retry {
+			record, err := p.resumePublication(ctx, candidate, digest)
+			return record, true, err
+		}
 		return Record{}, false, nil
 	}
 	if err != nil {

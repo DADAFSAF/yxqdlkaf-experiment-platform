@@ -10,8 +10,8 @@ spec:
   defaultProvider: {id: mitmdump, version: v1}
   targetKind: http-endpoint
   parameters:
-    durationSeconds: {type: integer, minimum: 1, maximum: 300, default: 300, unit: s}
+    durationSeconds: {allowOverride: true, type: integer, minimum: 1, maximum: 300, default: 300, unit: s}
   inputs: []
   outputs:
     - {name: capture, type: http-capture, version: v1}
-  requiredActions: [start, stop]
+  requiredActions: [start, inspect, stop]

@@ -30,6 +30,27 @@ func (v BackupVersion) Body() artifact.Body {
 	return artifact.Body{Key: v.Key, Integrity: artifact.Integrity{SizeBytes: v.SizeBytes, SHA256: v.SHA256}}
 }
 
+// omission returns the only reason a point may skip this version. During
+// independent verification there is no live expiry clock or database.
+func (v BackupVersion) omission(pastRetention bool) (string, bool) {
+	switch artifact.Availability(v.Availability) {
+	case artifact.Expired, artifact.CleanupPending, artifact.Excluded:
+		return v.Availability, true
+	case artifact.Available, artifact.Missing, artifact.Corrupt:
+		if pastRetention && !v.Retained {
+			return "past_retention", true
+		}
+		return "", v.Availability == string(artifact.Available)
+	}
+	return "", false
+}
+
+// ValidOmission rejects unknown skip reasons and inconsistent retention flags.
+func (v BackupVersion) ValidOmission() bool {
+	reason, ok := v.omission(v.Omitted == "past_retention")
+	return ok && reason == v.Omitted
+}
+
 // BackupSnapshot belongs to the caller. Versions are ordered by file ID and numeric version.
 type BackupSnapshot struct {
 	Database    string          `json:"database"`
@@ -100,18 +121,11 @@ func backupVersions(ctx context.Context, tx *sql.Tx, at time.Time) ([]BackupVers
 			return nil, err
 		}
 		v := BackupVersion{File: a.Ref, Key: a.Body.Key, SHA256: a.Body.SHA256, SizeBytes: a.Body.SizeBytes, Availability: a.Availability, Retained: a.Retained}
-		switch artifact.Availability(a.Availability) {
-		case artifact.Expired, artifact.CleanupPending, artifact.Excluded:
-			v.Omitted = a.Availability
-		case artifact.Available, artifact.Missing, artifact.Corrupt:
-			if a.ExpiredForNewUse {
-				v.Omitted = "past_retention"
-			} else if !a.Available {
-				return nil, fmt.Errorf("required artifact %s/%s is %s", a.Ref.ID, a.Ref.Version, a.Availability)
-			}
-		default:
-			return nil, errors.New("unknown backup artifact status")
+		reason, ok := v.omission(a.ExpiredForNewUse)
+		if !ok {
+			return nil, fmt.Errorf("required artifact %s/%s is %s", a.Ref.ID, a.Ref.Version, a.Availability)
 		}
+		v.Omitted = reason
 		versions = append(versions, v)
 	}
 	return versions, rows.Err()
@@ -125,6 +139,13 @@ func CheckRestoredIndex(ctx context.Context, db *sql.DB, snapshot BackupSnapshot
 		return err
 	}
 	defer tx.Rollback()
+	var isolated bool
+	if err := tx.QueryRowContext(ctx, "SELECT "+restoredIdentity, snapshot.Database, snapshot.Schema).Scan(&isolated); err != nil {
+		return err
+	}
+	if !isolated {
+		return errors.New("restored database or application schema does not match isolation requirements")
+	}
 	versions, err := backupVersions(ctx, tx, snapshot.At)
 	if err != nil {
 		return err

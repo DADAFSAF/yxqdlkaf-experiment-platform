@@ -26,12 +26,15 @@ const sampleLimit = 100_000_000
 var sampleKey = regexp.MustCompile("^[a-zA-Z0-9_-]{1,128}$")
 var sampleID = regexp.MustCompile("^[0-9a-f]{32}$")
 
-func sampleView(indexed persistence.IndexedArtifact) artifactEvidenceView {
+func sampleView(indexed persistence.IndexedArtifact, writable bool) artifactEvidenceView {
 	state := indexed.Availability
 	if state == string(artifact.Available) && indexed.ExpiredForNewUse {
 		state = "past_retention"
 	}
-	return artifactEvidenceView{indexed.Ref, indexed.Kind, indexed.OriginalName, indexed.Body.SizeBytes, indexed.Body.SHA256, state, indexed.ExpiresAt}
+	return artifactEvidenceView{
+		Ref: indexed.Ref, Kind: indexed.Kind, Name: indexed.OriginalName, SizeBytes: indexed.Body.SizeBytes, SHA256: indexed.Body.SHA256, Availability: state, ExpiresAt: indexed.ExpiresAt,
+		Retained: indexed.Retained, CanRetain: writable && !indexed.Retained && indexed.Availability == string(artifact.Available),
+	}
 }
 
 type sampleRoutes struct {
@@ -98,7 +101,7 @@ func (s sampleRoutes) list(w http.ResponseWriter, r *http.Request) {
 	}
 	views := make([]artifactEvidenceView, 0, 20)
 	for _, item := range items[:min(len(items), 20)] {
-		views = append(views, sampleView(item))
+		views = append(views, sampleView(item, s.pub != nil))
 	}
 	writeJSON(w, 200, map[string]any{"upload_enabled": s.pub != nil && s.filter != nil, "items": views, "has_more": len(items) > 20})
 }
@@ -172,7 +175,7 @@ func (s sampleRoutes) upload(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 503, "sample_index_unavailable")
 			return
 		}
-		writeJSON(w, 201, sampleView(item))
+		writeJSON(w, 201, sampleView(item, s.pub != nil))
 	}
 }
 

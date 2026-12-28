@@ -10,10 +10,11 @@ spec:
   defaultProvider: {id: mitmdump-replay, version: v1}
   targetKind: http-endpoint
   parameters:
-    maxEntries: {type: integer, minimum: 1, maximum: 1000, default: 50}
-    timeoutSeconds: {type: integer, minimum: 1, maximum: 30, default: 5, unit: s}
+    maxEntries: {allowOverride: true, type: integer, minimum: 1, maximum: 1000, default: 50}
+    timeoutSeconds: {allowOverride: true, type: integer, minimum: 1, maximum: 30, default: 5, unit: s}
   inputs:
     - {name: sample, type: http-capture, version: v1}
+    - {name: scope, type: comparison-jsonl, version: v1, optional: true}
   outputs:
     - {name: result, type: http-replay-result, version: v1}
-  requiredActions: [start, stop]
+  requiredActions: [start, inspect, stop]

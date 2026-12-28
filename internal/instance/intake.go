@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"unicode/utf8"
 )
 
 // ErrGenerationMismatch prevents a stale controller from taking over a restored database.
@@ -34,8 +35,19 @@ type IntakeStore struct {
 func (s IntakeStore) path() string { return filepath.Join(s.Root, "deployment", "intake.json") }
 
 func validGeneration(g string) bool {
-	return g != "" && len(g) <= 254 && strings.TrimSpace(g) == g && !strings.ContainsAny(g, ":\x00\r\n")
+	return g != "" && len(g) <= 254 && utf8.ValidString(g) && strings.TrimSpace(g) == g && !strings.ContainsAny(g, ":\x00\r\n")
 }
+
+// Older deployments accepted commas and control bytes. Keep those records
+// readable for handoff, but never issue a new Idempotency-Key with that prefix.
+// validGeneration already reserves a colon and at least one suffix byte.
+func usableHeaderPrefix(g string) bool {
+	return !strings.ContainsFunc(g, func(r rune) bool {
+		return r == ',' || r == 0x7f || (r < ' ' && r != '\t')
+	})
+}
+
+var errGenerationHeader = errors.New("deployment generation cannot prefix an Idempotency-Key")
 
 // Read verifies the whole published record. Missing or invalid state never means open.
 func (s IntakeStore) Read() (IntakeState, error) {
@@ -77,6 +89,9 @@ func (s IntakeStore) Read() (IntakeState, error) {
 // Paused returns a fail-closed decision for the Runtime's last admission check.
 func (s IntakeStore) Paused() (bool, error) {
 	state, err := s.Read()
+	if err == nil && state.Intake == "open" && !usableHeaderPrefix(state.Generation) {
+		return true, errGenerationHeader
+	}
 	return err != nil || state.Intake != "open", err
 }
 
@@ -99,7 +114,10 @@ func (s IntakeStore) VerifyPaused(open bool, verify func() error) (IntakeState, 
 		return IntakeState{}, err
 	}
 	defer lock.Close()
-	if err := verify(); err != nil {
+	if open && !usableHeaderPrefix(state.Generation) {
+		return IntakeState{}, errGenerationHeader
+	}
+	if err := s.verifyUnchanged(state, verify); err != nil {
 		return IntakeState{}, err
 	}
 	if !open {
@@ -107,6 +125,23 @@ func (s IntakeStore) VerifyPaused(open bool, verify func() error) (IntakeState, 
 	}
 	state.Intake = "open"
 	return s.commit(state)
+}
+
+// verifyUnchanged runs under the deployment decision lock. The lock excludes
+// cooperating writers, but the state volume can disappear or be restored while
+// waiting for the listener or database. Never republish a stale snapshot.
+func (s IntakeStore) verifyUnchanged(expected IntakeState, verify func() error) error {
+	if err := verify(); err != nil {
+		return err
+	}
+	current, err := s.Read()
+	if err != nil {
+		return fmt.Errorf("recheck deployment after verification: %w", err)
+	}
+	if !reflect.DeepEqual(current, expected) {
+		return errors.New("deployment changed during verification")
+	}
+	return nil
 }
 
 func (s IntakeStore) lockPausedDecision() (*Lock, IntakeState, error) {
@@ -129,6 +164,9 @@ func (s IntakeStore) lockPausedDecision() (*Lock, IntakeState, error) {
 func (s IntakeStore) Update(action string) (IntakeState, error) {
 	if s.Root == "" || !validGeneration(s.Generation) {
 		return IntakeState{}, errors.New("invalid intake deployment identity")
+	}
+	if (action == "init" || action == "open") && !usableHeaderPrefix(s.Generation) {
+		return IntakeState{}, errGenerationHeader
 	}
 	dir := filepath.Dir(s.path())
 	lock, err := TryLock(dir)

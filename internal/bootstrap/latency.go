@@ -1,8 +1,6 @@
 package bootstrap
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"math"
@@ -83,19 +81,16 @@ func (routes latencyDeployment) checkLatencyPair(e planner.Execution, fault plan
 	invalid := func(field, detail string) error {
 		return &planner.RelationshipError{Step: fault.ID, Field: field, Detail: detail}
 	}
-	if len(e.Steps) != 2 || e.ModelBudget != nil {
-		return invalid("dependencies", "expected one load and one latency step")
-	}
-	load := e.Steps[0]
-	if load.ID == fault.ID {
-		load = e.Steps[1]
+	load := capability.InterventionLoad(e.Steps)
+	if load == nil || e.ModelBudget != nil {
+		return invalid("dependencies", "expected one load and one latency step, optionally preceded by one successful step (after_success)")
 	}
 	var intent capability.LatencyIntent
 	if err := json.Unmarshal(fault.Intent, &intent); err != nil {
 		return err
 	}
-	if load.ID != intent.LoadStep || load.Capability != capability.HTTPLoadRef || len(load.Dependencies) != 0 || load.StopAfter != nil {
-		return invalid("dependencies", "latency requires an independent HTTP load source")
+	if load.ID != intent.LoadStep {
+		return invalid("dependencies", "latency requires the declared HTTP load source")
 	}
 	t, ok := routes[fault.Target.ResourceID]
 	if !ok || t.ProjectID != e.ProjectID || targetIdentity(t.LoadTarget) != load.Target || load.Resources == nil ||
@@ -107,6 +102,9 @@ func (routes latencyDeployment) checkLatencyPair(e planner.Execution, fault plan
 		return err
 	}
 	c := pressure.Controls
+	if c.WindowMS <= 0 {
+		return invalid("dependencies", "load window must be positive")
+	}
 	// The previous closed window must still be fresh when the next one closes.
 	// With an exclusive expiry instant, equality also breaks continuity.
 	if c.StableMS > c.WindowMS && c.MaxAgeMS <= c.WindowMS {
@@ -128,14 +126,13 @@ func (routes latencyDeployment) checkLatencyPair(e planner.Execution, fault plan
 
 // LatencyBinding derives the same pinned remote identity for preview and dispatch.
 func LatencyBinding(t config.LatencyTarget, p contract.Provider) (planner.ExecutionBinding, error) {
-	data, err := json.Marshal(t)
+	route, err := routeDigest(t)
 	if err != nil {
 		return planner.ExecutionBinding{}, err
 	}
-	sha := sha256.Sum256(data)
 	provider := contract.Ref{ID: p.Spec.Implementation, Version: "v1"}
 	executor := contract.Ref{ID: p.Spec.Executor, Version: "v1"}
-	digest, err := bindingDigest(provider, executor, p, hex.EncodeToString(sha[:]), "")
+	digest, err := bindingDigest(provider, executor, p, route, "")
 	if err != nil {
 		return planner.ExecutionBinding{}, err
 	}

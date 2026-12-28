@@ -183,14 +183,20 @@ func (e Evaluations) FindBaseline(ctx context.Context, id string) (Baseline, err
 	if err != nil {
 		return Baseline{}, fmt.Errorf("find baseline: %w", err)
 	}
-	var saved Baseline
-	if err = json.Unmarshal(raw, &saved); err != nil {
+	// A missing or null numerator must not decode as an observed zero.
+	saved := Baseline{Numerator: -1}
+	if err = json.Unmarshal(raw, &saved); err != nil || saved.Numerator < 0 {
 		return Baseline{}, errPublication
 	}
 	ref.Rule, ref.Metric, ref.Window = saved.Rule, saved.Metric, saved.Window
 	b, err := e.BaselineFor(ctx, ref)
 	if err != nil {
 		return Baseline{}, err
+	}
+	// Both rate units store the same integer counts. Only their display
+	// scale differs. Never convert calls or relax the counter comparison.
+	if b.Unit == "percent" && saved.Unit == "ratio" {
+		b.Unit = saved.Unit
 	}
 	if b.ID != id || b != saved {
 		return Baseline{}, errPublication

@@ -22,7 +22,7 @@ func StartGuard(directory *catalog.Catalog, ledger func(context.Context, contrac
 			return runtime.ErrUnsupportedPlan
 		}
 		declaration, ok := directory.Provider(binding.Provider)
-		if !ok || declaration.Spec.StartupDisabledReason != "" || declaration.Spec.Implementation != intent.Provider.ID || declaration.Spec.Executor != intent.Executor.ID {
+		if audit.Tool != binding.Provider || !ok || declaration.Spec.StartupDisabledReason != "" || declaration.Spec.Implementation != intent.Provider.ID || declaration.Spec.Executor != intent.Executor.ID {
 			return runtime.ErrUnsupportedPlan
 		}
 		return ledger(ctx, intent, audit)

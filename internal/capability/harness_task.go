@@ -7,10 +7,10 @@ import (
 )
 
 const (
-	HarnessTaskID   = "agent.harness.task"
+	HarnessTaskID   = contract.RetiredHarnessTask
 	HarnessAdapter  = "harness-check"
-	HarnessProvider = "harness-task"
-	HarnessExecutor = "harness-http"
+	HarnessProvider = contract.RetiredHarnessProvider
+	HarnessExecutor = contract.RetiredHarnessExecutor
 )
 
 // HarnessTaskRef is the capability version for an original Harness task.

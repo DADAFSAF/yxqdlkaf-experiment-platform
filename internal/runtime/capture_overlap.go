@@ -191,3 +191,17 @@ func (r *TrafficRuntime) finishCapture(ctx context.Context, session contract.Pro
 	// Missing completion falls back to the original forced-stop path.
 	return session.Wait(stop)
 }
+
+func sustainCapture(ctx context.Context, d RecordedDispatch, c *trafficRunControl, parent, child planner.ExecutionStep) (sustainedLink, error) {
+
+	if err := c.gate.bindLive(ctx, parent.ID, child.ID); err != nil {
+		return sustainedLink{}, err
+	}
+	c.overlap = newCaptureOverlap(parent, child)
+	finish := c.overlap.watch(c.gate.live.ctx, d, c.gate)
+	return sustainedLink{committed: c.overlap.committed, finish: func() error { defer c.gate.disposeLive(); return finish() }}, nil
+}
+
+func validCaptureLink(steps []planner.ExecutionStep, parent, child planner.ExecutionStep) bool {
+	return len(steps) == 2 && parent.Binding.Readiness == contract.CaptureOpenV1 && !child.Binding.InspectOnly
+}

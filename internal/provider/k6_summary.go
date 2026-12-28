@@ -82,7 +82,11 @@ func decodeK6Summary(reader io.Reader, operation string, includeTimeouts bool) (
 	if err != nil {
 		return K6Summary{}, err
 	}
-	if len(raw) > summaryLimit || json.Unmarshal(raw, &summary) != nil || summary.OperationID != operation ||
+	// Apply the stream's key checks before struct decoding can merge
+	// duplicate or case-insensitive aliases into a valid-looking proof.
+	if len(raw) > summaryLimit ||
+		k6Fields(raw, "operation_id", "iterations", "starts", "dropped_iterations", "p95_ms", "include_timeouts") == nil ||
+		json.Unmarshal(raw, &summary) != nil || summary.OperationID != operation ||
 		summary.Iterations < 1 || summary.IncludeTimeouts == nil || *summary.IncludeTimeouts != includeTimeouts ||
 		summary.Starts != nil && *summary.Starts < 0 || summary.Dropped != nil && *summary.Dropped < 0 ||
 		summary.P95MS != nil && (*summary.P95MS < 0 || summary.Starts == nil || *summary.Starts == 0) {

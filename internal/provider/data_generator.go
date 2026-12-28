@@ -51,13 +51,49 @@ func (s GeneratorStrategy) Prepare(ctx context.Context, op contract.OperationInt
 	if err := s.Python.verifyEnvironment(ctx, binding.Environment); err != nil {
 		return executor.ProcessSpec{}, err
 	}
-	return executor.ProcessSpec{
+	spec := executor.ProcessSpec{
 		Executable: s.Python.Python, SHA256: binding.Python, MaxExecutableBytes: s.Python.MaxExecutableBytes, MaxLogBytes: s.Python.MaxLogBytes,
 		Environment:  []string{"PYTHONHOME=" + s.Python.PythonHome, "PYTHONPATH=" + s.Python.PackageDirectory, "TMPDIR=."},
 		Arguments:    []string{"-B", "-P", "-S", "generate.py", strconv.Itoa(intent.Rows), intent.KeyField, "outputs/" + generatedDataset, "outputs/" + generatorManifest},
 		SupportFiles: map[string][]byte{"generate.py": s.Script},
 		OutputFiles:  []string{generatedDataset, generatorManifest},
-	}, nil
+	}
+	return specWithProjectFiles(spec, op, s.Python.Artifacts, s.Python.Uses, intent.Script, intent.Template, "generate.py", s.Script, intent.MatchesTemplate)
+}
+func specWithProjectFiles(spec executor.ProcessSpec, op contract.OperationIntent, store *artifact.Lifecycle, uses artifact.BoundUseReader, script, template contract.Ref, name string, approved []byte, matches func([]byte) bool) (executor.ProcessSpec, error) {
+	for _, file := range []struct {
+		slot, name string
+		ref, kind  contract.Ref
+	}{
+		{"script", name, script, capability.ProjectScriptRef},
+		{"template", "parameters.json", template, capability.ParameterTemplateRef},
+	} {
+		if !file.ref.Valid() {
+			continue
+		}
+		if store == nil || uses == nil {
+			return executor.ProcessSpec{}, artifact.ErrUnavailable
+		}
+		if file.slot == "script" {
+			delete(spec.SupportFiles, name)
+		}
+		use := artifact.BoundUse{RunID: op.RunID, StepKey: op.StepKey, AttemptID: op.AttemptID, OperationID: op.OperationID, Slot: file.slot, Ref: file.ref, Kind: file.kind}
+		spec.InputFiles = append(spec.InputFiles, executor.InputFile{Name: file.name, MaxBytes: 1 << 20, Open: func(ctx context.Context) (io.ReadCloser, error) {
+			reader, err := store.OpenBound(ctx, uses, use)
+			if err != nil {
+				return nil, err
+			}
+			data, err := io.ReadAll(io.LimitReader(reader, (1<<20)+1))
+			if err = errors.Join(err, reader.Close()); err != nil {
+				return nil, err
+			}
+			if len(data) > 1<<20 || file.slot == "script" && !bytes.Equal(data, approved) || file.slot == "template" && !matches(data) {
+				return nil, artifact.ErrIntegrity
+			}
+			return io.NopCloser(bytes.NewReader(data)), nil
+		}})
+	}
+	return spec, nil
 }
 
 // GeneratorCollector checks the actual content after original process exit.

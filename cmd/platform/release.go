@@ -3,7 +3,6 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -56,22 +55,7 @@ func (m releaseManifest) matches(id releaseIdentity) bool {
 }
 
 func readReleaseFile(path string, dst any) error {
-	const limit = 64 << 10
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > limit {
-		return errors.New("invalid release record")
-	}
-	dec := json.NewDecoder(io.LimitReader(f, limit+1))
-	dec.DisallowUnknownFields()
-	if dec.Decode(dst) != nil || dec.Decode(new(any)) != io.EOF || dec.InputOffset() > limit {
-		return errors.New("invalid release JSON")
-	}
-	return nil
+	return readDeploymentFile(path, 64<<10, dst)
 }
 
 // The path and content digest of each embedded file are framed separately.

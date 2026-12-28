@@ -38,7 +38,8 @@ func (r Runs) RecordStepReady(ctx context.Context, fact contract.ReceiptFact) er
  JOIN attempts a USING(run_id,step_key,attempt_id)
  WHERE e.run_id=$1 AND e.step_key=$2 AND e.attempt_id=$3 AND a.operation_id=$4
  AND e.kind='execution_receipt_recorded' AND e.internal_request_id=$5
- AND e.result_id=$6 AND e.payload->>'digest'=$7 AND a.external_handle #>> '{}'=$8`,
+ AND e.result_id=$6 AND e.payload->>'digest'=$7 AND (a.external_handle #>> '{}'=$8
+ OR (a.operation_id=$8 AND `+observedOriginalTaskSQL+`))`+validTaskStartSQL,
 		c.RunID, c.StepKey, c.AttemptID, c.OperationID, c.RequestID, fact.ResultID, digest, c.Handle).Scan(&seq, &previous, &eligible)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("no matching inspection: %w", ErrReceiptConflict)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net"
 	"net/http"
 	"reflect"
@@ -71,35 +72,87 @@ func (p *Toxiproxy) rule(c contract.ExecutionCall, raw json.RawMessage, handle s
 
 func (p *Toxiproxy) path() string { return "/proxies/" + p.route.ProxyName }
 
+// Read only unambiguous wire fields. The default struct decoder accepts
+// case aliases and lets a later empty list hide an earlier active rule.
+func proxyFields(raw []byte, names ...string) map[string]json.RawMessage {
+	fields := UniqueObjectFields(raw)
+	for key := range fields {
+		for _, name := range names {
+			if key != name && strings.EqualFold(key, name) {
+				return nil
+			}
+		}
+	}
+	return fields
+}
+
+// Compare the exact JSON number sent for this rule. A nearby decimal may
+// round to the same float64, which cannot authorize deleting that rule.
+func matchesProxyStrength(raw json.RawMessage, want float64) bool {
+	expected := strconv.FormatFloat(want, 'g', -1, 64)
+	if string(raw) == expected {
+		return true
+	}
+	// Filter non-numbers and out-of-range exponents before exact conversion.
+	var n float64
+	if json.Unmarshal(raw, &n) != nil || n != want {
+		return false
+	}
+	actual, ok := new(big.Rat).SetString(string(raw))
+	target, valid := new(big.Rat).SetString(expected)
+	return ok && valid && actual.Cmp(target) == 0
+}
+
+// Creation and inspection must prove the same rule, including explicit
+// numeric attributes. In particular, JSON null is not zero jitter.
+func matchesProxyRule(raw []byte, want proxyToxic) bool {
+	f := proxyFields(raw, "name", "type", "stream", "toxicity", "attributes")
+	if FieldText(f["name"]) != want.Name || FieldText(f["type"]) != want.Type ||
+		FieldText(f["stream"]) != want.Stream || !matchesProxyStrength(f["toxicity"], want.Toxicity) {
+		return false
+	}
+	attrs := UniqueObjectFields(f["attributes"])
+	if len(attrs) != len(want.Attributes) {
+		return false
+	}
+	for key, expected := range want.Attributes {
+		var actual *int64
+		if json.Unmarshal(attrs[key], &actual) != nil || actual == nil || *actual != expected {
+			return false
+		}
+	}
+	return true
+}
+
 // A 404 is ambiguous. Absence requires a complete rule list on the matching
 // data route. Any competing rule makes the intervention non-exclusive.
-func (p *Toxiproxy) inspect(read executor.ProxyRead, want proxyToxic) (bool, error) {
-	var version struct{ Version string }
-	var proxy struct {
-		Name, Listen, Upstream string
-		Enabled                bool
-		Toxics                 []proxyToxic
+func (p *Toxiproxy) inspect(read executor.ProxyRead, want proxyToxic, software *contract.ToolRelease) (bool, error) {
+	raw, err := read("/version")
+	if err != nil {
+		return false, err
 	}
-	for _, item := range []struct {
-		path string
-		dest any
-	}{{"/version", &version}, {p.path(), &proxy}} {
-		raw, err := read(item.path)
-		if err != nil {
-			return false, err
-		}
-		if raw.Status != http.StatusOK || json.Unmarshal(raw.Body, item.dest) != nil {
-			return false, fmt.Errorf("unverified proxy observation (HTTP %d)", raw.Status)
-		}
+	version := FieldText(proxyFields(raw.Body, "version")["version"])
+	if raw.Status != http.StatusOK || version == "" || version != p.route.ToolVersion {
+		return false, errors.New("unverified proxy version")
 	}
-	if version.Version != p.route.ToolVersion || proxy.Name != p.route.ProxyName || proxy.Listen != p.control.Listen ||
-		proxy.Upstream != p.control.Upstream || !proxy.Enabled || proxy.Toxics == nil {
+	raw, err = read(p.path())
+	if err != nil {
+		return false, err
+	}
+	f := proxyFields(raw.Body, "name", "listen", "upstream", "enabled", "toxics")
+	var rules []json.RawMessage
+	if raw.Status != http.StatusOK || FieldText(f["name"]) != p.route.ProxyName ||
+		FieldText(f["listen"]) != p.control.Listen || FieldText(f["upstream"]) != p.control.Upstream ||
+		string(f["enabled"]) != "true" || json.Unmarshal(f["toxics"], &rules) != nil || rules == nil {
 		return false, errors.New("unverified proxy route or incomplete rule list")
 	}
-	if len(proxy.Toxics) == 0 {
+	if software != nil {
+		software.Observed, software.Source = version, "version_endpoint"
+	}
+	if len(rules) == 0 {
 		return false, nil
 	}
-	if len(proxy.Toxics) != 1 || !reflect.DeepEqual(proxy.Toxics[0], want) {
+	if len(rules) != 1 || !matchesProxyRule(rules[0], want) {
 		return false, errors.New("unexpected proxy rule or attributes")
 	}
 	return true, nil
@@ -107,31 +160,31 @@ func (p *Toxiproxy) inspect(read executor.ProxyRead, want proxyToxic) (bool, err
 
 func (p *Toxiproxy) Start(ctx context.Context, c contract.StartCall) (contract.StartReceipt, error) {
 	op := c.Intent
-	rejected := contract.StartReceipt{RunID: op.RunID, AttemptID: op.AttemptID, OperationID: op.OperationID, RequestID: c.RequestID, ObservedAt: time.Now().UTC(), Delivery: contract.NotDispatched}
 	var intent capability.LatencyIntent
 	if json.Unmarshal(op.Payload, &intent) != nil || intent.Route != p.route || intent.DurationSeconds < 1 || intent.DurationSeconds > p.maxSeconds {
-		return rejected, errors.New("invalid frozen latency intent")
+		return c.RefusedAt(time.Now()), errors.New("invalid frozen latency intent")
 	}
 	want, err := p.rule(c.ExecutionCall(), op.Binding, op.ExternalKey, intent.LatencyMS)
 	if err != nil {
-		return rejected, err
+		return c.RefusedAt(time.Now()), err
 	}
 	body, err := json.Marshal(want)
 	if err != nil {
-		return rejected, err
+		return c.RefusedAt(time.Now()), err
 	}
+	software := contract.ToolRelease{Expected: p.route.ToolVersion}
 	receipt, raw, err := p.http.Start(ctx, c, p.path()+"/toxics", body, func(read executor.ProxyRead) error {
-		present, err := p.inspect(read, want)
+		present, err := p.inspect(read, want, &software)
 		if present {
 			return errors.New("original proxy rule already exists")
 		}
 		return err
 	})
+	receipt.Software = software
 	if err != nil || receipt.Delivery == contract.NotDispatched {
 		return receipt, err
 	}
-	var got proxyToxic
-	if raw.Status != http.StatusOK || json.Unmarshal(raw.Body, &got) != nil || !reflect.DeepEqual(got, want) {
+	if raw.Status != http.StatusOK || !matchesProxyRule(raw.Body, want) {
 		return receipt, fmt.Errorf("unconfirmed proxy creation (HTTP %d)", raw.Status)
 	}
 	receipt.Handle, receipt.Delivery = want.Name, contract.Dispatched
@@ -148,8 +201,8 @@ func (p *Toxiproxy) Control(ctx context.Context, c contract.ControlCall) (receip
 		return receipt, err
 	}
 	receipt.Delivery = contract.DispatchUnknown
-	present, raw, err := p.http.Control(ctx, c.Action, c.Deadline, p.path()+"/toxics/"+want.Name, func(read executor.ProxyRead) (bool, error) {
-		matched, e := p.inspect(read, want)
+	present, raw, err := p.http.Control(ctx, c, p.path()+"/toxics/"+want.Name, func(read executor.ProxyRead) (bool, error) {
+		matched, e := p.inspect(read, want, nil)
 		if e == nil && matched {
 			at := time.Now().UTC()
 			receipt.Snapshot = &contract.OperationSnapshot{ProxyRuleMatchedAt: &at}
@@ -157,6 +210,9 @@ func (p *Toxiproxy) Control(ctx context.Context, c contract.ControlCall) (receip
 		return matched, e
 	})
 	if err != nil {
+		if errors.Is(err, executor.ErrControlNotSent) {
+			receipt.Delivery = contract.NotDispatched
+		}
 		return receipt, err
 	}
 	status := capability.ProxyRuleAbsent

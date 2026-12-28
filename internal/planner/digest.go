@@ -18,6 +18,10 @@ func ExecutionDigest(execution Execution) (string, error) {
 	execution.Steps = slices.Clone(execution.Steps)
 	for i := range execution.Steps {
 		step := &execution.Steps[i]
+		// Keep the effective provider in the digest. How it was selected and
+		// where the step was imported from are diagnostic metadata.
+		step.Basis = ""
+		step.Origin = nil
 		step.Dependencies = slices.Clone(step.Dependencies)
 		slices.SortFunc(step.Dependencies, func(a, b scenario.Dependency) int {
 			if order := strings.Compare(a.Step, b.Step); order != 0 {

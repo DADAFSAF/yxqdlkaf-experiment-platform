@@ -49,6 +49,9 @@ func (r *TrafficRuntime) WatchReviews() {
 				err = e
 			}
 		}
+		if err == nil {
+			err = r.checkOpenTasks(w)
+		}
 		wake := w.Wake
 		if err != nil {
 			if r.Parent.Err() == nil && r.ReportError != nil {
@@ -70,6 +73,9 @@ func (r *TrafficRuntime) WatchReviews() {
 func (r *TrafficRuntime) reviewOne(w *ReviewWorker, v persistence.ReviewResult) error {
 	v.State = "needs_review"
 	v.Gap = "original_release_unconfirmed"
+	if v.RecoveryID != "" {
+		return r.reviewTaskCase(w, v)
+	}
 	ctx, cancel := context.WithDeadline(r.Parent, v.Deadline)
 	defer cancel()
 	if ctx.Err() == nil {
@@ -78,7 +84,7 @@ func (r *TrafficRuntime) reviewOne(w *ReviewWorker, v persistence.ReviewResult) 
 			return err
 		}
 		for _, run := range pending {
-			if run.RunID != v.Run || run.Status != "needs_review" || run.OpenRecoveryCase {
+			if run.RunID != v.Run || run.OpenRecoveryCase || run.Status != "needs_review" {
 				continue
 			}
 			if v.Operation == "" || !run.TerminalIncomplete || run.UnreleasedResources {
@@ -98,9 +104,15 @@ func (r *TrafficRuntime) reviewOne(w *ReviewWorker, v persistence.ReviewResult) 
 		return err
 	}
 	for _, run := range pending {
-		if run.RunID == v.Run {
-			return w.Store.FinishReview(verify, v)
+		if run.RunID != v.Run {
+			continue
 		}
+		if run.OpenRecoveryCase && !run.TerminalIncomplete && !run.UnreleasedResources && !run.UnreleasedInputs {
+			// This review predates the new incident. The original Run's
+			// release is proven, but the new target hold must stay intact.
+			break // Refresh transfers isolation from the Run slot to the target.
+		}
+		return w.Store.FinishReview(verify, v)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -114,5 +126,51 @@ func (r *TrafficRuntime) reviewOne(w *ReviewWorker, v persistence.ReviewResult) 
 	}
 	v.State = "confirmed"
 	v.Gap = ""
+	return w.Store.FinishReview(verify, v)
+}
+
+type caseReviewStore interface {
+	taskCaseSource
+	TaskCaseClosed(context.Context, persistence.ReviewResult) (bool, error)
+}
+
+// An operation can have successive incidents. A committed closure belongs
+// to one incident and has no authority over the ordinary Run slot.
+func (r *TrafficRuntime) reviewTaskCase(w *ReviewWorker, v persistence.ReviewResult) error {
+	source, ok := w.Store.(caseReviewStore)
+	if !ok {
+		return persistence.ErrReceiptConflict
+	}
+	ctx, cancel := context.WithDeadline(r.Parent, v.Deadline)
+	defer cancel()
+	if ctx.Err() == nil {
+		cases, err := source.OpenTaskCases(ctx)
+		if err != nil {
+			return err
+		}
+		for _, item := range cases {
+			if item.ID != v.RecoveryID || item.Run != v.Run || item.Operation != v.Operation {
+				continue
+			}
+			if err := w.Recovery.checkTaskCase(ctx, source, item, v.Deadline, true); err != nil {
+				v.Gap = "original_receipt_incomplete"
+			}
+			break
+		}
+	}
+	if ctx.Err() == context.DeadlineExceeded {
+		v.Gap = "review_deadline_elapsed"
+	}
+	// Re-read even if the original check timed out or lost its response.
+	// This independent window is for storage only.
+	verify, stop := context.WithTimeout(r.Parent, 5*time.Second)
+	defer stop()
+	closed, err := source.TaskCaseClosed(verify, v)
+	if err != nil {
+		return err
+	}
+	if closed {
+		v.State, v.Gap = "confirmed", ""
+	}
 	return w.Store.FinishReview(verify, v)
 }

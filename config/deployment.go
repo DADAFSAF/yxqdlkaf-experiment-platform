@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -37,8 +38,13 @@ func (s DatabaseSettings) ValidateRestore() error {
 	if s.ScenarioTest && (s.ReadOnly || s.ReadOnlyArtifactRoot == "" || s.URL == "" || s.Generation == "") {
 		return errors.New("scenario verification requires a separate restore with database, generation and manifest")
 	}
-	if s.ReadOnlyArtifactRoot != "" && !s.Isolated() {
-		return errors.New("restored artifact root requires an isolated deployment mode")
+	if s.ReadOnlyArtifactRoot != "" {
+		if !s.Isolated() || s.URL == "" || s.Generation == "" {
+			return errors.New("restored artifact root requires an isolated database and generation")
+		}
+		if strings.HasPrefix(filepath.Base(filepath.Clean(s.ReadOnlyArtifactRoot)), ".partial-") {
+			return errors.New("cannot start from an unpublished backup directory")
+		}
 	}
 	return nil
 }

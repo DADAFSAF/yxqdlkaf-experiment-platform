@@ -1,8 +1,0 @@
-kind: Provider
-metadata: {id: harness-task, version: v1}
-spec:
-  implementation: harness-task
-  supports:
-    - {capability: agent.harness.task, version: v1}
-  operations: [start, inspect, stop]
-  executor: harness-http

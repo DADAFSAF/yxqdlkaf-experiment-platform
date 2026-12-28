@@ -32,7 +32,13 @@ func RegisterRetrospectives(mux *http.ServeMux, store ReviewStore, source RunEvi
 			return
 		}
 		rev, err := store.Save(r.Context(), draft)
+		var conflict *retrospective.VersionConflict
 		switch {
+		case errors.As(err, &conflict):
+			writeJSON(w, http.StatusConflict, map[string]string{
+				"code":            "retrospective_version_conflict",
+				"current_version": conflict.Current,
+			})
 		case errors.Is(err, retrospective.ErrInvalid):
 			writeError(w, http.StatusUnprocessableEntity, "invalid_retrospective")
 		case errors.Is(err, retrospective.ErrReference):
@@ -87,28 +93,19 @@ func (e evidenceQueries) currentAvailability(ctx context.Context, ref retrospect
 		return "暂不可核验"
 	}
 	body := view.Artifact
-	switch artifact.Availability(body.Availability) {
-	case artifact.Expired:
-		return "已到期并删除"
-	case artifact.CleanupPending:
-		return "清理中，删除未确认"
-	case artifact.Excluded:
-		return "未纳入本恢复点"
-	case artifact.Missing:
-		return "缺失"
-	case artifact.Corrupt:
-		return "损坏"
-	case artifact.Available:
-		if body.ExpiredForNewUse {
-			return "已到期，删除未确认"
-		}
-	default:
-		return "暂不可核验"
+	if state := artifact.Availability(body.Availability); state != artifact.Available {
+		return exportFileState(state)
+	}
+	if body.ExpiredForNewUse {
+		return "已到期，删除未确认"
 	}
 	if e.open == nil {
 		return "暂不可核验"
 	}
 	reader, err := e.open(ctx, *body)
+	if state, known := artifact.UnavailableState(err); known {
+		return exportFileState(state)
+	}
 	switch {
 	case errors.Is(err, artifact.ErrPastRetention):
 		return "已到期，删除未确认"
@@ -123,4 +120,21 @@ func (e evidenceQueries) currentAvailability(ctx context.Context, ref retrospect
 		return "暂不可核验"
 	}
 	return "可用"
+}
+
+func exportFileState(state artifact.Availability) string {
+	switch state {
+	case artifact.Expired:
+		return "已到期并删除"
+	case artifact.CleanupPending:
+		return "清理中，删除未确认"
+	case artifact.Excluded:
+		return "未纳入本恢复点"
+	case artifact.Missing:
+		return "缺失"
+	case artifact.Corrupt:
+		return "损坏"
+	default:
+		return "暂不可核验"
+	}
 }

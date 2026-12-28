@@ -19,7 +19,7 @@ type ProcessExecutor interface {
 	ReleaseOutputs(executor.ProcessRef) error
 	RetireAttempt(string, string)
 	Start(context.Context, contract.StartCall, executor.ProcessSpec) (contract.StartReceipt, error)
-	Control(context.Context, contract.Action, executor.ProcessRef) (executor.ProcessSnapshot, contract.Delivery, error)
+	Control(context.Context, contract.ControlCall) (executor.ProcessSnapshot, contract.Delivery, error)
 }
 
 func recoveredRef(a contract.RecoveryAttempt) executor.ProcessRef {
@@ -59,19 +59,15 @@ func NewProcess(executor ProcessExecutor, strategy ProcessStrategy) (*Process, e
 
 // Start translates a validated operation and passes its identity and permit unchanged.
 func (p *Process) Start(ctx context.Context, call contract.StartCall) (contract.StartReceipt, error) {
-	failed := contract.StartReceipt{
-		RequestID: call.RequestID, RunID: call.Intent.RunID, AttemptID: call.Intent.AttemptID,
-		OperationID: call.Intent.OperationID, Delivery: contract.NotDispatched, ObservedAt: time.Now().UTC(),
-	}
 	if p.strategy == nil || call.Intent.Action != contract.ActionStart || call.Permit == nil {
-		return failed, errors.New("native provider is unavailable for this start")
+		return call.RefusedAt(time.Now()), errors.New("native provider is unavailable for this start")
 	}
 	if err := ctx.Err(); err != nil {
-		return failed, err
+		return call.RefusedAt(time.Now()), err
 	}
 	spec, err := p.strategy.Prepare(ctx, call.Intent)
 	if err != nil {
-		return failed, fmt.Errorf("translate native tool parameters: %w", err)
+		return call.RefusedAt(time.Now()), fmt.Errorf("translate native tool parameters: %w", err)
 	}
 	reply, err := p.executor.Start(ctx, call, spec)
 	if reply.Delivery == contract.Dispatched && reply.Handle != "" {
@@ -98,6 +94,7 @@ func (p *Process) Control(ctx context.Context, call contract.ControlCall) (contr
 		Action: call.Action, Delivery: contract.NotDispatched,
 	}
 	if call.Action != contract.ActionInspect && call.Action != contract.ActionStop {
+		receipt.ObservedAt = time.Now().UTC()
 		return receipt, errors.New("native provider control requires inspect or stop")
 	}
 	ref := executor.ProcessRef{
@@ -111,11 +108,12 @@ func (p *Process) Control(ctx context.Context, call contract.ControlCall) (contr
 			RequestFinish(context.Context, executor.ProcessRef) (executor.ProcessSnapshot, contract.Delivery, error)
 		})
 		if !ok || call.Action != contract.ActionStop {
+			receipt.ObservedAt = time.Now().UTC()
 			return receipt, errors.New("cooperative process stop unavailable")
 		}
 		state, delivery, err = cooperative.RequestFinish(ctx, ref)
 	} else {
-		state, delivery, err = p.executor.Control(ctx, call.Action, ref)
+		state, delivery, err = p.executor.Control(ctx, call)
 	}
 	receipt.Delivery = delivery
 	receipt.ObservedAt = time.Now().UTC()
@@ -126,6 +124,9 @@ func (p *Process) Control(ctx context.Context, call contract.ControlCall) (contr
 		}
 		receipt.Snapshot = &contract.OperationSnapshot{
 			OutputPresent: state.OutputPresent, Exited: state.Exited, Reclaimed: state.Reaped, CleanupPending: state.Exited && !state.Reaped,
+		}
+		if state.Reaped && state.Exited && errors.Is(state.ExitError, contract.ErrImageUnavailable) {
+			receipt.Snapshot.ToolFailure = contract.MissingImage
 		}
 		if state.Exited && !state.ExitCodeUnknown {
 			code := state.ExitCode

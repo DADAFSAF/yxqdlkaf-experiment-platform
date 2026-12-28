@@ -51,18 +51,8 @@ func BuildNetworkLatency(step scenario.Step, maxLatency, maxDuration int64) (Lat
 	if step.StopAfter != nil {
 		return invalid("stop_after", "latency duration and rollback are bounded by the frozen plan")
 	}
-	var ready string
-	for _, dep := range step.Dependencies {
-		switch {
-		case dep.Gate == scenario.WhileRunning && intent.LoadStep == "":
-			intent.LoadStep = dep.Step
-		case dep.Gate == scenario.WhenReady && ready == "":
-			ready = dep.Step
-		default:
-			return invalid("dependencies", "expected one sustained load dependency")
-		}
-	}
-	if intent.LoadStep == "" || ready != "" && ready != intent.LoadStep {
+	intent.LoadStep = latencySource(step.Dependencies)
+	if intent.LoadStep == "" {
 		return invalid("dependencies", "latency requires while_running on its load step")
 	}
 	if json.Unmarshal(step.Parameters["latencyMs"], &intent.LatencyMS) != nil || intent.LatencyMS < 1 || intent.LatencyMS > maxLatency {
@@ -75,4 +65,25 @@ func BuildNetworkLatency(step scenario.Step, maxLatency, maxDuration int64) (Lat
 		return invalid("parameters.recoveryMs", "a recovery interval is required")
 	}
 	return intent, nil
+}
+
+func latencySource(deps []scenario.Dependency) string {
+	var live, ready string
+	for _, d := range deps {
+		if d.Step == "" {
+			return ""
+		}
+		switch {
+		case d.Gate == scenario.WhileRunning && live == "":
+			live = d.Step
+		case d.Gate == scenario.WhenReady && ready == "":
+			ready = d.Step
+		default:
+			return ""
+		}
+	}
+	if ready != "" && ready != live {
+		return ""
+	}
+	return live
 }

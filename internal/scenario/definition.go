@@ -49,6 +49,7 @@ type Source struct {
 
 // Step is the configuration of one invocation of a reusable capability.
 type Step struct {
+	Origin       *Origin                    `json:"origin,omitempty"`
 	ID           string                     `json:"id"`
 	Capability   Ref                        `json:"capability"`
 	Provider     Ref                        `json:"provider"`

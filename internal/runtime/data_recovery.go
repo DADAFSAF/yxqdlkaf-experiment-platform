@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"io"
 
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/artifact"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/capability"
@@ -30,16 +31,51 @@ type dataPublicationStore interface {
 	OriginalDataOutput(context.Context, contract.RecoveryAttempt, string) (artifact.Record, int, error)
 }
 
-func (r TrafficRecovery) recoverData(ctx context.Context, a contract.RecoveryAttempt, step planner.ExecutionStep, c *persistence.TrafficCompletion, requirePublication bool) error {
+type publicationRecovery struct {
+	slot    string
+	kind    contract.Ref
+	collect func(TrafficRecovery, context.Context, contract.OperationIntent, executor.ProcessRef) error
+	verify  func(context.Context, io.Reader, planner.ExecutionStep, int, *persistence.TrafficCompletion) error
+}
+
+var datasetRecovery = publicationRecovery{
+	slot: "dataset", kind: capability.ComparisonInputRef,
+	collect: func(r TrafficRecovery, ctx context.Context, op contract.OperationIntent, ref executor.ProcessRef) error {
+		_, _, err := r.GeneratorCollector.Collect(ctx, op, ref)
+		return err
+	},
+	verify: func(ctx context.Context, reader io.Reader, step planner.ExecutionStep, reported int, c *persistence.TrafficCompletion) error {
+		coverage, err := provider.ReadPublishedDataset(ctx, reader, step.Intent, reported)
+		c.Coverage = &coverage
+		if coverage.Verified < coverage.Requested {
+			c.FailureCode = "generated_partial"
+		}
+		return err
+	},
+}
+var comparisonRecovery = publicationRecovery{
+	slot: "result", kind: capability.ComparisonResultRef,
+	collect: func(r TrafficRecovery, ctx context.Context, op contract.OperationIntent, ref executor.ProcessRef) error {
+		_, _, err := r.ComparisonCollector.Collect(ctx, op, ref)
+		return err
+	},
+	verify: func(_ context.Context, reader io.Reader, step planner.ExecutionStep, _ int, c *persistence.TrafficCompletion) error {
+		counts, err := provider.ReadPublishedComparison(reader, step.Intent)
+		c.Comparison = &counts
+		return err
+	},
+}
+
+func (p publicationRecovery) recover(r TrafficRecovery, ctx context.Context, a contract.RecoveryAttempt, step planner.ExecutionStep, c *persistence.TrafficCompletion, requirePublication bool) error {
+	if !a.Reclaimed {
+		return r.recoverAttempt(ctx, a, c)
+	}
 	store, ok := r.Store.(dataPublicationStore)
 	if !ok || r.Lifecycle == nil || !recordedHandle(a) || !a.Reclaimed || a.RunID != c.RunID || a.StepKey != step.ID ||
 		a.BindingDigest != step.Binding.ContractDigest || a.Provider != step.Binding.ProviderImplementation || a.Executor != step.Binding.ExecutorImplementation {
 		return persistence.ErrReceiptConflict
 	}
-	slot, kind := "result", capability.ComparisonResultRef
-	if step.Capability == capability.GeneratorRef {
-		slot, kind = "dataset", capability.ComparisonInputRef
-	}
+	slot, kind := p.slot, p.kind
 	rec, reported, err := store.OriginalDataOutput(ctx, a, slot)
 	if errors.Is(err, artifact.ErrNotIndexed) {
 		payload, normal, checkErr := store.DataExitPayload(ctx, a)
@@ -54,11 +90,7 @@ func (r TrafficRecovery) recoverData(ctx context.Context, a contract.RecoveryAtt
 		}
 		ref := executor.ProcessRef{RunID: a.RunID, AttemptID: a.AttemptID, OperationID: a.OperationID, Handle: a.Handle}
 		op := contract.OperationIntent{RunID: a.RunID, StepKey: a.StepKey, AttemptID: a.AttemptID, OperationID: a.OperationID, Action: contract.ActionStart, BindingDigest: a.BindingDigest, Payload: payload}
-		if step.Capability == capability.GeneratorRef {
-			_, _, err = r.GeneratorCollector.Collect(ctx, op, ref)
-		} else {
-			_, _, err = r.ComparisonCollector.Collect(ctx, op, ref)
-		}
+		err = p.collect(r, ctx, op, ref)
 		if err != nil {
 			return err
 		}
@@ -75,18 +107,7 @@ func (r TrafficRecovery) recoverData(ctx context.Context, a contract.RecoveryAtt
 		return err
 	}
 	c.Output, c.Slot, c.FailureCode = rec.Ref, slot, ""
-	if step.Capability == capability.GeneratorRef {
-		coverage, readErr := provider.ReadPublishedDataset(ctx, reader, step.Intent, reported)
-		err = readErr
-		c.Coverage = &coverage
-		if coverage.Verified < coverage.Requested {
-			c.FailureCode = "generated_partial"
-		}
-	} else {
-		counts, readErr := provider.ReadPublishedComparison(reader, step.Intent)
-		err = readErr
-		c.Comparison = &counts
-	}
+	err = p.verify(ctx, reader, step, reported, c)
 	if err := errors.Join(err, reader.Close()); err != nil {
 		return err
 	}

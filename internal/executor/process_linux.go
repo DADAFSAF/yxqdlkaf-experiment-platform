@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"debug/buildinfo"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -24,6 +26,7 @@ import (
 // LocalProcesses executes native tools in private cgroup v2 children. The caller
 // must provide a private delegated cgroup and private workspace owned by Executor.
 type LocalProcesses struct {
+	workload     *contract.WorkloadTarget
 	pool         *StartPool
 	inspectSlots chan struct{}
 	stopSlots    chan struct{}
@@ -54,15 +57,22 @@ func NewLocalProcesses(pool *StartPool, workspace, cgroups string, inspectCapaci
 
 // Start checks the frozen executable digest before claiming a launch permit.
 func (p *LocalProcesses) Start(ctx context.Context, call contract.StartCall, spec ProcessSpec) (contract.StartReceipt, error) {
+	return p.start(ctx, call, spec, nil)
+}
+
+func (p *LocalProcesses) start(ctx context.Context, call contract.StartCall, spec ProcessSpec, target *contract.WorkloadTarget) (contract.StartReceipt, error) {
 	var prepared *preparedProcess
 	defer func() {
 		if prepared != nil && !prepared.started {
 			prepared.abandon()
 		}
 	}()
-	return p.pool.Start(ctx, call, func(ctx context.Context) (PreparedLaunch, error) {
+	software := contract.ToolRelease{Expected: spec.ExpectedVersion}
+	receipt, err := p.pool.Start(ctx, call, func(ctx context.Context) (PreparedLaunch, error) {
 		var binding struct {
-			ToolSHA256 string `json:"tool_artifact_sha256"`
+			Mode        string `json:"execution_mode"`
+			Environment string `json:"environment_sha256"`
+			ToolSHA256  string `json:"tool_artifact_sha256"`
 		}
 		if err := json.Unmarshal(call.Intent.Binding, &binding); err != nil {
 			return nil, fmt.Errorf("decode frozen process binding: %w", err)
@@ -70,15 +80,39 @@ func (p *LocalProcesses) Start(ctx context.Context, call contract.StartCall, spe
 		if binding.ToolSHA256 == "" || binding.ToolSHA256 != spec.SHA256 {
 			return nil, errors.New("provider executable digest differs from frozen process binding")
 		}
+		if target == nil && binding.Mode != "" && binding.Mode != "process" {
+			return nil, ErrProcessUnverified
+		}
+		if target != nil && (binding.Mode != target.Mode || binding.Environment != target.Digest() ||
+			len(spec.OutputFiles) == 0 || spec.StopFile != "" || spec.ReadinessOutput != "") {
+			return nil, ErrProcessUnverified
+		}
 		var err error
-		prepared, err = p.prepare(ctx, call.Intent, spec)
+		prepared, err = p.prepareTarget(ctx, call.Intent, spec, target)
 		if err != nil {
 			return nil, err
 		}
+		// Read metadata from the private, SHA-verified copy, never the
+		// mutable source or the deployment host's PATH.
+		software.ArtifactSHA256 = spec.SHA256
+		if spec.ExpectedVersion != "" {
+			info, readErr := buildinfo.ReadFile(filepath.Join(prepared.work, "tool"))
+			if readErr == nil && info.Main.Version != "" && info.Main.Version != "(devel)" {
+				software.Observed, software.Source = info.Main.Version, "go_build_info"
+				if strings.TrimPrefix(software.Observed, "v") != strings.TrimPrefix(software.Expected, "v") {
+					return nil, contract.ErrToolMismatch
+				}
+			}
+		}
 		return func(ctx context.Context) (LaunchResult, error) {
+			if target != nil {
+				return p.launchTask(ctx, call, prepared)
+			}
 			return p.launch(ctx, call, prepared)
 		}, nil
 	})
+	receipt.Software = software
+	return receipt, err
 }
 
 // Inspect returns original-operation facts. A missing in-memory handle, including
@@ -160,6 +194,8 @@ func (p *LocalProcesses) find(ref ProcessRef) (*localProcess, error) {
 }
 
 type preparedProcess struct {
+	target          *contract.WorkloadTarget
+	cancel          context.CancelFunc
 	metrics         io.WriteCloser
 	stopFile        string
 	readinessOutput string
@@ -174,7 +210,7 @@ type preparedProcess struct {
 	started         bool
 }
 
-func (p *LocalProcesses) prepare(ctx context.Context, intent contract.OperationIntent, spec ProcessSpec) (_ *preparedProcess, err error) {
+func (p *LocalProcesses) prepareTarget(ctx context.Context, intent contract.OperationIntent, spec ProcessSpec, target *contract.WorkloadTarget) (_ *preparedProcess, err error) {
 	if !filepath.IsAbs(spec.Executable) || spec.MaxExecutableBytes <= 0 || spec.MaxExecutableBytes == math.MaxInt64 || spec.MaxLogBytes <= 0 {
 		return nil, errors.New("invalid native executable or configured limits")
 	}
@@ -185,7 +221,7 @@ func (p *LocalProcesses) prepare(ctx context.Context, intent contract.OperationI
 	var id [16]byte
 	rand.Read(id[:])
 	key := "pg-" + hex.EncodeToString(id[:])
-	prepared := &preparedProcess{id: key, work: filepath.Join(p.workspace, key), groupPath: filepath.Join(p.cgroups, key)}
+	prepared := &preparedProcess{target: target, id: key, work: filepath.Join(p.workspace, key), groupPath: filepath.Join(p.cgroups, key)}
 	if err := os.Mkdir(prepared.work, 0700); err != nil {
 		return nil, fmt.Errorf("allocate process workspace: %w", err)
 	}
@@ -218,12 +254,12 @@ func (p *LocalProcesses) prepare(ctx context.Context, intent contract.OperationI
 		return nil, err
 	}
 	if err := os.Mkdir(prepared.groupPath, 0700); err != nil {
-		return nil, fmt.Errorf("allocate process cgroup: %w", err)
+		return nil, fmt.Errorf("%w: allocate process cgroup: %w", contract.ErrEngineUnavailable, err)
 	}
 	prepared.ownsGroup = true
 	prepared.group, err = os.OpenRoot(prepared.groupPath)
 	if err != nil {
-		return nil, fmt.Errorf("open private process cgroup: %w", err)
+		return nil, fmt.Errorf("%w: open private process cgroup: %w", contract.ErrEngineUnavailable, err)
 	}
 	if len(prepared.outputs) != 0 {
 		ref := ProcessRef{RunID: intent.RunID, AttemptID: intent.AttemptID, OperationID: intent.OperationID, Handle: prepared.id}
@@ -249,7 +285,7 @@ func (p *LocalProcesses) launch(ctx context.Context, call contract.StartCall, pr
 	ref := ProcessRef{RunID: call.Intent.RunID, AttemptID: call.Intent.AttemptID, OperationID: call.Intent.OperationID, Handle: process.id}
 	groupFD, err := process.group.Open(".")
 	if err != nil {
-		return LaunchResult{Delivery: contract.NotDispatched}, fmt.Errorf("open private cgroup descriptor: %w", err)
+		return LaunchResult{Delivery: contract.NotDispatched}, fmt.Errorf("%w: open private cgroup descriptor: %w", contract.ErrEngineUnavailable, err)
 	}
 	defer groupFD.Close()
 	process.cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(groupFD.Fd())}
@@ -265,7 +301,7 @@ func (p *LocalProcesses) launch(ctx context.Context, call contract.StartCall, pr
 		start = func() error { return boundary.LaunchAtBoundary(ctx, call.Identity(), process.cmd.Start) }
 	}
 	if err := start(); err != nil {
-		return LaunchResult{Delivery: contract.NotDispatched}, fmt.Errorf("start verified executable: %w", err)
+		return LaunchResult{Delivery: contract.NotDispatched}, fmt.Errorf("%w: start verified executable: %w", contract.ErrToolUnavailable, err)
 	}
 	process.started = true
 	live := &localProcess{ref: ref, snapshot: ProcessSnapshot{Ref: ref, ExitCode: -1}, done: make(chan struct{}),
@@ -304,18 +340,27 @@ func (p *localProcess) kill() error {
 	if p.snapshot.Reaped {
 		return nil
 	}
+	if p.cancel != nil {
+		p.cancel()
+		return nil
+	}
 	return killGroup(p.group)
 }
 
 func (p *localProcess) reap(timer *time.Timer) {
 	waitErr := p.cmd.Wait()
 	timer.Stop()
+	p.finish(p.cmd.ProcessState.ExitCode(), waitErr)
+}
+
+func (p *localProcess) finish(code int, waitErr error) {
 	if p.metrics != nil {
 		waitErr = errors.Join(waitErr, p.metrics.Close())
 	}
 	p.mu.Lock()
 	p.snapshot.Exited = true
-	p.snapshot.ExitCode = p.cmd.ProcessState.ExitCode()
+	p.snapshot.ExitCode = code
+	p.snapshot.ExitCodeUnknown = code < 0 && p.target != nil
 	p.snapshot.ExitError = waitErr
 	p.mu.Unlock()
 
@@ -380,12 +425,12 @@ func killGroup(group *os.Root) error {
 func copyExecutable(ctx context.Context, source, target string, expected []byte, limit int64) error {
 	in, err := os.Open(source)
 	if err != nil {
-		return fmt.Errorf("open deployed executable: %w", err)
+		return fmt.Errorf("%w: open deployed executable: %w", contract.ErrToolUnavailable, err)
 	}
 	defer in.Close()
 	info, err := in.Stat()
 	if err != nil || !info.Mode().IsRegular() {
-		return errors.Join(errors.New("deployed executable is not a regular file"), err)
+		return errors.Join(contract.ErrToolUnavailable, errors.New("deployed executable is not a regular file"), err)
 	}
 	out, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0500)
 	if err != nil {
@@ -394,10 +439,10 @@ func copyExecutable(ctx context.Context, source, target string, expected []byte,
 	hash := sha256.New()
 	n, err := io.Copy(io.MultiWriter(out, hash), io.LimitReader(executableReader{ctx: ctx, reader: in}, limit+1))
 	if err := errors.Join(err, out.Close()); err != nil {
-		return fmt.Errorf("copy deployed executable: %w", err)
+		return fmt.Errorf("%w: copy deployed executable: %w", contract.ErrToolUnavailable, err)
 	}
 	if n > limit || !bytes.Equal(expected, hash.Sum(nil)) {
-		return errors.New("actual executable differs from its frozen size limit or SHA-256")
+		return fmt.Errorf("%w: actual executable differs from its frozen size limit or SHA-256", contract.ErrToolMismatch)
 	}
 	return nil
 }

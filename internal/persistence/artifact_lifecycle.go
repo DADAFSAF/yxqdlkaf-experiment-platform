@@ -72,6 +72,14 @@ func (s ArtifactIndex) BeginCleanup(ctx context.Context, ref contract.Ref) error
 
 // ChangeAvailability records a verified result while preserving version identity.
 func (s ArtifactIndex) ChangeAvailability(ctx context.Context, ref contract.Ref, from, to artifact.Availability) error {
+	if (from == artifact.Missing || from == artifact.Corrupt) &&
+		(to == artifact.Available || to == artifact.Missing || to == artifact.Corrupt) && from != to {
+		return artifactWriteResult(s.DB.ExecContext(ctx, `
+			UPDATE artifacts SET availability = $4
+			WHERE file_id = $1 AND version = $2 AND availability = $3
+			AND producer_attempt IS NOT NULL AND producer_output IS NOT NULL
+			AND (retained OR expires_at IS NULL OR expires_at > statement_timestamp())`, ref.ID, ref.Version, from, to))
+	}
 	if !(from == artifact.Available && (to == artifact.Missing || to == artifact.Corrupt) ||
 		from == artifact.CleanupPending && to == artifact.Expired) {
 		return artifact.ErrLifecycleChanged
@@ -96,19 +104,20 @@ func artifactWriteResult(result sql.Result, err error) error {
 }
 
 // IndexedBodyKeys lists indexed ownership, including unavailable versions.
-func (s ArtifactIndex) IndexedBodyKeys(ctx context.Context) (map[string]bool, error) {
-	rows, err := s.DB.QueryContext(ctx, "SELECT body_key FROM artifacts")
+func (s ArtifactIndex) IndexedBodyKeys(ctx context.Context) (map[string]artifact.BodyExpectation, error) {
+	rows, err := s.DB.QueryContext(ctx, "SELECT body_key, file_id, version::text, availability, size_bytes FROM artifacts")
 	if err != nil {
 		return nil, fmt.Errorf("query artifact body keys: %w", err)
 	}
 	defer rows.Close()
-	keys := make(map[string]bool)
+	keys := make(map[string]artifact.BodyExpectation)
 	for rows.Next() {
 		var key string
-		if err := rows.Scan(&key); err != nil {
+		var expected artifact.BodyExpectation
+		if err := rows.Scan(&key, &expected.Ref.ID, &expected.Ref.Version, &expected.State, &expected.SizeBytes); err != nil {
 			return nil, fmt.Errorf("decode indexed body key: %w", err)
 		}
-		keys[key] = true
+		keys[key] = expected
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("read indexed body keys: %w", err)

@@ -98,9 +98,8 @@ func decodeRecording(operation contract.OperationIntent) (capability.HTTPRecordi
 	if err := decoder.Decode(&intent); err != nil {
 		return intent, nil, fmt.Errorf("decode frozen recording intent: %w", err)
 	}
-	endpoint, err := url.Parse(intent.Endpoint)
-	if err != nil || endpoint.Hostname() == "" || (endpoint.Scheme != "http" && endpoint.Scheme != "https") ||
-		endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" || intent.DurationSeconds <= 0 || intent.DurationSeconds > 300 ||
+	endpoint := contract.ParseHTTPEndpoint(intent.Endpoint)
+	if endpoint == nil || intent.DurationSeconds <= 0 || intent.DurationSeconds > 300 ||
 		intent.MaxBytes <= 0 || intent.MaxBytes > capability.HTTPRecordMaxBytes {
 		return intent, nil, errors.New("invalid frozen recording endpoint or limits")
 	}

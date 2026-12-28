@@ -14,10 +14,13 @@ type LoadSettings struct {
 // LoadExecutionSettings opts a Linux deployment into native execution.
 // Scripts maps registered SHA-256 digests to deployment-owned files.
 type LoadExecutionSettings struct {
-	Executable string            `json:"executable"`
-	Workspace  string            `json:"workspace"`
-	CgroupRoot string            `json:"cgroup_root"`
-	Scripts    map[string]string `json:"scripts"`
+	Unavailable     bool                     `json:"-"`
+	DisabledScripts map[string]bool          `json:"-"`
+	Workload        *contract.WorkloadTarget `json:"workload,omitempty"`
+	Executable      string                   `json:"executable"`
+	Workspace       string                   `json:"workspace"`
+	CgroupRoot      string                   `json:"cgroup_root"`
+	Scripts         map[string]string        `json:"scripts"`
 }
 
 // LoadAsset references an immutable project-owned template or dataset.
@@ -27,10 +30,19 @@ type LoadAsset struct {
 	SHA256  string `json:"sha256"`
 }
 
+// ObservationReader is an optional independently registered request counter.
+type ObservationReader struct {
+	Source   contract.Ref `json:"source"`
+	Origin   string       `json:"origin"`
+	Scope    string       `json:"scope"`
+	BudgetMS int64        `json:"budget_ms"`
+}
+
 // LoadTarget separates the HTTP service identity from its hosting machine.
 // Both machines use the same Infra identity namespace.
 type LoadTarget struct {
-	ResetApproval *ResetApproval `json:"reset_approval,omitempty"`
+	Reader        *ObservationReader `json:"observation_reader,omitempty"`
+	ResetApproval *ResetApproval     `json:"reset_approval,omitempty"`
 	Registration
 	ProjectID              string       `json:"project_id"`
 	Machine                Registration `json:"machine"`

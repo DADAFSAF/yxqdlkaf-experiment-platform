@@ -13,6 +13,15 @@ import (
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/planner"
 )
 
+// Prefer the frozen adapter. Old plans without one retain their original
+// capability-based interpretation.
+func matchesReportAdapter(step planner.ExecutionStep, adapter string, legacy contract.Ref) bool {
+	if step.AdapterContract == (contract.Ref{}) {
+		return step.Capability == legacy
+	}
+	return step.AdapterContract == (contract.Ref{ID: adapter, Version: "v1"})
+}
+
 // freezeIntervention is called in the terminal transaction after reading
 // step outcomes. Only the original attempts can contribute receipt times.
 // Do not include endpoint URLs, proxy addresses or handles in public reports.
@@ -21,7 +30,7 @@ func freezeIntervention(ctx context.Context, tx *sql.Tx, run string, steps map[s
 	if err := json.Unmarshal(fault.Intent, &intent); err != nil {
 		return nil, err
 	}
-	if steps[intent.LoadStep].Capability != capability.HTTPLoadRef || intent.RecoveryMS <= 0 {
+	if !matchesReportAdapter(steps[intent.LoadStep], capability.HTTPLoadAdapter, capability.HTTPLoadRef) || intent.RecoveryMS <= 0 {
 		return nil, errors.New("invalid frozen load dependency for report")
 	}
 	report := &evaluation.LoadIntervention{LoadStep: intent.LoadStep, FaultStep: fault.ID, FailureCode: result.FailureCode, RequiredRecoveryMS: intent.RecoveryMS}
@@ -70,7 +79,7 @@ func freezeIntervention(ctx context.Context, tx *sql.Tx, run string, steps map[s
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	check, err := checkLoadWindows(ctx, tx, run, attempts[report.LoadStep], steps[report.LoadStep], report)
+	check, err := checkLoadWindows(ctx, tx, run, attempts, steps[report.LoadStep], report)
 	if err != nil {
 		return nil, err
 	}

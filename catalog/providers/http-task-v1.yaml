@@ -1,0 +1,8 @@
+kind: Provider
+metadata: {id: http-task, version: v1}
+spec:
+  implementation: http-task
+  supports:
+    - {capability: task.http.execute, version: v1}
+  operations: [start, inspect, stop]
+  executor: task-http

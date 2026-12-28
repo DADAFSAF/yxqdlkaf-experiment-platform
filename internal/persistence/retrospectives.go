@@ -41,6 +41,9 @@ func (s Retrospectives) Save(ctx context.Context, d retrospective.Draft) (retros
 		if err := lockReview(ctx, tx, d.ID); err != nil {
 			return empty, err
 		}
+		if err := checkReviewBase(ctx, tx, d.ID, d.Base); err != nil {
+			return empty, err
+		}
 	}
 	revision := retrospective.Revision{Draft: d, Version: version}
 	err = tx.QueryRowContext(ctx, `INSERT INTO retrospectives(retrospective_id,version,source_ref,body,created_at)

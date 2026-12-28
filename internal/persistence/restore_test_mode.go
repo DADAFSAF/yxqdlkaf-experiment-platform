@@ -28,28 +28,43 @@ func checkScenarioOrigin(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
-// CheckScenarioTestRole requires a separately named database and an append-only
-// scenario writer. Refuse an owner, a read-only connection or a role with
-// write access to other application tables before exposing a healthy probe.
-func CheckScenarioTestRole(ctx context.Context, db *sql.DB, source string) error {
+// RestoreAccess binds a verification process to an independent database
+// and the application schema recorded in the point. Never retain the file
+// index in a long-lived readiness handler.
+type RestoreAccess struct {
+	SourceDatabase string
+	Schema         string
+	ScenarioTest   bool
+}
+
+const restoredIdentity = `current_database()::text <> $1
+    AND current_schema()::text = $2
+    AND (SELECT relnamespace FROM pg_class WHERE oid='artifacts'::regclass)=current_schema()::regnamespace`
+
+// Check verifies effective grants, including inherited and per-column writes.
+// Setting default_transaction_read_only alone does not remove write privileges.
+func (a RestoreAccess) Check(ctx context.Context, db *sql.DB) error {
 	var ok bool
 	err := db.QueryRowContext(ctx, `
- SELECT current_database() <> $1
-    AND NOT current_setting('transaction_read_only')::boolean
-    AND has_table_privilege('scenario_versions','INSERT')
+ SELECT `+restoredIdentity+`
+    AND current_setting('transaction_read_only')::boolean = (NOT $3::boolean)
+    AND (SELECT relnamespace FROM pg_class WHERE oid='scenario_versions'::regclass)=current_schema()::regnamespace
+    AND has_table_privilege('scenario_versions','INSERT') = $3
     AND NOT EXISTS (
       SELECT 1 FROM pg_class c
-      WHERE c.relnamespace = (SELECT relnamespace FROM pg_class WHERE oid='scenario_versions'::regclass)
+      WHERE c.relnamespace = current_schema()::regnamespace
       AND c.relkind IN ('r','p')
-      AND (has_table_privilege(c.oid, 'DELETE,TRUNCATE')
+      AND (pg_has_role(c.relowner,'USAGE')
+       OR NOT has_table_privilege(c.oid, 'SELECT')
+       OR has_table_privilege(c.oid, 'DELETE,TRUNCATE,TRIGGER')
        OR has_any_column_privilege(c.oid, 'UPDATE')
-       OR (c.oid <> 'scenario_versions'::regclass AND has_any_column_privilege(c.oid, 'INSERT')))
-    )`, source).Scan(&ok)
+       OR ((NOT $3 OR c.oid <> 'scenario_versions'::regclass) AND has_any_column_privilege(c.oid, 'INSERT')))
+    )`, a.SourceDatabase, a.Schema, a.ScenarioTest).Scan(&ok)
 	if err != nil {
 		return err
 	}
 	if !ok {
-		return errors.New("scenario verification requires an isolated database and scenario insert-only role")
+		return errors.New("restore requires a separate database, original schema and restricted verification role")
 	}
 	return nil
 }

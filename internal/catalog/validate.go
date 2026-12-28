@@ -1,8 +1,10 @@
 package catalog
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
+	"math/big"
 	"regexp"
 	"slices"
 	"strings"
@@ -38,10 +40,8 @@ func validateCapability(entry declaration[contract.Capability], registry Registr
 	if err := validateActions(entry.path, "spec.requiredActions", value.Spec.RequiredActions); err != nil {
 		return err
 	}
-	for name, param := range value.Spec.Parameters {
-		if err := validateParameter(entry.path, "spec.parameters."+name, param); err != nil {
-			return err
-		}
+	if err := validateParameters(entry); err != nil {
+		return err
 	}
 	if err := validateSlots(entry.path, "spec.inputs", value.Spec.Inputs, registry.DataTypes); err != nil {
 		return err
@@ -146,6 +146,15 @@ func validateSlots(path, field string, slots []contract.Slot, types []contract.R
 	return nil
 }
 
+func validateParameters(entry declaration[contract.Capability]) error {
+	for name, param := range entry.value.Spec.Parameters {
+		if err := validateParameter(entry.path, "spec.parameters."+name, param); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func validateParameter(path, field string, param contract.Parameter) error {
 	numeric := param.Type == "number" || param.Type == "integer"
 	switch param.Type {
@@ -165,9 +174,7 @@ func validateParameter(path, field string, param contract.Parameter) error {
 		return nil
 	}
 	if numeric {
-		number, ok := numericDefault(param.Default, param.Type == "integer")
-		if !ok || math.IsNaN(number) || math.IsInf(number, 0) ||
-			(param.Minimum != nil && number < *param.Minimum) || (param.Maximum != nil && number > *param.Maximum) {
+		if !validNumericDefault(param) {
 			return fieldError(path, field+".default", "default does not satisfy numeric type and bounds")
 		}
 		return nil
@@ -178,19 +185,32 @@ func validateParameter(path, field string, param contract.Parameter) error {
 	return nil
 }
 
-func numericDefault(value any, integer bool) (float64, bool) {
-	switch value := value.(type) {
-	case int:
-		return float64(value), true
-	case int64:
-		return float64(value), true
-	case uint64:
-		return float64(value), true
+// Compare the decimal values Planner will receive. Converting a YAML integer
+// to float64 first can round an out-of-range default onto the bound.
+func validNumericDefault(param contract.Parameter) bool {
+	switch param.Default.(type) {
+	case int, int64, uint64:
 	case float64:
-		return value, !integer
+		if param.Type == "integer" {
+			return false
+		}
 	default:
-		return 0, false
+		return false
 	}
+	decimal := func(n any) *big.Rat {
+		// Inputs are fixed-size YAML numbers. Non-finite floats are not JSON.
+		data, err := json.Marshal(n)
+		if err != nil {
+			return nil
+		}
+		r, _ := new(big.Rat).SetString(string(data))
+		return r
+	}
+	value := decimal(param.Default)
+	// validateParameter has already checked that both bounds are finite.
+	return value != nil &&
+		(param.Minimum == nil || value.Cmp(decimal(*param.Minimum)) >= 0) &&
+		(param.Maximum == nil || value.Cmp(decimal(*param.Maximum)) <= 0)
 }
 
 func matchesDefault(kind string, value any) bool {
@@ -202,8 +222,12 @@ func matchesDefault(kind string, value any) bool {
 		_, ok := value.(string)
 		return ok
 	case "object":
-		_, ok := value.(map[string]any)
-		return ok
+		if _, ok := value.(map[string]any); !ok {
+			return false
+		}
+		// Reject unusable nested YAML values before serving the catalog or freezing a plan.
+		_, err := json.Marshal(value)
+		return err == nil
 	case "array":
 		items, ok := value.([]any)
 		if !ok {

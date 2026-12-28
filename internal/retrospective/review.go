@@ -31,6 +31,12 @@ type Notes struct {
 	FollowUp        string `json:"follow_up,omitempty"`
 }
 
+// VersionConflict identifies the latest live revision at the time of the check.
+type VersionConflict struct{ Current string }
+
+func (e *VersionConflict) Error() string { return ErrConflict.Error() }
+func (e *VersionConflict) Unwrap() error { return ErrConflict }
+
 type Draft struct {
 	ID      string      `json:"retrospective_id,omitempty"`
 	Base    string      `json:"base_version,omitempty"`

@@ -70,18 +70,24 @@ func persistProcessOwner(ref ProcessRef, process *preparedProcess) error {
 }
 
 func (p *LocalProcesses) recoverStop(ctx context.Context, ref ProcessRef) (ProcessSnapshot, contract.Delivery, error) {
+	missing, delivery, err := p.stopRecoveredTask(ctx, ref)
+	if err != nil {
+		return ProcessSnapshot{}, delivery, err
+	}
+	// Local verification cannot undo an engine call. Preserve its delivery
+	// without claiming release until the original group is confirmed empty.
 	group, err := p.openOriginalGroup(ref)
 	if err != nil {
-		return ProcessSnapshot{}, contract.NotDispatched, err
+		return ProcessSnapshot{}, delivery, err
 	}
 	defer group.Close()
 	empty, err := groupEmpty(group)
 	if err != nil {
-		return ProcessSnapshot{}, contract.NotDispatched, err
+		return ProcessSnapshot{}, delivery, err
 	}
 	if !empty {
 		if err := ctx.Err(); err != nil {
-			return ProcessSnapshot{}, contract.NotDispatched, err
+			return ProcessSnapshot{}, delivery, err
 		}
 		if err := killGroup(group); err != nil {
 			return ProcessSnapshot{}, contract.DispatchUnknown, err
@@ -100,7 +106,11 @@ func (p *LocalProcesses) recoverStop(ctx context.Context, ref ProcessRef) (Proce
 			}
 		}
 	}
-	return ProcessSnapshot{Ref: ref, Exited: true, Reaped: true, ExitCodeUnknown: true}, contract.Dispatched, nil
+	state := ProcessSnapshot{Ref: ref, Exited: true, Reaped: true, ExitCodeUnknown: true}
+	if missing {
+		state.ExitError = contract.ErrImageUnavailable
+	}
+	return state, contract.Dispatched, nil
 }
 
 // ReleaseRecovered removes an empty original cgroup after its recovery receipt
@@ -140,6 +150,9 @@ func (p *LocalProcesses) openOriginalGroup(ref ProcessRef) (*os.Root, error) {
 		return nil, err
 	}
 	defer work.Close()
+	if owner.Engine != "" && !released(work, p.workload, owner.Engine) {
+		return nil, ErrProcessUnverified
+	}
 	return p.originalGroup(owner.processOwner)
 }
 
@@ -194,6 +207,9 @@ func (p *LocalProcesses) CleanRecovered(ref ProcessRef) error {
 		return err
 	}
 	defer work.Close()
+	if owner.Engine != "" && !released(work, p.workload, owner.Engine) {
+		return ErrProcessUnverified
+	}
 	if owner.Work == (directoryIdentity{}) {
 		return ErrProcessUnverified
 	}

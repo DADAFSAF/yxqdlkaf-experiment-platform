@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const maxIntakeBytes = 1 << 20
@@ -36,8 +37,14 @@ type RestoreRecord struct {
 	LateEffectsExcluded bool               `json:"late_effects_excluded"`
 }
 
+// ValidPointID excludes unpublished staging names and filesystem paths.
+func ValidPointID(id string) bool {
+	return id != "" && strings.TrimSpace(id) == id && utf8.ValidString(id) &&
+		!strings.ContainsAny(id, ":\x00\r\n/\\") && filepath.IsLocal(id) && id != "." && !strings.HasPrefix(id, ".partial-")
+}
+
 func (r RestoreRecord) valid(complete bool) bool {
-	if strings.TrimSpace(r.ID) == "" || strings.TrimSpace(r.Point) == "" ||
+	if strings.TrimSpace(r.ID) == "" || !ValidPointID(r.Point) ||
 		!validGeneration(r.Previous) || !validGeneration(r.Generation) || r.Previous == r.Generation ||
 		r.From.IsZero() || r.Until.Before(r.From) || r.Operations == nil {
 		return false
@@ -111,6 +118,9 @@ func (s IntakeStore) Restore(action string, r RestoreRecord, verify func() error
 		if state.RestoreID == r.ID && state.Restores[len(state.Restores)-1].RestoreScope == r.RestoreScope {
 			return state, nil // A lost reply must not reset progress, even after completion.
 		}
+		if !usableHeaderPrefix(r.Generation) {
+			return IntakeState{}, errGenerationHeader
+		}
 		if state.Intake != "paused" || state.Mode != "normal" || state.Generation != r.Previous {
 			return IntakeState{}, errors.New("restore requires the paused previous deployment")
 		}
@@ -144,7 +154,7 @@ func (s IntakeStore) Restore(action string, r RestoreRecord, verify func() error
 		if verify == nil {
 			return IntakeState{}, errors.New("missing restored database check")
 		}
-		if err := verify(); err != nil {
+		if err := s.verifyUnchanged(state, verify); err != nil {
 			return IntakeState{}, err
 		}
 		state.Mode = "normal" // Only a separate open command can admit new Runs.

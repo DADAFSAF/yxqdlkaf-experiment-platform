@@ -4,12 +4,16 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/common"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
 )
 
 var (
@@ -41,7 +45,14 @@ type Store interface {
 }
 
 // Service resolves copy and revision lineage before appending a configuration.
-type Service struct{ Store Store }
+type Service struct {
+	Store             Store
+	MapStepReferences map[Ref]StepReferenceMapper
+}
+
+// StepReferenceMapper rewrites capability-specific references on a private draft.
+// Resolve returns an empty key when the source was omitted without a connection.
+type StepReferenceMapper func(parameters map[string]json.RawMessage, resolve func(string, Gate) string) error
 
 // Create saves a new scenario or a complete edited copy of an exact saved version.
 func (s Service) Create(ctx context.Context, draft Definition, source string) (Version, error) {
@@ -60,6 +71,7 @@ func (s Service) Create(ctx context.Context, draft Definition, source string) (V
 			return Version{}, &FieldError{"from_run_id", "Run does not belong to the source scenario version"}
 		}
 	}
+	var prior []Step
 	if draft.From != nil {
 		if !draft.From.Valid() {
 			return Version{}, &FieldError{"from", "an exact saved version is required"}
@@ -69,13 +81,14 @@ func (s Service) Create(ctx context.Context, draft Definition, source string) (V
 			return Version{}, err
 		}
 		original := sourceVersion.Definition
+		prior = original.Steps
 		if draft.ProjectID != original.ProjectID && original.Reset != nil && draft.Reset != nil &&
 			draft.Reset.Approval == original.Reset.Approval {
 			return Version{}, &FieldError{"reset.approval", "cannot carry the original reset approval into a different project"}
 		}
 	}
 	draft.Ref = Ref{ID: newID(), Version: "v1"}
-	return s.save(ctx, draft, "", source)
+	return s.save(ctx, draft, "", source, prior)
 }
 
 // Revise appends a new version in the same project and preserves the copy source.
@@ -96,14 +109,37 @@ func (s Service) Revise(ctx context.Context, id, baseVersion string, draft Defin
 	draft.Ref = Ref{ID: id, Version: newID()}
 	draft.From = base.Definition.From
 	draft.FromRunID = base.Definition.FromRunID
-	return s.save(ctx, draft, baseVersion, source)
+	return s.save(ctx, draft, baseVersion, source, base.Definition.Steps)
 }
 
-func (s Service) save(ctx context.Context, definition Definition, baseVersion, source string) (Version, error) {
+func (s Service) save(ctx context.Context, definition Definition, baseVersion, source string, prior []Step) (Version, error) {
 	if err := definition.ValidateDraft(); err != nil {
 		return Version{}, err
 	}
+	if err := rejectRetiredSteps(definition.Steps); err != nil {
+		return Version{}, err
+	}
+	if err := s.validateStepReferences(definition.Steps); err != nil {
+		return Version{}, err
+	}
+	if err := s.verifyOrigins(ctx, definition, prior); err != nil {
+		return Version{}, err
+	}
 	return s.Store.Append(ctx, definition, baseVersion, source)
+}
+
+// Apply the retirement policy to the proposed steps only. Historical
+// versions remain readable and can supply unaffected steps to a new draft.
+func rejectRetiredSteps(steps []Step) error {
+	for i, step := range steps {
+		if contract.RetiredCapability(step.Capability.ID) {
+			return &FieldError{fmt.Sprintf("steps[%d].capability", i), "retired capability is available only in history"}
+		}
+		if contract.RetiredProvider(step.Provider.ID) {
+			return &FieldError{fmt.Sprintf("steps[%d].provider", i), "retired tool is available only in history"}
+		}
+	}
+	return nil
 }
 
 // ValidateDraft checks references local to a saved configuration. Binding
@@ -193,4 +229,22 @@ func newID() string {
 	var value [16]byte
 	rand.Read(value[:])
 	return hex.EncodeToString(value[:])
+}
+
+func (s Service) validateStepReferences(steps []Step) error {
+	for _, step := range steps {
+		mapper := s.MapStepReferences[step.Capability]
+		if mapper == nil {
+			continue
+		}
+		if err := mapper(maps.Clone(step.Parameters), func(id string, gate Gate) string {
+			if slices.Contains(step.Dependencies, Dependency{Step: id, Gate: gate}) {
+				return id
+			}
+			return ""
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -52,7 +52,7 @@ func (d RecordedDispatch) removeLatency(ctx context.Context, op contract.Operati
 		}
 		reply, err := send(ctx, contract.ControlCall{RequestID: recordingID(), RunID: op.RunID, StepKey: op.StepKey,
 			AttemptID: op.AttemptID, OperationID: op.OperationID, Action: action, Provider: op.Provider, Executor: op.Executor,
-			BindingDigest: op.BindingDigest, Binding: op.Binding, Handle: op.ExternalKey, Deadline: deadline})
+			BindingDigest: op.BindingDigest, Binding: op.Binding, Handle: op.ExternalKey, Deadline: deadline, CleanupDeadline: deadline})
 		if !reply.Stored && reply.Fact.ResultID != "" && errors.Is(err, persistence.ErrExecutionWriteUnknown) {
 			// Resolve the original receipt without another external request.
 			confirmed, checkErr := d.Confirm(ctx, reply)

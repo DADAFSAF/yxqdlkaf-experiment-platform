@@ -68,7 +68,8 @@ func verifyListener(ctx context.Context, endpoint string, store instance.IntakeS
 	if res.StatusCode != http.StatusOK {
 		return fmt.Errorf("release listener not ready: HTTP %d", res.StatusCode)
 	}
-	if res.Header.Get(releaseHeader) != releaseProof(id, root, store.Generation, nonce) {
+	proofs := res.Header.Values(releaseHeader)
+	if len(proofs) != 1 || proofs[0] != releaseProof(id, root, store.Generation, nonce) {
 		return errors.New("listener does not match accepted app, catalog or deployment")
 	}
 	var state struct {
@@ -78,12 +79,12 @@ func verifyListener(ctx context.Context, endpoint string, store instance.IntakeS
 	// An incomplete readiness document must not imply an idle runtime.
 	state.Intake = runtime.IntakeStatus{AdmissionPending: true, RecoveryPending: true, Busy: true}
 	raw, err := io.ReadAll(io.LimitReader(res.Body, 4097))
-	if err != nil || len(raw) > 4096 || json.Unmarshal(raw, &state) != nil || state.Status != "ready" ||
+	if err != nil || len(raw) > 4096 || decodeDeploymentJSON(raw, &state) != nil || state.Status != "ready" ||
 		!state.Intake.Paused || !state.Intake.PauseConfirmed || state.Intake.AdmissionPending ||
 		state.Intake.RecoveryPending || state.Intake.Busy {
 		return errors.New("release requires a confirmed pause and an idle, recovered runtime")
 	}
-	return nil
+	return ctx.Err()
 }
 
 func releaseCommand(manifest, accepted, dir string, port int, open bool, out io.Writer) error {

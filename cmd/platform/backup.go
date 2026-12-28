@@ -46,7 +46,11 @@ func backupCommand(ctx context.Context, state, parent, verify, digest string) er
 	var err error
 	dir := verify
 	if verify != "" {
-		m, err = verifyPoint(ctx, verify, digest, filepath.Base(filepath.Clean(verify)))
+		root, resolveErr := publishedBackupRoot(verify)
+		if resolveErr != nil {
+			return resolveErr
+		}
+		m, err = verifyPoint(ctx, root, digest, filepath.Base(filepath.Clean(verify)))
 	} else {
 		var settings config.DatabaseSettings
 		settings, err = config.Database()
@@ -70,9 +74,9 @@ func writeBackupReceipt(out io.Writer, m backupManifest, digest, dir string) err
 			total += v.SizeBytes
 		}
 	}
-	return json.NewEncoder(out).Encode(map[string]any{
-		"status": "complete", "platform": m.Platform, "database": m.Database, "point_id": m.Point, "directory": dir, "manifest_sha256": digest,
-		"snapshot_at": m.At, "completed_at": m.Completed, "payload_bytes": total, "versions": len(m.Versions),
+	return json.NewEncoder(out).Encode(backupReceipt{
+		Status: "complete", Platform: m.Platform, Database: m.Database, Point: m.Point, Directory: dir, ManifestSHA256: digest,
+		SnapshotAt: m.At, CompletedAt: m.Completed, PayloadBytes: total, Versions: len(m.Versions),
 	})
 }
 

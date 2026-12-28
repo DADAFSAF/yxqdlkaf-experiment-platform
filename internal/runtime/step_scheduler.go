@@ -5,11 +5,9 @@ import (
 	"errors"
 	"time"
 
-	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/capability"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/persistence"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/planner"
-	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/scenario"
 )
 
 // Bound the number of outstanding step workers separately from Executor slots.
@@ -25,9 +23,9 @@ type stepResult struct {
 
 type activeSteps map[string]planner.ExecutionStep
 
-func (a activeSteps) conflicts(step planner.ExecutionStep, allowance *modelAllowance) bool {
-	for key, other := range a {
-		if key == step.ID || (step.Capability.ID == capability.HTTPRecordID && other.Capability.ID == capability.HTTPRecordID) ||
+func (a activeSteps) conflicts(step planner.ExecutionStep, allowance *modelAllowance, resources map[string]string) bool {
+	for key := range a {
+		if key == step.ID || (resources[step.ID] != "" && resources[step.ID] == resources[key]) ||
 			(allowance.reservations[key] != nil && allowance.reservations[step.ID] != nil) {
 			return true
 		}
@@ -44,36 +42,25 @@ func (r *TrafficRuntime) scheduleSteps(ctx context.Context, run persistence.Acce
 	allowance := newModelAllowance(plan)
 	results := make(chan stepResult, 2*maxActiveSteps)
 	observed := make(map[string]bool)
+	resources := make(map[string]string, len(plan.Steps))
 	control.readyEvents = results
 	control.readiness = make(map[string]string)
 	for _, s := range plan.Steps {
-		control.readiness[s.ID] = s.Binding.Readiness
-		for _, dep := range s.Dependencies {
-			if dep.Gate == scenario.WhileRunning {
-				if s.Capability == capability.NetworkLatencyRef {
-					// The source is bound only once its actual operation and
-					// observation stream are known. Process readiness alone
-					// cannot authorize a load-dependent intervention.
-					if control.latencyStep != "" || len(plan.Steps) != 2 {
-						return ErrUnsupportedPlan
-					}
-					control.latencyStep = s.ID
-					continue
-				}
-				if err := control.gate.bindLive(ctx, dep.Step, s.ID); err != nil {
-					return err
-				}
-				defer control.gate.disposeLive()
-				for _, parent := range plan.Steps {
-					if parent.ID == dep.Step && parent.Binding.Readiness == contract.CaptureOpenV1 {
-						control.overlap = newCaptureOverlap(parent, s)
-						finish := control.overlap.watch(control.gate.live.ctx, r.Dispatch, control.gate)
-						defer func() { failure = errors.Join(failure, finish()) }()
-					}
-				}
-			}
+		policy, err := r.Policies.policyFor(s)
+		if err != nil {
+			return err
 		}
+		resources[s.ID] = policy.exclusive
+		control.readiness[s.ID] = s.Binding.Readiness
 	}
+	link, err := r.bindSustained(ctx, plan, control)
+	if err != nil {
+		return err
+	}
+	if link.finish != nil {
+		defer func() { failure = errors.Join(failure, link.finish()) }()
+	}
+
 	defer func() {
 		if failure == nil {
 			return
@@ -95,7 +82,7 @@ func (r *TrafficRuntime) scheduleSteps(ctx context.Context, run persistence.Acce
 			if len(active) >= maxActiveSteps {
 				break
 			}
-			if _, done := finished[step.ID]; done || active.conflicts(step, allowance) {
+			if _, done := finished[step.ID]; done || active.conflicts(step, allowance, resources) {
 				continue
 			}
 			decision := decideDependencies(step, finished, observed)
@@ -115,6 +102,8 @@ func (r *TrafficRuntime) scheduleSteps(ctx context.Context, run persistence.Acce
 			switch {
 			case cancelled:
 				skip = "run_cancelled"
+			case errors.Is(context.Cause(ctx), errDependencyLost):
+				skip = "dependency_lost"
 			case errors.Is(context.Cause(ctx), errTrafficStorageOutage):
 				skip = "storage_outage"
 			case ctx.Err() != nil:
@@ -129,6 +118,22 @@ func (r *TrafficRuntime) scheduleSteps(ctx context.Context, run persistence.Acce
 					skip = "model_budget_exhausted"
 				} else if err := r.qualifySteps(ctx, run, plan, finished, windows, step.ID, allowance, observed); err != nil {
 					return err
+				}
+			}
+			if skip == "" && step.Binding.ScoreFrom != nil {
+				policy, err := r.Policies.policyFor(step)
+				if err != nil || policy.bindScore == nil {
+					return ErrUnsupportedPlan
+				}
+				source := step.Binding.ScoreFrom.Step
+				evidence, ok := scoreEvidence(run.RunID, source, finished[source])
+				if !ok {
+					skip = "prerequisite_unavailable"
+				} else {
+					step.Intent, err = policy.bindScore(step.Intent, evidence)
+					if err != nil {
+						return err
+					}
 				}
 			}
 			deadline := windows[step.ID].Deadline
@@ -180,7 +185,9 @@ func (r *TrafficRuntime) scheduleSteps(ctx context.Context, run persistence.Acce
 		}
 		allowance.settle(c)
 		finished[c.StepKey] = c
-		control.overlap.committed(c)
+		if link.committed != nil {
+			link.committed(c)
+		}
 	}
 	return nil
 }

@@ -4,9 +4,13 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -21,6 +25,63 @@ def git(*arguments: str) -> str:
     return subprocess.check_output(
         [executable, *arguments], cwd=ROOT, text=True
     ).strip()
+
+
+@contextmanager
+def release_lock(path: Path) -> Iterator[None]:
+    # Leave the lock inode in place. Closing the handle (also on process
+    # exit) releases ownership without a stale PID or unlink race.
+    with path.open("a+b") as handle:
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise ValueError("release_build_in_progress") from exc
+        yield
+
+
+def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate field")
+    return result
+
+
+def validate_cache(target: Path, manifest: Path, expected: dict[str, object]) -> None:
+    try:
+        if any(p.is_symlink() or not p.is_file() for p in (target, manifest)):
+            raise ValueError("incomplete release")
+        with manifest.open("rb") as source:
+            raw = source.read(65537)
+        if len(raw) > 65536:
+            raise ValueError("oversized manifest")
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
+        stamp = data.get("built_at") if isinstance(data, dict) else None
+        if not isinstance(stamp, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])",
+            stamp,
+        ):
+            raise ValueError("invalid timestamp")
+        if datetime.fromisoformat(stamp) == datetime.min.replace(tzinfo=UTC):
+            raise ValueError("zero timestamp")
+        with target.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if data != {**expected, "built_at": stamp, "sha256": digest}:
+            raise ValueError("manifest mismatch")
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ValueError("existing_release_invalid") from exc
+
+
+def check_source(revision: str) -> None:
+    if git("rev-parse", "HEAD") != revision or git("status", "--porcelain"):
+        raise ValueError("release_source_changed")
 
 
 def build(architecture: str) -> Path:
@@ -38,26 +99,30 @@ def build(architecture: str) -> Path:
     output = ROOT / "artifacts" / "release"
     output.mkdir(parents=True, exist_ok=True)
     target = output / f"{project_id}-{revision}-linux-{architecture}"
+    with release_lock(output / f".{architecture}.lock"):
+        return build_locked(target, architecture, revision, executable)
+
+
+def build_locked(
+    target: Path, architecture: str, revision: str, executable: str
+) -> Path:
     manifest_path = target.with_suffix(".json")
-    expected_target = {
-        "os": "linux",
-        "architecture": {"amd64": "x86_64", "arm64": "aarch64"}[architecture],
+    expected: dict[str, object] = {
+        "schema_version": "release-manifest/1",
+        "project": PROJECT_ID,
+        "deployment_type": "systemd_binary",
+        "sources": {"experiment": revision},
+        "target": {
+            "os": "linux",
+            "architecture": {"amd64": "x86_64", "arm64": "aarch64"}[architecture],
+        },
+        "runtime": {"linkage": "static", "entrypoint": "app", "data_changes": "none"},
     }
-    runtime = {"linkage": "static", "entrypoint": "app", "data_changes": "none"}
-    if target.exists():
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if (
-            manifest.get("schema_version") != "release-manifest/1"
-            or manifest.get("deployment_type") != "systemd_binary"
-            or manifest.get("target") != expected_target
-            or manifest.get("runtime") != runtime
-            or manifest["project"] != project_id
-            or manifest["sources"] != {"experiment": revision}
-            or manifest["sha256"] != hashlib.sha256(target.read_bytes()).hexdigest()
-        ):
-            raise ValueError("existing_release_invalid")
+    if os.path.lexists(target) or os.path.lexists(manifest_path):
+        validate_cache(target, manifest_path, expected)
+        check_source(revision)
         return target
-    with tempfile.TemporaryDirectory(dir=output) as temporary:
+    with tempfile.TemporaryDirectory(dir=target.parent) as temporary:
         binary = Path(temporary) / "app"
         subprocess.run(
             [
@@ -82,22 +147,25 @@ def build(architecture: str) -> Path:
             },
             stdin=subprocess.DEVNULL,
         )
-        if git("rev-parse", "HEAD") != revision or git("status", "--porcelain"):
-            raise ValueError("release_source_changed")
+        check_source(revision)
         manifest = {
-            "schema_version": "release-manifest/1",
-            "project": project_id,
-            "deployment_type": "systemd_binary",
-            "sources": {"experiment": revision},
+            **expected,
             "built_at": datetime.now(UTC).isoformat(),
-            "target": expected_target,
-            "runtime": runtime,
             "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
         }
         pending = Path(temporary) / "manifest.json"
         pending.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-        binary.replace(target)
-        pending.replace(manifest_path)
+        # Publish the binary last. Hard links cannot replace a prior candidate.
+        try:
+            os.link(pending, manifest_path)
+            os.link(binary, target)
+        finally:
+            if (
+                not os.path.lexists(target)
+                and manifest_path.is_file()
+                and pending.samefile(manifest_path)
+            ):
+                manifest_path.unlink()
     return target
 
 

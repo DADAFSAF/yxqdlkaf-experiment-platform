@@ -15,6 +15,7 @@ import (
 // reading previously unpublished files without the declared outputs and directories.
 type processManifest struct {
 	processOwner
+	Engine    string
 	Work      directoryIdentity
 	OutputDir directoryIdentity
 	Outputs   map[string]bool
@@ -32,6 +33,9 @@ func directoryID(info os.FileInfo) (directoryIdentity, error) {
 
 func outputManifest(owner processOwner, process *preparedProcess) (processManifest, error) {
 	m := processManifest{processOwner: owner, Outputs: process.outputs}
+	if process.target != nil {
+		m.Engine = process.target.Digest()
+	}
 	for name, dest := range map[string]*directoryIdentity{process.work: &m.Work, filepath.Join(process.work, "outputs"): &m.OutputDir} {
 		info, err := os.Lstat(name)
 		if err != nil {
@@ -114,6 +118,9 @@ func (r RecoveredOutputs) OpenOutput(ctx context.Context, ref ProcessRef, name s
 		return nil, err
 	}
 	defer work.Close()
+	if owner.Engine != "" && !released(work, r.Processes.workload, owner.Engine) {
+		return nil, ErrProcessUnverified
+	}
 	if !owner.Outputs[name] || owner.Work == (directoryIdentity{}) {
 		return nil, ErrProcessUnverified
 	}

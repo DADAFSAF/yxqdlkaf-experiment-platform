@@ -31,7 +31,7 @@ func registerComparison(pool *executor.StartPool, native *executor.LocalProcesse
 	if cfg.Unavailable {
 		slog.Warn("Python runtime unavailable, keeping original process controls only")
 	}
-	key, err := bootstrap.ComparisonBinding(directory, settings.ToolSHA256)
+	keys, err := bootstrap.ComparisonBindings(directory, settings.ToolSHA256)
 	if err != nil {
 		return nil, err
 	}
@@ -51,19 +51,20 @@ func registerComparison(pool *executor.StartPool, native *executor.LocalProcesse
 	if err != nil {
 		return nil, err
 	}
-	bindings[key] = processAccess(runner, !cfg.Unavailable)
+	for _, key := range keys {
+		bindings[key] = processAccess(runner, !cfg.Unavailable)
+	}
+	registered := map[string]bool{}
 	for _, target := range settings.Targets {
 		digest := target.GeneratorSHA256
-		if digest == "" {
+		if digest == "" || registered[digest] {
 			continue
 		}
-		key, err := bootstrap.GeneratorBinding(directory, settings.ToolSHA256, digest)
+		keys, err := bootstrap.GeneratorBindings(directory, settings.ToolSHA256, digest)
 		if err != nil {
 			return nil, err
 		}
-		if bindings[key].Control != nil {
-			continue
-		}
+		registered[digest] = true
 		var script bytes.Buffer
 		if _, err := verifyExecutionAsset(cfg.Generators[digest], digest, 1<<20, &script); err != nil {
 			cfg.DisabledGenerators[digest] = true
@@ -73,7 +74,9 @@ func registerComparison(pool *executor.StartPool, native *executor.LocalProcesse
 		if err != nil {
 			return nil, err
 		}
-		bindings[key] = processAccess(runner, !cfg.Unavailable && !cfg.DisabledGenerators[digest])
+		for _, key := range keys {
+			bindings[key] = processAccess(runner, !cfg.Unavailable && !cfg.DisabledGenerators[digest])
+		}
 	}
 
 	return native, nil

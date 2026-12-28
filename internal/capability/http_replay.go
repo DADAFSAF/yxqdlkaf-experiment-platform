@@ -30,7 +30,11 @@ type HTTPReplayIntent struct {
 // BuildHTTPReplay materializes the saved capture source and effective controls.
 func BuildHTTPReplay(step scenario.Step, endpoint string) (HTTPReplayIntent, error) {
 	source, ok := step.Inputs["sample"]
-	if step.Capability != (contract.Ref{ID: HTTPReplayID, Version: "v1"}) || !ok || len(step.Inputs) != 1 || endpoint == "" {
+	scope, scoped := step.Inputs["scope"]
+	if scoped && (scope.Artifact != nil || scope.Step == "" || scope.Output != "dataset") {
+		return HTTPReplayIntent{}, &scenario.FieldError{Field: "inputs.scope", Detail: "replay scope requires the current run's generated dataset"}
+	}
+	if step.Capability != (contract.Ref{ID: HTTPReplayID, Version: "v1"}) || !ok || len(step.Inputs) > 2 || len(step.Inputs) == 2 && !scoped || endpoint == "" {
 		return HTTPReplayIntent{}, errors.New("replay requires one sample slot and a registered target")
 	}
 	var entries, seconds int

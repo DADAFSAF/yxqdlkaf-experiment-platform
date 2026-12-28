@@ -20,6 +20,11 @@ type ModelPair = scenario.ModelPair
 // explicit terminal dependency so B cannot consume its reservation before A.
 func (e Execution) ValidateModelBudget() error {
 	if e.ModelBudget == nil {
+		for _, s := range e.Steps {
+			if s.Binding.ScoreFrom != nil {
+				return &RelationshipError{Step: s.ID, Field: "model_budget", Detail: "scoring needs a frozen model budget"}
+			}
+		}
 		return nil
 	}
 	if e.ModelBudget.Limit < 0 {
@@ -53,5 +58,5 @@ func (e Execution) ValidateModelBudget() error {
 		}
 		used[pair.A], used[pair.B] = true, true
 	}
-	return nil
+	return e.validateScoring(steps, used)
 }

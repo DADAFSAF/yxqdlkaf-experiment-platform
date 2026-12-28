@@ -32,29 +32,44 @@ type StartCall struct {
 
 // StartIdentity scopes a launch permit to its original internal call.
 type StartIdentity struct {
-	GroupHash     [sha256.Size]byte
-	Reservation   string
-	RequestID     string
-	RunID         string
-	StepKey       string
-	AttemptID     string
-	OperationID   string
-	ExternalKey   string
-	BindingDigest string
-	Provider      Ref
-	Executor      Ref
-	Deadline      time.Time
-	BindingHash   [sha256.Size]byte
-	PayloadHash   [sha256.Size]byte
+	ModelReservationHash [sha256.Size]byte
+	GroupHash            [sha256.Size]byte
+	Reservation          string
+	RequestID            string
+	RunID                string
+	StepKey              string
+	AttemptID            string
+	OperationID          string
+	ExternalKey          string
+	BindingDigest        string
+	Provider             Ref
+	Executor             Ref
+	Deadline             time.Time
+	BindingHash          [sha256.Size]byte
+	PayloadHash          [sha256.Size]byte
 }
 
 // Identity returns the exact identity of this start call.
 func (c StartCall) Identity() StartIdentity {
 	group, _ := json.Marshal(c.Intent.SlotGroup)
-	return StartIdentity{GroupHash: sha256.Sum256(group), Reservation: c.Reservation, RequestID: c.RequestID, RunID: c.Intent.RunID, StepKey: c.Intent.StepKey,
+	var modelHash [sha256.Size]byte
+	if c.Intent.ModelReservation != nil {
+		raw, _ := json.Marshal(c.Intent.ModelReservation)
+		modelHash = sha256.Sum256(raw)
+	}
+	return StartIdentity{ModelReservationHash: modelHash, GroupHash: sha256.Sum256(group), Reservation: c.Reservation, RequestID: c.RequestID, RunID: c.Intent.RunID, StepKey: c.Intent.StepKey,
 		AttemptID: c.Intent.AttemptID, OperationID: c.Intent.OperationID, ExternalKey: c.Intent.ExternalKey, BindingDigest: c.Intent.BindingDigest,
 		Provider: c.Intent.Provider, Executor: c.Intent.Executor, Deadline: c.Intent.Deadline,
 		BindingHash: sha256.Sum256(c.Intent.Binding), PayloadHash: sha256.Sum256(c.Intent.Payload)}
+}
+
+// RefusedAt records a local rejection at the time of the decision. It never
+// supplies execution timings or a tool observation for an unstarted call.
+func (c StartCall) RefusedAt(at time.Time) StartReceipt {
+	return StartReceipt{
+		RequestID: c.RequestID, RunID: c.Intent.RunID, AttemptID: c.Intent.AttemptID,
+		OperationID: c.Intent.OperationID, Delivery: NotDispatched, ObservedAt: at.UTC(),
+	}
 }
 
 // Delivery describes evidence about whether a launch crossed the execution boundary.
@@ -69,9 +84,28 @@ const (
 	Dispatched Delivery = "dispatched"
 )
 
+// ToolRelease separates the registered release from evidence for this attempt.
+// An empty observed value means the software did not provide a verifiable version.
+type ToolRelease struct {
+	Expected       string `json:"expected,omitempty"`
+	Observed       string `json:"observed,omitempty"`
+	Source         string `json:"source,omitempty"`
+	ArtifactSHA256 string `json:"artifact_sha256,omitempty"`
+}
+
+// LaunchTiming records only stages actually entered. ObservedAt on the
+// enclosing receipt timestamps completion, including timeouts.
+type LaunchTiming struct {
+	WaitingAt  time.Time `json:"waiting_at,omitzero"`
+	AcquiredAt time.Time `json:"acquired_at,omitzero"`
+	ClaimedAt  time.Time `json:"claimed_at,omitzero"`
+}
+
 // StartReceipt reports a delivery fact for the original request and operation.
 type StartReceipt struct {
-	Process ProcessSession `json:"-"`
+	Timing   LaunchTiming   `json:"launch_timing,omitzero"`
+	Software ToolRelease    `json:"software,omitzero"`
+	Process  ProcessSession `json:"-"`
 	// Load is an ephemeral observation stream, never a persisted receipt fact.
 	Load        LoadStream `json:"-"`
 	Reservation string     `json:"-"`

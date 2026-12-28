@@ -65,7 +65,11 @@ func Markdown(rev Revision, reports []Report, availability func(Reference, evalu
 			fmt.Fprintf(&out, "- 步骤 %s · 规则 %s · %s · %s\n", safeText(check.Step), code(check.Rule.Version), code(check.Status), code(check.Reason))
 		}
 		for _, task := range r.Result.Remote {
-			fmt.Fprintf(&out, "- 步骤 %s · 远端任务 %s · %s", safeText(task.Step), code(task.TaskID), code(task.Status))
+			id := task.OperationID
+			if id == "" {
+				id = task.TaskID // historical reports
+			}
+			fmt.Fprintf(&out, "- 步骤 %s · 远端任务 %s · %s", safeText(task.Step), code(id), code(task.Status))
 			if task.Facts != nil && task.Facts.Records != nil && task.Facts.Records.Digest != "" {
 				fmt.Fprintf(&out, " · 已保存记录摘要 %s", code(task.Facts.Records.Digest))
 			} else {

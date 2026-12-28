@@ -41,7 +41,11 @@ type OperationIntent struct {
 // ModelReservation is identified by Run and first step. Both sides of a
 // pair refer to the same reservation, each with its own call allowance.
 type ModelReservation struct {
-	First   string `json:"first"`
-	Second  string `json:"second,omitempty"`
-	PerStep int64  `json:"per_step"`
+	FirstScore  string `json:"first_score,omitempty"`
+	SecondScore string `json:"second_score,omitempty"`
+	PerScore    int64  `json:"per_score,omitempty"`
+	Scores      string `json:"scores,omitempty"`
+	First       string `json:"first"`
+	Second      string `json:"second,omitempty"`
+	PerStep     int64  `json:"per_step"`
 }

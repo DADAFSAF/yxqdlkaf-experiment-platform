@@ -69,7 +69,10 @@ type AcceptedRun struct {
 
 // Runs manages persisted admission records. Initialize DB with an open PostgreSQL pool.
 type Runs struct {
-	DB *sql.DB
+	// HoldTarget closes the live launch gate before a late incident commits.
+	// The returned function ends the commit barrier, not the isolation.
+	HoldTarget func(TaskCase) func()
+	DB         *sql.DB
 }
 
 // FindAccepted checks for a previously committed submission regardless of

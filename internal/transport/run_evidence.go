@@ -29,11 +29,11 @@ type RunEvidenceSource interface {
 type OpenEvidenceBody func(context.Context, persistence.IndexedArtifact) (io.ReadCloser, error)
 
 // RegisterEvidenceQueries mounts Run-scoped metadata and download endpoints.
-func RegisterEvidenceQueries(mux *http.ServeMux, repository RunEvidenceSource, open OpenEvidenceBody) error {
+func RegisterEvidenceQueries(mux *http.ServeMux, repository RunEvidenceSource, open OpenEvidenceBody, writable bool) error {
 	if mux == nil || repository == nil {
 		return errors.New("evidence routes require a Run evidence repository")
 	}
-	routes := evidenceQueries{source: repository, open: open}
+	routes := evidenceQueries{source: repository, open: open, writable: writable}
 	mux.HandleFunc("GET /api/v3/runs/{id}/evidence", routes.list)
 	mux.HandleFunc("GET /api/v3/runs/{id}/evidence/{evidence_id}", routes.metadata)
 	mux.HandleFunc("GET /api/v3/runs/{id}/evidence/{evidence_id}/content", routes.content)
@@ -41,8 +41,9 @@ func RegisterEvidenceQueries(mux *http.ServeMux, repository RunEvidenceSource, o
 }
 
 type evidenceQueries struct {
-	source RunEvidenceSource
-	open   OpenEvidenceBody
+	writable bool
+	source   RunEvidenceSource
+	open     OpenEvidenceBody
 }
 
 func (e evidenceQueries) list(w http.ResponseWriter, r *http.Request) {
@@ -103,6 +104,8 @@ func (e evidenceQueries) association(w http.ResponseWriter, r *http.Request) (pe
 }
 
 type artifactEvidenceView struct {
+	Retained     bool         `json:"retained"`
+	CanRetain    bool         `json:"can_retain"`
 	Ref          contract.Ref `json:"ref"`
 	Kind         contract.Ref `json:"kind"`
 	Name         string       `json:"name"`
@@ -119,7 +122,7 @@ func (e evidenceQueries) metadata(w http.ResponseWriter, r *http.Request) {
 	}
 	var body *artifactEvidenceView
 	if indexed := result.Artifact; indexed != nil {
-		view := sampleView(*indexed)
+		view := sampleView(*indexed, e.writable)
 		body = &view
 	}
 	writeJSON(w, http.StatusOK, struct {
@@ -153,6 +156,11 @@ func (e evidenceQueries) content(w http.ResponseWriter, r *http.Request) {
 	}
 	reader, err := e.open(r.Context(), *body)
 	if err != nil {
+		if state, known := artifact.UnavailableState(err); known {
+			code, status := bodyReadStatus(persistence.IndexedArtifact{Availability: string(state)})
+			writeError(w, status, code)
+			return
+		}
 		if errors.Is(err, artifact.ErrUnavailable) || errors.Is(err, artifact.ErrPastRetention) {
 			latest, ok := e.association(w, r)
 			if !ok {

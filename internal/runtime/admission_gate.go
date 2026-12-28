@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/persistence"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/planner"
 )
 
 var (
@@ -26,22 +28,30 @@ type RecoveryReader interface {
 // AdmissionGate controls new Run acceptance. The zero value starts closed for
 // recovery. The gate does not prevent querying or stopping original operations.
 type AdmissionGate struct {
-	mu        sync.Mutex
-	slot      atomic.Pointer[RunSlot]
-	revision  uint64
-	recovered bool
-	paused    bool
+	mu                    sync.Mutex
+	slot                  atomic.Pointer[RunSlot]
+	revision              uint64
+	caseRead, appliedRead uint64
+	recovered             bool
+	paused                bool
+	cases                 []persistence.TaskCase
+	writes                int
 }
 
 // RunSlot is the process-local ownership token for a new Run. It cannot be
 // released by a later Run that happens to reuse the same textual ID.
-type RunSlot struct{ runID string }
+type RunSlot struct {
+	runID       string
+	targets     []planner.TargetIdentity
+	abort       func()
+	interrupted bool
+}
 
 // RunID is the Run associated with this ownership token.
 func (s *RunSlot) RunID() string { return s.runID }
 
-// Refresh scans original Run records while intake is closed. An unresolved
-// record keeps intake closed until a later scan confirms the persisted fix.
+// Refresh keeps global intake closed for unfinished Runs. A verified
+// post-terminal case restricts only the original target.
 func (g *AdmissionGate) Refresh(ctx context.Context, reader RecoveryReader) ([]contract.RecoveryRun, error) {
 	g.mu.Lock()
 	if g.slot.Load() != nil {
@@ -57,6 +67,10 @@ func (g *AdmissionGate) Refresh(ctx context.Context, reader RecoveryReader) ([]c
 	}
 
 	pending, err := reader.RecoverySnapshot(ctx)
+	var cases []persistence.TaskCase
+	if source, ok := reader.(taskCaseSource); ok && err == nil {
+		cases, err = source.OpenTaskCases(ctx)
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if err != nil {
@@ -65,10 +79,18 @@ func (g *AdmissionGate) Refresh(ctx context.Context, reader RecoveryReader) ([]c
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if revision != g.revision {
+	if revision != g.revision || g.writes != 0 {
 		return nil, ErrRecoveryPending
 	}
-	g.recovered = len(pending) == 0
+	g.revision++ // Discard case reads that overlapped this recovery snapshot.
+	g.cases = cases
+	g.recovered = true
+	for _, run := range pending {
+		if !scopedRecovery(run, cases) {
+			g.recovered = false
+			break
+		}
+	}
 	return pending, nil
 }
 
@@ -89,21 +111,60 @@ func (g *AdmissionGate) SetPaused(paused bool) {
 	g.paused = paused
 }
 
+// checkIntake avoids tool preflight during recovery. It reserves nothing.
+// acquire must check again under the slot lock after preflight.
+func (g *AdmissionGate) checkIntake() error {
+	if g == nil {
+		return ErrRecoveryPending
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.intakeErrorLocked()
+}
+
+func (g *AdmissionGate) intakeErrorLocked() error {
+	if g.paused {
+		return ErrIntakePaused
+	}
+	if !g.recovered {
+		return ErrRecoveryPending
+	}
+	return nil
+}
+
 // Acquire takes the single process-local slot after the caller's admission
 // checks. The caller owns the token until durable terminal release or rollback.
 func (g *AdmissionGate) Acquire(runID string) (*RunSlot, error) {
+	return g.acquire(runID, "", nil)
+}
+
+func (g *AdmissionGate) acquire(runID, retryOf string, steps []planner.ExecutionStep) (*RunSlot, error) {
 	if runID == "" {
 		return nil, errors.New("slot requires a run ID")
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.paused {
-		return nil, ErrIntakePaused
+	if err := g.intakeErrorLocked(); err != nil {
+		return nil, err
 	}
-	if !g.recovered {
-		return nil, ErrRecoveryPending
+	// An explicit retry depends on its source remaining released even
+	// if another incident already blocks the same resource.
+	if retryOf != "" {
+		for _, item := range g.cases {
+			if item.Run == retryOf {
+				return nil, persistence.ErrRetryBlocked
+			}
+		}
 	}
 	slot := &RunSlot{runID: runID}
+	for _, step := range steps {
+		slot.targets = append(slot.targets, step.Target)
+	}
+	for _, item := range g.cases {
+		if len(steps) == 0 || slot.conflicts(item.Target) {
+			return nil, ErrRecoveryPending
+		}
+	}
 	if !g.slot.CompareAndSwap(nil, slot) {
 		return nil, ErrRunSlotBusy
 	}

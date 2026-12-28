@@ -78,7 +78,7 @@ func (d *Dispatcher) StopDuringOutage(ctx context.Context, call contract.Control
 		intent.Executor != call.Executor || intent.BindingDigest != call.BindingDigest || !bytes.Equal(intent.Binding, call.Binding) ||
 		saved.RunID != call.RunID || saved.StepKey != call.StepKey || saved.AttemptID != call.AttemptID ||
 		saved.OperationID != call.OperationID || saved.BindingDigest != call.BindingDigest || saved.Provider != call.Provider ||
-		saved.Executor != call.Executor {
+		saved.Executor != call.Executor || saved.Tool != contract.ToolRef(intent.Binding) {
 		return controlReceipt(call), errors.New("outage stop requires the exact original launch and handle")
 	}
 	return d.control(ctx, call, true)
@@ -92,19 +92,21 @@ func controlReceipt(call contract.ControlCall) contract.ControlReceipt {
 }
 
 func (d *Dispatcher) control(ctx context.Context, call contract.ControlCall, outage bool) (contract.ControlReceipt, error) {
-	receipt := controlReceipt(call)
+	if !call.CleanupDeadline.IsZero() && call.Deadline.After(call.CleanupDeadline) {
+		return controlReceipt(call), errors.New("control exceeds original cleanup budget")
+	}
 	if call.NormalStop && (outage || call.Action != contract.ActionStop || call.WaitFailure != "") {
-		return receipt, errors.New("invalid cooperative stop")
+		return controlReceipt(call), errors.New("invalid cooperative stop")
 	}
 	if (call.Action != contract.ActionInspect && call.Action != contract.ActionStop) ||
 		call.RequestID == "" || call.RunID == "" || call.StepKey == "" || call.AttemptID == "" ||
 		call.OperationID == "" || call.Handle == "" || call.Deadline.IsZero() {
-		return receipt, errors.New("original control requires a complete operation identity, handle and deadline")
+		return controlReceipt(call), errors.New("original control requires a complete operation identity, handle and deadline")
 	}
 	ctx, cancel := context.WithDeadline(ctx, call.Deadline)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
-		return receipt, err
+		return controlReceipt(call), err
 	}
 	binding := Binding{Provider: call.Provider, Executor: call.Executor, Digest: call.BindingDigest}
 	provider := d.providers[binding]
@@ -113,24 +115,24 @@ func (d *Dispatcher) control(ctx context.Context, call contract.ControlCall, out
 		controller = provider.OutageStop
 	}
 	if controller == nil {
-		return receipt, errors.New("original provider and executor control contract not available")
+		return controlReceipt(call), contract.ErrControlBindingUnavailable
 	}
 	if !outage {
 		if d.validateControl == nil {
-			return receipt, errors.New("original operation control validator not configured")
+			return controlReceipt(call), errors.New("original operation control validator not configured")
 		}
 		if err := d.validateControl(ctx, call); err != nil {
-			return receipt, fmt.Errorf("verify original operation control: %w", err)
+			return controlReceipt(call), fmt.Errorf("verify original operation control: %w", err)
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return receipt, err
+		return controlReceipt(call), err
 	}
 	result, err := controller.Control(ctx, call)
 	if result.RequestID != call.RequestID || result.RunID != call.RunID || result.AttemptID != call.AttemptID ||
 		result.OperationID != call.OperationID || result.Action != call.Action {
+		receipt := controlReceipt(call)
 		receipt.Delivery = contract.DispatchUnknown
-		receipt.ObservedAt = time.Now().UTC()
 		return receipt, errors.Join(errors.New("provider control receipt identity mismatch"), err)
 	}
 	return result, err

@@ -60,7 +60,18 @@ func (g *StartGate) Authorize(intent ConfirmedIntent, requestID string, evidence
 func (g *StartGate) AuthorizeReserved(intent ConfirmedIntent, requestID string, evidenceUntil time.Time, reservation string) (contract.StartCall, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	// Check the original interval under the same lock that revokes permits.
+	// A gap followed by new evidence during confirmation cannot revive it.
+	select {
+	case <-intent.dependencyLost:
+		return contract.StartCall{}, ErrLaunchExpired
+	default:
+	}
 	op := intent.operation
+	if op.ModelReservation != nil {
+		snapshot := *op.ModelReservation
+		op.ModelReservation = &snapshot
+	}
 	if op.SlotGroup != nil {
 		group := *op.SlotGroup
 		group.Members = maps.Clone(group.Members)

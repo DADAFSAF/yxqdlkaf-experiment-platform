@@ -1,6 +1,7 @@
 package planner
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -58,6 +59,9 @@ func ResolveProvider(directory *catalog.Catalog, step scenario.Step, check func(
 	var rejected []string
 	for _, candidate := range directory.ProvidersFor(step.Capability) {
 		if err := validate(candidate); err != nil {
+			if interrupted(err) {
+				return Binding{}, err
+			}
 			rejected = append(rejected, bindingName(candidate.Metadata)+" ("+err.Error()+")")
 			continue
 		}
@@ -65,10 +69,10 @@ func ResolveProvider(directory *catalog.Catalog, step scenario.Step, check func(
 	}
 	switch len(matches) {
 	case 0:
-		detail := "no eligible provider"
-		if len(rejected) > 0 {
-			detail += " (" + strings.Join(rejected, "; ") + ")"
+		if len(rejected) == 0 {
+			return Binding{}, &RelationshipError{step.ID, "provider", "no eligible provider (no registered provider for capability version)"}
 		}
+		detail := "no eligible provider (" + strings.Join(rejected, "; ") + ")"
 		return Binding{}, &RelationshipError{step.ID, "provider", detail}
 	case 1:
 		return Binding{Provider: matches[0], Basis: UniqueProvider}, nil
@@ -88,6 +92,9 @@ func resolveExact(directory *catalog.Catalog, step string, ref contract.Ref, bas
 		return Binding{}, &RelationshipError{step, "provider", "unknown binding " + name}
 	}
 	if err := validate(provider); err != nil {
+		if interrupted(err) {
+			return Binding{}, err
+		}
 		// An exact provider can reject a specific scenario field. Retain that path
 		// through the candidate assessment wrapper so the client can correct it.
 		var field *scenario.FieldError
@@ -97,6 +104,11 @@ func resolveExact(directory *catalog.Catalog, step string, ref contract.Ref, bas
 		return Binding{}, &RelationshipError{step, "provider", name + " rejected (" + err.Error() + ")"}
 	}
 	return Binding{Provider: provider, Basis: basis}, nil
+}
+
+// An interrupted assessment does not establish candidate ineligibility.
+func interrupted(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 func bindingName(ref contract.Ref) string { return ref.ID + "@" + ref.Version }

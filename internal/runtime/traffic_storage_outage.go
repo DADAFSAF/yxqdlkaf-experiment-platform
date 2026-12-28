@@ -160,6 +160,12 @@ func (r *TrafficRuntime) finishTrafficProcess(ctx context.Context, control *traf
 		call.Deadline = minTime(call.Deadline, outage.stopBy)
 	}
 	control.mu.Unlock()
+	if outer, ok := ctx.Deadline(); ok {
+		call.Deadline = minTime(call.Deadline, outer)
+	}
+	if call.CleanupDeadline.IsZero() || outage != nil {
+		call.CleanupDeadline = call.Deadline
+	}
 	var reply DispatchOutcome
 	var err error
 	if outage == nil {

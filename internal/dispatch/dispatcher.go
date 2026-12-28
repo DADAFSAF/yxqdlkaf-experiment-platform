@@ -26,9 +26,11 @@ type Binding struct {
 // Dispatcher transfers launch requests through the registered Provider and
 // validates current target and action authority before forwarding.
 type Dispatcher struct {
-	providers       map[Binding]ProviderBinding
-	validate        func(context.Context, contract.OperationIntent, contract.ExecutionCall) error
-	validateControl func(context.Context, contract.ControlCall) error
+	collectionLedger CollectionLedger
+	observers        map[contract.ObservationBinding]Observer
+	providers        map[Binding]ProviderBinding
+	validate         func(context.Context, contract.OperationIntent, contract.ExecutionCall) error
+	validateControl  func(context.Context, contract.ControlCall) error
 }
 
 // New constructs the Dispatcher using exact implementation and contract keys.
@@ -49,28 +51,40 @@ func New(providers map[Binding]ProviderBinding, validate func(context.Context, c
 // Start forwards ordinary launch only. Existing-operation control uses a separate path.
 func (d *Dispatcher) Start(ctx context.Context, call contract.StartCall) (contract.StartReceipt, error) {
 	id := call.Identity()
-	receipt := contract.StartReceipt{RequestID: id.RequestID, RunID: id.RunID, AttemptID: id.AttemptID,
-		OperationID: id.OperationID, Delivery: contract.NotDispatched, ObservedAt: time.Now().UTC()}
 	if call.Intent.Action != contract.ActionStart || call.Permit == nil {
-		return receipt, errors.New("dispatcher requires original start and live authorization")
+		return call.RefusedAt(time.Now()), errors.New("dispatcher requires original start and live authorization")
+	}
+	// Validation and preparation share the recorded call deadline, which
+	// can precede the operation deadline when readiness evidence expires.
+	deadline := call.Permit.Deadline()
+	if deadline.IsZero() || deadline.After(id.Deadline) {
+		return call.RefusedAt(time.Now()), errors.New("invalid launch deadline")
+	}
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return call.RefusedAt(time.Now()), err
 	}
 	if err := call.Permit.Check(ctx, id); err != nil {
-		return receipt, err
+		return call.RefusedAt(time.Now()), err
 	}
 	starter := d.providers[Binding{Provider: call.Intent.Provider, Executor: call.Intent.Executor, Digest: id.BindingDigest}].Start
 	if starter == nil {
-		return receipt, errors.New("original provider and executor contract not available")
+		return call.RefusedAt(time.Now()), errors.New("original provider and executor contract not available")
 	}
 	if err := d.validate(ctx, call.Intent, call.ExecutionCall()); err != nil {
-		return receipt, fmt.Errorf("verify original launch binding: %w", err)
+		return call.RefusedAt(time.Now()), fmt.Errorf("verify original launch binding: %w", err)
 	}
 	if err := call.Permit.Check(ctx, id); err != nil {
-		return receipt, err
+		return call.RefusedAt(time.Now()), err
+	}
+	if err := ctx.Err(); err != nil {
+		return call.RefusedAt(time.Now()), err
 	}
 	result, err := starter.Start(ctx, call)
 	if result.RequestID != id.RequestID || result.RunID != id.RunID || result.AttemptID != id.AttemptID || result.OperationID != id.OperationID {
+		receipt := call.RefusedAt(time.Now())
 		receipt.Delivery = contract.DispatchUnknown
-		receipt.ObservedAt = time.Now().UTC()
 		return receipt, errors.Join(errors.New("provider receipt identity mismatch"), err)
 	}
 	return result, err

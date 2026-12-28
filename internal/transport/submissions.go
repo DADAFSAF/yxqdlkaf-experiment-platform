@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"go.opentelemetry.io/otel/propagation"
 	"net/http"
 	"strings"
 	"unicode/utf8"
@@ -77,7 +78,11 @@ func RegisterRunSubmission(mux *http.ServeMux, service RunSubmitter, readOnly bo
 			writeError(w, http.StatusBadRequest, "plan_id_and_digest_required")
 			return
 		}
-		accepted, err := service.Submit(r.Context(), key, request)
+		ctx := r.Context()
+		if len(r.Header.Values("Traceparent")) == 1 {
+			ctx = propagation.TraceContext{}.Extract(ctx, propagation.HeaderCarrier(r.Header))
+		}
+		accepted, err := service.Submit(ctx, key, request)
 		if err != nil {
 			switch {
 			case errors.Is(err, persistence.ErrAdmissionCommitUnknown):

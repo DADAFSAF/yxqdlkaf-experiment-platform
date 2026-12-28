@@ -30,18 +30,41 @@ type RunSnapshot struct {
 	Attempts        []AttemptSnapshot `json:"attempts"`
 }
 
+// LoadPolicyView exposes only displayable controls from this step's frozen intent.
+// Missing or malformed policies must not turn into zero thresholds on older runs.
+type LoadPolicyView struct {
+	WindowMS           int64 `json:"window_ms"`
+	MaxAgeMS           int64 `json:"max_age_ms"`
+	MissingToleranceMS int64 `json:"missing_tolerance_ms"`
+	StopErrorBPS       int64 `json:"stop_error_bps"`
+}
+
+func loadPolicyView(data []byte) *LoadPolicyView {
+	var c struct {
+		Window  int64  `json:"windowMs"`
+		Age     int64  `json:"maxAgeMs"`
+		Missing *int64 `json:"missingToleranceMs"`
+		Limit   int64  `json:"stopErrorBps"`
+	}
+	if len(data) == 0 || json.Unmarshal(data, &c) != nil || c.Window <= 0 || c.Age <= 0 || c.Missing == nil || *c.Missing < 0 || c.Limit < 1 || c.Limit > 10000 {
+		return nil
+	}
+	return &LoadPolicyView{WindowMS: c.Window, MaxAgeMS: c.Age, MissingToleranceMS: *c.Missing, StopErrorBPS: c.Limit}
+}
+
 // StepSnapshot records the read-side step state in plan order.
 type StepSnapshot struct {
-	Ready       *time.Time `json:"ready_at,omitempty"`
-	Schedulable *time.Time `json:"schedulable_at,omitempty"`
-	Deadline    *time.Time `json:"step_deadline_at,omitempty"`
-	Target      string     `json:"target,omitempty"`
-	Location    string     `json:"location,omitempty"`
-	Effective   *time.Time `json:"effective_at,omitempty"`
-	Ended       *time.Time `json:"ended_at,omitempty"`
-	Key         string     `json:"step_key"`
-	Status      string     `json:"status"`
-	ErrorCode   string     `json:"error_code,omitempty"`
+	LoadPolicy  *LoadPolicyView `json:"load_policy,omitempty"`
+	Ready       *time.Time      `json:"ready_at,omitempty"`
+	Schedulable *time.Time      `json:"schedulable_at,omitempty"`
+	Deadline    *time.Time      `json:"step_deadline_at,omitempty"`
+	Target      string          `json:"target,omitempty"`
+	Location    string          `json:"location,omitempty"`
+	Effective   *time.Time      `json:"effective_at,omitempty"`
+	Ended       *time.Time      `json:"ended_at,omitempty"`
+	Key         string          `json:"step_key"`
+	Status      string          `json:"status"`
+	ErrorCode   string          `json:"error_code,omitempty"`
 }
 
 // AttemptSnapshot exposes attempt identity and state without a control handle.
@@ -110,7 +133,7 @@ func readRunSnapshot(ctx context.Context, tx *sql.Tx, runID string) (RunSnapshot
 	err := tx.QueryRowContext(ctx, `
 		SELECT r.run_id,r.plan_id,p.scenario_id,p.scenario_version,r.status,COALESCE(r.outcome_reason,''),r.stop_requested,
 			COALESCE(r.retry_of,''),r.started_at,r.finished_at,
-            CASE WHEN `+releasedRunSQL+` THEN r.slot_released_at END,
+            CASE WHEN `+originalReleaseSQL+` THEN r.slot_released_at END,
             `+pendingCaseSQL+`,
  r.accepted_at,r.run_deadline_at,COALESCE(
 			(SELECT max(seq) FROM run_events WHERE run_events.run_id = r.run_id),0)
@@ -124,7 +147,10 @@ func readRunSnapshot(ctx context.Context, tx *sql.Tx, runID string) (RunSnapshot
 	rows, err := tx.QueryContext(ctx, `
 		SELECT s.step_key,s.status,s.schedulable_at,s.step_deadline_at,s.ready_at,s.effective_at,s.ended_at,COALESCE(s.error_code,''),
  COALESCE(p.snapshot->'steps'->(s.ordinal-1)#>>'{target,resource_id}',''),
- COALESCE(p.snapshot->'steps'->(s.ordinal-1)#>>'{binding,location,resource_id}','')
+ COALESCE(p.snapshot->'steps'->(s.ordinal-1)#>>'{binding,location,resource_id}',''),
+ CASE WHEN p.snapshot->'steps'->(s.ordinal-1)->>'id'=s.step_key
+ AND p.snapshot->'steps'->(s.ordinal-1)->'capability' @> '{"id":"load.http","version":"v1"}'::jsonb
+ THEN p.snapshot->'steps'->(s.ordinal-1)#>'{intent,controls}' END
  FROM step_runs s JOIN runs r USING(run_id) JOIN plans p ON r.plan_id=p.plan_id WHERE s.run_id=$1 ORDER BY s.ordinal`, runID)
 	if err != nil {
 		return RunSnapshot{}, fmt.Errorf("query run steps: %w", err)
@@ -133,9 +159,11 @@ func readRunSnapshot(ctx context.Context, tx *sql.Tx, runID string) (RunSnapshot
 	snapshot.Steps = make([]StepSnapshot, 0)
 	for rows.Next() {
 		var step StepSnapshot
-		if err := rows.Scan(&step.Key, &step.Status, &step.Schedulable, &step.Deadline, &step.Ready, &step.Effective, &step.Ended, &step.ErrorCode, &step.Target, &step.Location); err != nil {
+		var controls []byte
+		if err := rows.Scan(&step.Key, &step.Status, &step.Schedulable, &step.Deadline, &step.Ready, &step.Effective, &step.Ended, &step.ErrorCode, &step.Target, &step.Location, &controls); err != nil {
 			return RunSnapshot{}, fmt.Errorf("decode run step: %w", err)
 		}
+		step.LoadPolicy = loadPolicyView(controls)
 		snapshot.Steps = append(snapshot.Steps, step)
 	}
 	if err := rows.Err(); err != nil {

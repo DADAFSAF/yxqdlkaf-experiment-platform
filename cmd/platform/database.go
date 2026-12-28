@@ -14,6 +14,7 @@ import (
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/artifact"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/bootstrap"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/capability"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/catalog"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/common"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/instance"
@@ -26,8 +27,23 @@ import (
 )
 
 func configureService(ctx context.Context, settings config.DatabaseSettings, initialize bool) (http.Handler, *sql.DB, error) {
+	load := bootstrap.LoadCatalog
+	if settings.Isolated() {
+		load = bootstrap.LoadDeclarationCatalog
+	}
+	return configureWithCatalog(ctx, settings, initialize, load)
+}
+
+func configureWithCatalog(ctx context.Context, settings config.DatabaseSettings, initialize bool, load func() (*catalog.Catalog, error)) (http.Handler, *sql.DB, error) {
 	if err := settings.ValidateRestore(); err != nil {
 		return nil, nil, err
+	}
+	if settings.ReadOnlyArtifactRoot != "" {
+		root, err := publishedBackupRoot(settings.ReadOnlyArtifactRoot)
+		if err != nil {
+			return nil, nil, err
+		}
+		settings.ReadOnlyArtifactRoot = root
 	}
 	isolated := settings.Isolated()
 	if settings.URL == "" {
@@ -79,7 +95,20 @@ func configureService(ctx context.Context, settings config.DatabaseSettings, ini
 	}
 	runs := persistence.Runs{DB: db}
 	gate := &runtime.AdmissionGate{}
-	var recovery startupRecovery
+	directory, catalogErr := load()
+	if err := ctx.Err(); err != nil {
+		return nil, db, err
+	}
+	if catalogErr != nil {
+		if !isolated {
+			return nil, db, catalogErr
+		}
+		// Historical reads depend on the restored schema and point, not
+		// the execution catalog of the binary used to inspect them.
+		slog.Warn("isolated capability catalog unavailable", "error", catalogErr)
+		directory = nil
+	}
+	recovery := startupRecovery{directory: directory}
 	var submitter transport.RunSubmitter
 	var live *liveArtifacts
 	var stop func()
@@ -92,22 +121,29 @@ func configureService(ctx context.Context, settings config.DatabaseSettings, ini
 		// Preserve the original read-only cursor namespace and isolate test copies.
 		settings.Generation = scope + "\x00" + settings.RestoredManifestSHA256 + "\x00" + settings.Generation
 		if settings.ReadOnlyArtifactRoot != "" {
-			m, e := readManifest(ctx, settings.ReadOnlyArtifactRoot, settings.RestoredManifestSHA256)
+			verify, finish := context.WithTimeout(ctx, defaultMaintenanceTimeout)
+			defer finish()
+			m, e := readManifest(verify, settings.ReadOnlyArtifactRoot, settings.RestoredManifestSHA256)
 			if e != nil {
 				return nil, db, e
 			}
-			if settings.ScenarioTest {
-				if e = persistence.CheckScenarioTestRole(ctx, db, m.Database); e != nil {
-					return nil, db, e
-				}
-			}
-			if e = persistence.CheckRestoredIndex(ctx, db, m.BackupSnapshot); e != nil {
+			access := persistence.RestoreAccess{SourceDatabase: m.Database, Schema: m.Schema, ScenarioTest: settings.ScenarioTest}
+			if e = access.Check(verify, db); e != nil {
 				return nil, db, e
 			}
-			ready = restoredReadiness(db, m.Point, mode)
+			if e = persistence.CheckRestoredIndex(verify, db, m.BackupSnapshot); e != nil {
+				return nil, db, e
+			}
+			ready = restoredReadiness(db, m.Point, mode, access)
 		}
 	} else {
-		recovery.pending, recovery.err = gate.Refresh(startup, runs)
+		// Catalog parsing and schema checks cannot consume the recovery query budget.
+		scan, finishScan := context.WithTimeout(ctx, 5*time.Second)
+		recovery.pending, recovery.err = gate.Refresh(scan, runs)
+		finishScan()
+		if recovery.err != nil {
+			slog.Error("startup recovery scan failed", "error", recovery.err)
+		}
 		submitter, live, stop, err = assembleRecording(ctx, runs, gate, settings, &recovery)
 		if err != nil {
 			return nil, db, err
@@ -123,6 +159,14 @@ func configureService(ctx context.Context, settings config.DatabaseSettings, ini
 			stop()
 		}
 	}()
+	// Recovery must get its own stop budget. Verify the active volume
+	// before exposing intake or starting maintenance. Restores use their
+	// manifest and must never be scanned as a live publisher.
+	if live != nil && recovery.err == nil {
+		if err := checkArtifactInventory(ctx, live.lifecycle); err != nil {
+			return nil, db, err
+		}
+	}
 	code := common.CodeV3NotInitialized
 	switch {
 	case recovery.err != nil:
@@ -138,13 +182,13 @@ func configureService(ctx context.Context, settings config.DatabaseSettings, ini
 	if err := transport.RegisterRunQueries(handler, runs, settings.Generation); err != nil {
 		return nil, db, err
 	}
-	if err := transport.RegisterScenarios(handler, persistence.Scenarios{DB: db, RestoreTest: settings.ScenarioTest}, settings.ReadOnly); err != nil {
+	if err := transport.RegisterScenarios(handler, persistence.Scenarios{DB: db, RestoreTest: settings.ScenarioTest}, settings.ReadOnly, bootstrap.ScenarioReferenceMappers()); err != nil {
 		return nil, db, err
 	}
 	if err := transport.RegisterPlanQueries(handler, persistence.Plans{DB: db}); err != nil {
 		return nil, db, err
 	}
-	if err := installPreviewWithDeployment(handler, db, settings, recovery.preview); err != nil {
+	if err := installPreviewWithDeployment(handler, db, settings, recovery.preview, evidenceOpen, directory, submitter != nil); err != nil {
 		return nil, db, err
 	}
 	if err := transport.RegisterRunReports(handler, persistence.Evaluations{DB: db}, settings.Generation); err != nil {
@@ -172,14 +216,19 @@ func configureService(ctx context.Context, settings config.DatabaseSettings, ini
 		live = nil
 	}
 	var pub *artifact.Publisher
+	var retention *artifact.Lifecycle
 	var filter artifact.UploadFilter
 	if live != nil {
 		pub, filter = live.pub, live.filter
+		if !isolated {
+			retention = live.lifecycle
+		}
 	}
 	transport.RegisterSamples(handler, persistence.ArtifactIndex{DB: db}, pub, filter, evidenceOpen)
 	transport.RegisterConsoleHistory(handler, persistence.ConsoleHistory{DB: db}, isolated || recovery.err != nil)
 	transport.RegisterRetrospectives(handler, persistence.Retrospectives{DB: db}, evidence, evidenceOpen, isolated || recovery.err != nil)
-	if err := transport.RegisterEvidenceQueries(handler, evidence, evidenceOpen); err != nil {
+	transport.RegisterRetention(handler, evidence, retention)
+	if err := transport.RegisterEvidenceQueries(handler, evidence, evidenceOpen, retention != nil); err != nil {
 		return nil, db, err
 	}
 	if live != nil && settings.BackupRoot != "" && !isolated {
@@ -202,19 +251,21 @@ func configureService(ctx context.Context, settings config.DatabaseSettings, ini
 }
 
 type startupRecovery struct {
-	preview *config.PreviewSettings
-	pending []contract.RecoveryRun
-	err     error
+	directory *catalog.Catalog
+	preview   *config.PreviewSettings
+	pending   []contract.RecoveryRun
+	err       error
 }
 
 func installPreview(handler *http.ServeMux, db *sql.DB, settings config.DatabaseSettings) error {
-	return installPreviewWithDeployment(handler, db, settings, nil)
-}
-func installPreviewWithDeployment(handler *http.ServeMux, db *sql.DB, settings config.DatabaseSettings, deployment *config.PreviewSettings) error {
 	directory, err := bootstrap.LoadCatalog()
 	if err != nil {
 		return err
 	}
+	return installPreviewWithDeployment(handler, db, settings, nil, nil, directory, true)
+}
+func installPreviewWithDeployment(handler *http.ServeMux, db *sql.DB, settings config.DatabaseSettings, deployment *config.PreviewSettings, open transport.OpenEvidenceBody, directory *catalog.Catalog, hasRuntime bool) error {
+	var err error
 	var preview transport.Previewer
 	if !settings.Isolated() {
 		if deployment == nil {
@@ -228,20 +279,28 @@ func installPreviewWithDeployment(handler *http.ServeMux, db *sql.DB, settings c
 				Store:             persistence.Plans{DB: db},
 				CurrentGeneration: func(context.Context) (string, error) { return settings.Generation, nil },
 			}
-			service, err := bootstrap.RecordingPreview(directory, persistence.Scenarios{DB: db}, freezer, *deployment, persistence.ArtifactIndex{DB: db})
+			files := previewFiles{persistence.ArtifactIndex{DB: db}, open}
+			service, err := bootstrap.RecordingPreview(directory, persistence.Scenarios{DB: db}, freezer, *deployment, files)
 			if err != nil {
 				return err
 			}
-			preview = retryPreview{Previewer: service, deployment: deployment, freezer: freezer,
+			p := retryPreview{noRuntime: !hasRuntime, trafficEnabled: settings.RecordingExecutionPath != "", directory: directory, deployment: deployment, freezer: freezer,
 				runs: persistence.Runs{DB: db}, check: func(ctx context.Context, p planner.Snapshot) error {
-					return bootstrap.ValidateTrafficPlan(ctx, directory, *deployment, persistence.ArtifactIndex{DB: db}, p)
+					return bootstrap.ValidateTrafficPlan(ctx, directory, *deployment, files, p)
 				}}
+			bootstrap.RequireIndependentReset(&service, p.UnavailableReason(capability.HTTPLoadRef) == "")
+			service.CanExecute = p.canExecute
+			p.Previewer = service
+			preview = p
 		}
 	}
 	return transport.RegisterPreview(handler, directory, preview, bootstrap.DefaultRecordingBudgetMS, settings.Isolated())
 }
 
 type retryPreview struct {
+	noRuntime      bool
+	trafficEnabled bool
+	directory      *catalog.Catalog
 	transport.Previewer
 	deployment *config.PreviewSettings
 	freezer    planner.Freezer
@@ -249,38 +308,104 @@ type retryPreview struct {
 	check      func(context.Context, planner.Snapshot) error
 }
 
+func requireExecutable(e planner.Execution) error {
+	if e.Eligibility != planner.Executable {
+		return errors.Join(runtime.ErrUnsupportedPlan, &planner.RelationshipError{Field: "eligibility", Detail: "execution eligibility not frozen; preview again"})
+	}
+	return nil
+}
+
+func (p retryPreview) canExecute(e planner.Execution) bool {
+	for _, step := range e.Steps {
+		if p.UnavailableReason(step.Capability) != "" {
+			return false
+		}
+	}
+	return bootstrap.AllowsExecution(p.directory, *p.deployment, e)
+}
+
+func (p retryPreview) trafficReason() string {
+	if len(p.deployment.Targets) == 0 {
+		return "traffic_not_registered"
+	}
+	if !p.trafficEnabled {
+		return "traffic_preview_only"
+	}
+	return ""
+}
+
 func (p retryPreview) UnavailableReason(ref contract.Ref) string {
+	if reason := p.bindingReason(ref); reason != "" {
+		return reason
+	}
+	if p.noRuntime {
+		return "runtime_preview_only"
+	}
+	return ""
+}
+func (p retryPreview) ModelTargets(ref contract.Ref) []transport.ModelTarget {
+	if ref != capability.HTTPTaskRef || p.deployment == nil {
+		return nil
+	}
+	var targets []transport.ModelTarget
+	for _, t := range p.deployment.HTTPTasks {
+		if m := t.Model; m != nil {
+			targets = append(targets, transport.ModelTarget{ScoreInput: m.ScoreInput, Project: t.ProjectID, Target: t.ID, Calls: m.Calls, Context: m.Comparison.ContextField, Fields: m.InputFields})
+		}
+	}
+	return targets
+}
+
+func (p retryPreview) bindingReason(ref contract.Ref) string {
 	d := p.deployment
+	if p.directory != nil {
+		if entry, ok := p.directory.Capability(ref); ok && (entry.Spec.Adapter == capability.HTTPRecordAdapter || entry.Spec.Adapter == capability.HTTPReplayAdapter) {
+			return p.trafficReason()
+		}
+	}
 	switch ref {
-	case capability.HarnessTaskRef:
-		if d.Harness == nil || len(d.Harness.Targets) == 0 {
-			return "harness_not_registered"
+	case capability.HTTPTaskRef:
+		if d == nil || len(d.HTTPTasks) == 0 {
+			return "http_task_not_registered"
 		}
 	case capability.HTTPLoadRef:
 		if d.Load == nil || len(d.Load.Targets) == 0 {
 			return "load_not_registered"
 		}
+		if d.Load.Execution == nil {
+			return "load_preview_only"
+		}
+		if d.Load.Execution.Unavailable {
+			return "load_tool_unavailable"
+		}
+		for _, target := range d.Load.Targets {
+			if !d.Load.Execution.DisabledScripts[target.Script.SHA256] {
+				return ""
+			}
+		}
+		return "load_script_unavailable"
 	case capability.NetworkLatencyRef:
 		if len(d.LatencyTargets) == 0 {
 			return "latency_not_registered"
 		}
-	case contract.Ref{ID: capability.HTTPRecordID, Version: "v1"}, contract.Ref{ID: capability.HTTPReplayID, Version: "v1"}:
-		if len(d.Targets) == 0 {
-			return "traffic_not_registered"
+		for _, route := range d.LatencyTargets {
+			if route.Control == nil || d.Load == nil || d.Load.Execution == nil || d.Load.Execution.Unavailable {
+				continue
+			}
+			for _, target := range d.Load.Targets {
+				if route.LoadTarget == target.Registration && !d.Load.Execution.DisabledScripts[target.Script.SHA256] {
+					return ""
+				}
+			}
 		}
+		return "latency_preview_only"
+	case contract.Ref{ID: capability.HTTPRecordID, Version: "v1"}, contract.Ref{ID: capability.HTTPReplayID, Version: "v1"}:
+		return p.trafficReason()
 	case capability.ComparisonRef, capability.GeneratorRef:
 		if d.Comparison == nil || len(d.Comparison.Targets) == 0 {
 			return "comparison_not_registered"
 		}
 		return comparisonUnavailableReason(ref, d.Comparison)
-	}
-	if ref.Version == "v1" && (ref.ID == "infra.middleware.preflight" || ref.ID == "infra.middleware.deploy") {
-		if len(d.Middleware) == 0 {
-			return "middleware_not_registered"
-		}
-		if !d.MiddlewareExecution {
-			return "middleware_preview_only"
-		}
 	}
 	return ""
 }
@@ -288,7 +413,7 @@ func (p retryPreview) UnavailableReason(ref contract.Ref) string {
 // comparisonUnavailableReason keeps preview-only bindings visible until runtime checks are configured.
 func comparisonUnavailableReason(ref contract.Ref, comparison *config.ComparisonSettings) string {
 	if comparison.Execution == nil {
-		return ""
+		return "comparison_preview_only"
 	}
 	cfg := comparison.Execution
 	if cfg.Unavailable {
@@ -316,6 +441,12 @@ func (p retryPreview) RefreshRetry(ctx context.Context, run, id string) (planner
 		var err error
 		source, err = p.runs.RetrySource(ctx, run, id)
 		if err == nil {
+			err = requireExecutable(source.Execution)
+		}
+		if err == nil && !p.canExecute(source.Execution) {
+			err = runtime.ErrUnsupportedPlan
+		}
+		if err == nil {
 			err = p.check(ctx, source)
 		}
 		return source.Scenario, source.Execution, err
@@ -330,6 +461,29 @@ type serviceWithShutdown struct {
 }
 
 func (s *serviceWithShutdown) Shutdown() { s.stop() }
+
+func checkArtifactInventory(ctx context.Context, lifecycle *artifact.Lifecycle) error {
+	scan, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	report, err := lifecycle.ScanInventory(scan)
+	if err != nil {
+		return err
+	}
+	if len(report.Orphans)+len(report.Missing)+len(report.Corrupt) == 0 {
+		return nil
+	}
+	slog.Warn("startup artifact inventory", "orphan_count", len(report.Orphans), "missing_count", len(report.Missing), "corrupt_count", len(report.Corrupt))
+	for _, key := range report.Orphans {
+		slog.Warn("unindexed artifact retained", "body_key", key)
+	}
+	for _, ref := range report.Missing {
+		slog.Warn("indexed artifact missing", "file_id", ref.ID, "version", ref.Version)
+	}
+	for _, ref := range report.Corrupt {
+		slog.Warn("indexed artifact type or size mismatch", "file_id", ref.ID, "version", ref.Version)
+	}
+	return nil
+}
 
 type liveArtifacts struct {
 	lifecycle *artifact.Lifecycle

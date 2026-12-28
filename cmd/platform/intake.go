@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"os"
 	"time"
@@ -82,21 +81,8 @@ func deploymentReadiness(db *sql.DB, read func() (runtime.IntakeStatus, error)) 
 
 func readRestoreFile(path string) (instance.RestoreRecord, error) {
 	var record instance.RestoreRecord
-	file, err := os.Open(path)
-	if err != nil {
-		return record, err
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
-		return record, errors.New("invalid restore evidence file")
-	}
-	dec := json.NewDecoder(io.LimitReader(file, 1<<20+1))
-	dec.DisallowUnknownFields()
-	if dec.Decode(&record) != nil || dec.Decode(new(any)) != io.EOF {
-		return record, errors.New("invalid restore evidence JSON")
-	}
-	return record, nil
+	err := readDeploymentFile(path, 1<<20, &record)
+	return record, err
 }
 
 func verifyRestoredRuns(dsn string) error {
@@ -118,13 +104,13 @@ func verifyRestoredRuns(dsn string) error {
 	return nil
 }
 
-func restoredReadiness(db *sql.DB, point, mode string) http.HandlerFunc {
+func restoredReadiness(db *sql.DB, point, mode string, access persistence.RestoreAccess) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
 		defer cancel()
-		if err := db.PingContext(ctx); err != nil {
+		if err := access.Check(ctx, db); err != nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_ = json.NewEncoder(w).Encode(map[string]string{"status": "not_ready", "code": "persistence_unavailable"})
 			return

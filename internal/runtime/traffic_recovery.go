@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go.opentelemetry.io/otel/propagation"
 	"log/slog"
 	"time"
 
@@ -26,6 +27,8 @@ type TrafficRecoveryStore interface {
 // TrafficRecovery reconciles original operations at startup.
 // It runs with admission closed and has no path that issues a start.
 type TrafficRecovery struct {
+	MarkReview          func(context.Context, string) error
+	Policies            StepPolicies
 	Plans               PlanSource
 	Store               TrafficRecoveryStore
 	Lifecycle           *artifact.Lifecycle
@@ -38,6 +41,8 @@ type TrafficRecovery struct {
 	Resets              *ResetStage
 }
 
+var errOriginalNeedsReview = errors.New("original operation requires reconciliation")
+
 // Sweep applies confirmed facts and preserves isolation for unresolved Runs.
 func (r TrafficRecovery) Sweep(ctx context.Context, pending []contract.RecoveryRun) error {
 	var failures []error
@@ -46,72 +51,20 @@ func (r TrafficRecovery) Sweep(ctx context.Context, pending []contract.RecoveryR
 			return errors.Join(append(failures, ctx.Err())...)
 		}
 		if err := r.recoverRun(ctx, run); err != nil {
+			if r.MarkReview != nil && (errors.Is(err, contract.ErrControlBindingUnavailable) || errors.Is(err, errOriginalNeedsReview) || errors.Is(err, ErrUnsupportedPlan)) {
+				err = errors.Join(err, r.MarkReview(ctx, run.RunID))
+			}
 			failures = append(failures, fmt.Errorf("recover Run %s: %w", run.RunID, err))
 		}
 	}
 	return errors.Join(failures...)
 }
 
-// WatchKnownHarness resumes read-only reconciliation after startup. Runs with
-// unresolved local effects stay with the ordinary recovery path.
-func (r TrafficRecovery) WatchKnownHarness(ctx context.Context, pending []contract.RecoveryRun, reader RecoveryReader, gate *AdmissionGate) {
-	delay := 2 * time.Second
-	for {
-		var eligible []contract.RecoveryRun
-		for _, run := range pending {
-			if knownHarnessRecovery(run) {
-				eligible = append(eligible, run)
-			}
-		}
-		if len(eligible) == 0 {
-			return
-		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
-		}
-		delay = min(delay*2, 30*time.Second)
-		check, cancel := context.WithTimeout(ctx, 10*time.Second)
-		_ = r.Sweep(check, eligible)
-		cancel()
-		verify, cancel := context.WithTimeout(ctx, 5*time.Second)
-		current, err := gate.Refresh(verify, reader)
-		cancel()
-		if err == nil {
-			pending = current
-		}
-	}
-}
-
-func knownHarnessRecovery(run contract.RecoveryRun) bool {
-	if run.OpenRecoveryCase || run.UnreleasedResources || !run.TerminalIncomplete || run.Status != "accepted" && run.Status != "running" {
-		return false
-	}
-	known := false
-	for _, attempt := range run.Attempts {
-		if confirmedNonDelivery(attempt) {
-			continue
-		}
-		if !recordedHandle(attempt) {
-			return false
-		}
-		if attempt.Executor == (contract.Ref{ID: capability.HarnessExecutor, Version: "v1"}) {
-			known = true
-		} else if !attempt.Reclaimed {
-			return false
-		}
-	}
-	return known
-}
-
 func (r TrafficRecovery) recoverRun(ctx context.Context, run contract.RecoveryRun) error {
 	if run.Status == "needs_review" && run.TerminalIncomplete && !run.OpenRecoveryCase {
 		// A failed terminal write can move a fully reclaimed data job to review.
 		// Only re-read its publications. Never stop or restart a live job here.
-		if reviewedDataRun(run) || hasMiddlewareAttempt(run) {
+		if reviewedDataRun(run) {
 			return r.recoverIsolated(ctx, run, "")
 		}
 		for _, a := range run.Attempts {
@@ -126,32 +79,26 @@ func (r TrafficRecovery) recoverRun(ctx context.Context, run contract.RecoveryRu
 	return r.recoverIsolated(ctx, run, "")
 }
 
-// Manual review may inspect one Harness task or release one reclaimed local group.
+// Manual review may release one reclaimed local group.
 // Only the startup sweep may stop a native process.
 func (r TrafficRecovery) recoverIsolated(ctx context.Context, run contract.RecoveryRun, reviewOperation string) error {
+	ctx = propagation.TraceContext{}.Extract(ctx, propagation.MapCarrier{"traceparent": run.Traceparent, "tracestate": run.Tracestate})
 	plan, err := r.Plans.Find(ctx, run.PlanID)
 	if err != nil {
 		return err
 	}
-	if len(plan.Execution.Steps) > 0 && plan.Execution.Steps[0].Binding.ProviderImplementation.ID == contract.MiddlewareProvider {
-		return r.recoverMiddleware(ctx, run, plan, reviewOperation)
+	hasReplay, err := r.Policies.executionPolicies(plan.Execution.Steps)
+	if err != nil {
+		return err
+	}
+	if err := validateRecoveryBindings(run, plan.Execution.Steps); err != nil {
+		return err
 	}
 	if run.Status == "needs_review" && reviewOperation == "" && reviewedDataRun(run) {
 		for _, s := range plan.Execution.Steps {
-			if s.Capability != capability.GeneratorRef && s.Capability != capability.ComparisonRef {
+			if policy, err := r.Policies.policyFor(s); err != nil || !policy.publicationReview {
 				return persistence.ErrReceiptConflict
 			}
-		}
-	}
-	hasReplay := false
-	for _, step := range plan.Execution.Steps {
-		switch step.Capability {
-		case contract.Ref{ID: capability.HTTPReplayID, Version: "v1"}:
-			hasReplay = true
-		case contract.Ref{ID: capability.HTTPRecordID, Version: "v1"}, capability.HTTPLoadRef:
-		case capability.HarnessTaskRef, capability.NetworkLatencyRef, capability.ComparisonRef, capability.GeneratorRef:
-		default:
-			return nil
 		}
 	}
 	pending, err := r.Store.UnfinishedTrafficSteps(ctx, run.RunID)
@@ -194,9 +141,6 @@ func (r TrafficRecovery) recoverIsolated(ctx context.Context, run contract.Recov
 			}
 			return persistence.ErrResetPending
 		}
-		if _, repeated := attempts[attempt.StepKey]; repeated {
-			return errors.New("traffic recovery requires one original attempt per step")
-		}
 		attempts[attempt.StepKey] = attempt
 	}
 	if mount != nil {
@@ -207,6 +151,10 @@ func (r TrafficRecovery) recoverIsolated(ctx context.Context, run contract.Recov
 		if !pending[step.ID] {
 			continue
 		}
+		policy, err := r.Policies.policyFor(step)
+		if err != nil {
+			return err
+		}
 		result := persistence.TrafficCompletion{RunID: run.RunID, StepKey: step.ID, FailureCode: "recovery_not_dispatched"}
 		if attempt, exists := attempts[step.ID]; exists {
 			if reviewOperation != "" && !reviewableAttempt(attempt, reviewOperation) {
@@ -215,18 +163,8 @@ func (r TrafficRecovery) recoverIsolated(ctx context.Context, run contract.Recov
 			}
 			result.AttemptID = attempt.AttemptID
 			var recoveryErr error
-			if step.Capability == capability.NetworkLatencyRef && !confirmedNonDelivery(attempt) {
-				recoveryErr = r.recoverLatency(ctx, step, attempt, &result)
-			} else if (step.Capability == capability.GeneratorRef || step.Capability == capability.ComparisonRef) && attempt.Reclaimed {
-				recoveryErr = r.recoverData(ctx, attempt, step, &result, run.Status == "needs_review")
-			} else if step.Capability == capability.HTTPLoadRef && attempt.Reclaimed {
-				// The original group is needed to prove ownership and writer exit
-				// when the controller stopped before publication.
-				result.FailureCode = "recovery_result_unconfirmed"
-				recoveryErr = r.recoverLoadSummary(ctx, attempt, step, &result)
-				if recoveryErr == nil {
-					recoveryErr = r.releaseOriginal(attempt)
-				}
+			if policy.recoverStep != nil {
+				recoveryErr = policy.recoverStep(r, ctx, attempt, step, &result, run.Status == "needs_review")
 			} else {
 				recoveryErr = r.recoverAttempt(ctx, attempt, &result)
 			}
@@ -251,7 +189,7 @@ func (r TrafficRecovery) recoverIsolated(ctx context.Context, run contract.Recov
 			failures = append(failures, err)
 			continue
 		}
-		if a, ok := attempts[step.ID]; ok && r.CleanOriginal != nil && recordedHandle(a) && a.Executor == (contract.Ref{ID: capability.NativeExecutor, Version: "v1"}) && result.Output.Valid() {
+		if a, ok := attempts[step.ID]; ok && !policy.native.retainRecoveredWorkspace && r.CleanOriginal != nil && recordedHandle(a) && a.Executor == (contract.Ref{ID: capability.NativeExecutor, Version: "v1"}) && result.Output.Valid() {
 			if err := r.CleanOriginal(a); err != nil {
 				slog.Warn("retained recovered workspace after step commit", "attempt", a.AttemptID, "error", err)
 			}
@@ -266,6 +204,23 @@ func (r TrafficRecovery) recoverIsolated(ctx context.Context, run contract.Recov
 
 // A restart loses continuous coverage. Reconstruct only the original cleanup
 // address from the frozen plan and attempt, including when POST lost its reply.
+// Automatic recovery can shorten a cleanup window but cannot renew one.
+func recoveryDeadline(ctx context.Context, a contract.RecoveryAttempt, budget time.Duration) time.Time {
+	end := controlDeadline(ctx, budget)
+	if a.CleanupDeadline != nil {
+		return minTime(end, *a.CleanupDeadline)
+	}
+	return end
+}
+
+func controlDeadline(ctx context.Context, budget time.Duration) time.Time {
+	deadline := time.Now().Add(budget)
+	if end, ok := ctx.Deadline(); ok {
+		return minTime(deadline, end)
+	}
+	return deadline
+}
+
 func (r TrafficRecovery) recoverLatency(ctx context.Context, step planner.ExecutionStep, a contract.RecoveryAttempt, result *persistence.TrafficCompletion) error {
 	if a.IdentityConflict || !a.StartRecorded || a.NotDispatched || step.Binding.ContractDigest != a.BindingDigest ||
 		step.Binding.ProviderImplementation != a.Provider || step.Binding.ExecutorImplementation != a.Executor {
@@ -278,7 +233,11 @@ func (r TrafficRecovery) recoverLatency(ctx context.Context, step planner.Execut
 		return err
 	}
 	budget := time.Duration(step.Limits["control_budget_ms"]) * time.Millisecond
-	removed, err := r.Dispatch.RemoveLatency(ctx, op, time.Now().Add(budget))
+	deadline := recoveryDeadline(ctx, a, budget)
+	if !time.Now().Before(deadline) {
+		return errors.Join(errOriginalNeedsReview, ErrProxyRemovalPending)
+	}
+	removed, err := r.Dispatch.RemoveLatency(ctx, op, deadline)
 	if err != nil {
 		return err
 	}
@@ -293,45 +252,59 @@ func confirmedNonDelivery(a contract.RecoveryAttempt) bool {
 	return !a.IdentityConflict && a.Handle == "" && !a.Reclaimed && (!a.StartRecorded || a.NotDispatched)
 }
 
+// A pre-addressed HTTP task may have lost its start response. A known
+// non-delivery, unlike a missing response, never authorizes a control call.
+func recordedStart(a contract.RecoveryAttempt) bool {
+	return !a.IdentityConflict && a.OperationID != "" && a.StartRecorded && !a.NotDispatched
+}
+
 func recordedHandle(a contract.RecoveryAttempt) bool {
-	return !a.IdentityConflict && a.Handle != "" && a.OperationID != "" && a.StartRecorded && !a.NotDispatched
+	return a.Handle != "" && recordedStart(a)
 }
 
 func reviewableAttempt(a contract.RecoveryAttempt, operation string) bool {
 	if confirmedNonDelivery(a) {
 		return true
 	}
+	if a.OperationID == operation && a.Executor == (contract.Ref{ID: capability.HTTPTaskExecutor, Version: "v1"}) && recordedStart(a) {
+		return true
+	}
 	if a.OperationID != operation || !recordedHandle(a) {
 		return false
 	}
-	return a.Executor == (contract.Ref{ID: capability.HarnessExecutor, Version: "v1"}) ||
-		a.Reclaimed && a.Executor == (contract.Ref{ID: capability.NativeExecutor, Version: "v1"})
+	return a.Reclaimed && a.Executor == (contract.Ref{ID: capability.NativeExecutor, Version: "v1"})
 }
 
 func (r TrafficRecovery) recoverAttempt(ctx context.Context, attempt contract.RecoveryAttempt, result *persistence.TrafficCompletion) error {
 	if confirmedNonDelivery(attempt) {
+		if attempt.StartRecorded && attempt.NotDispatched {
+			result.FailureCode = notDispatchedCode(attempt.StartErrorCode, result.FailureCode)
+		}
 		return nil
 	}
 	if !recordedHandle(attempt) {
 		return errors.New("original handle and start records do not establish delivery")
 	}
-	if attempt.Executor == (contract.Ref{ID: capability.HarnessExecutor, Version: "v1"}) {
-		return r.observeOriginalHarness(ctx, attempt, result)
-	}
 	if attempt.Reclaimed {
 		result.FailureCode = "recovery_result_unconfirmed"
+		if code := attempt.ToolFailure.Code(); code != "" {
+			result.FailureCode = code
+		}
 		return r.releaseOriginal(attempt)
 	}
 	if attempt.Executor != (contract.Ref{ID: capability.NativeExecutor, Version: "v1"}) {
 		return errors.New("original execution state requires further verification")
 	}
-	deadline := time.Now().Add(4 * time.Second)
+	deadline := recoveryDeadline(ctx, attempt, 4*time.Second)
+	if !time.Now().Before(deadline) {
+		return errOriginalNeedsReview
+	}
 	control, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	reply, err := r.Dispatch.Control(control, contract.ControlCall{
 		RequestID: recordingID(), RunID: attempt.RunID, StepKey: attempt.StepKey, AttemptID: attempt.AttemptID,
 		OperationID: attempt.OperationID, Action: contract.ActionStop, Provider: attempt.Provider, Executor: attempt.Executor,
-		BindingDigest: attempt.BindingDigest, Binding: attempt.Binding, Handle: attempt.Handle, Deadline: deadline,
+		BindingDigest: attempt.BindingDigest, Binding: attempt.Binding, Handle: attempt.Handle, Deadline: deadline, CleanupDeadline: deadline,
 	})
 	if !reply.Stored && reply.Fact.ResultID != "" {
 		reply, err = r.Dispatch.RetryReceipt(ctx, reply)
@@ -341,25 +314,10 @@ func (r TrafficRecovery) recoverAttempt(ctx context.Context, attempt contract.Re
 	}
 	attempt.Reclaimed = true // The stop snapshot was durably confirmed above.
 	result.FailureCode = "recovery_result_unconfirmed"
+	if code := reply.Fact.Snapshot.ToolFailure.Code(); code != "" {
+		result.FailureCode = code
+	}
 	return r.releaseOriginal(attempt)
-}
-
-func (r TrafficRecovery) observeOriginalHarness(ctx context.Context, attempt contract.RecoveryAttempt, result *persistence.TrafficCompletion) error {
-	read, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
-	deadline, _ := read.Deadline()
-	reply, err := r.Dispatch.Control(read, contract.ControlCall{RequestID: recordingID(), RunID: attempt.RunID,
-		StepKey: attempt.StepKey, AttemptID: attempt.AttemptID, OperationID: attempt.OperationID, Action: contract.ActionInspect,
-		Provider: attempt.Provider, Executor: attempt.Executor, BindingDigest: attempt.BindingDigest, Binding: attempt.Binding,
-		Handle: attempt.Handle, Deadline: deadline})
-	if !reply.Stored && reply.Fact.ResultID != "" {
-		reply, err = r.Dispatch.RetryReceipt(ctx, reply)
-	}
-	if err != nil || !reply.Stored || reply.Fact.Snapshot == nil || !reply.Fact.Snapshot.Reclaimed {
-		return errors.Join(errors.New("original Harness operation still requires verification"), err)
-	}
-	applyHarnessObservation(result, attempt.Handle, reply.Fact.Snapshot, attempt.WaitFailure)
-	return nil
 }
 
 func (r TrafficRecovery) releaseOriginal(attempt contract.RecoveryAttempt) error {

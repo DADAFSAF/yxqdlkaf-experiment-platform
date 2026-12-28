@@ -50,6 +50,9 @@ func (f Freezer) Preview(ctx context.Context, build func(context.Context) (contr
 	if err != nil {
 		return PlanRef{}, err
 	}
+	if err := ctx.Err(); err != nil {
+		return PlanRef{}, err
+	}
 	if !source.Valid() {
 		return PlanRef{}, errors.New("preview requires an exact scenario version")
 	}
@@ -102,6 +105,9 @@ func (f Freezer) save(ctx context.Context, snapshot Snapshot, expected []byte) e
 }
 
 func (f Freezer) generation(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	generation, err := f.CurrentGeneration(ctx)
 	if err != nil {
 		return "", fmt.Errorf("read submission generation: %w: %w", ErrPlanUnavailable, err)
@@ -109,7 +115,7 @@ func (f Freezer) generation(ctx context.Context) (string, error) {
 	if generation == "" {
 		return "", fmt.Errorf("read submission generation: %w: empty generation", ErrPlanUnavailable)
 	}
-	return generation, nil
+	return generation, ctx.Err()
 }
 
 func (f Freezer) recheck(ctx context.Context, expected string) error {

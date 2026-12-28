@@ -9,16 +9,14 @@ import (
 )
 
 // Control runs a native inspection or stop in capacity separate from ordinary starts.
-func (p *LocalProcesses) Control(ctx context.Context, action contract.Action, ref ProcessRef) (ProcessSnapshot, contract.Delivery, error) {
-	var slots chan struct{}
-	switch action {
-	case contract.ActionInspect:
-		slots = p.inspectSlots
-	case contract.ActionStop:
-		slots = p.stopSlots
-	default:
-		return ProcessSnapshot{}, contract.NotDispatched, errors.New("local process control requires inspect or stop")
+func (p *LocalProcesses) Control(ctx context.Context, call contract.ControlCall) (ProcessSnapshot, contract.Delivery, error) {
+	slots, err := controlCapacity(call, p.inspectSlots, p.stopSlots)
+	if err != nil {
+		return ProcessSnapshot{}, contract.NotDispatched, err
 	}
+	ref := ProcessRef{RunID: call.RunID, AttemptID: call.AttemptID, OperationID: call.OperationID, Handle: call.Handle}
+	ctx, cancel := context.WithDeadline(ctx, call.Deadline)
+	defer cancel()
 	select {
 	case <-ctx.Done():
 		return ProcessSnapshot{}, contract.NotDispatched, ctx.Err()
@@ -28,7 +26,7 @@ func (p *LocalProcesses) Control(ctx context.Context, action contract.Action, re
 	if err := ctx.Err(); err != nil {
 		return ProcessSnapshot{}, contract.NotDispatched, err
 	}
-	if action == contract.ActionInspect {
+	if call.Action == contract.ActionInspect {
 		state, err := p.Inspect(ref)
 		if err != nil {
 			return ProcessSnapshot{}, contract.NotDispatched, err

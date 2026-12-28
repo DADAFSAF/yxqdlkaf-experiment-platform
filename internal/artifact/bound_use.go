@@ -46,7 +46,7 @@ func (l *Lifecycle) OpenBound(ctx context.Context, ledger BoundUseReader, use Bo
 	}
 	l.readers[use.Ref]++
 	l.leave()
-	body, err := l.publisher.bodies.OpenVerified(ctx, record.Body)
+	body, err := l.openChecked(ctx, use.Ref, record.Body, Available)
 	if err != nil {
 		l.endRead(use.Ref)
 		return nil, err

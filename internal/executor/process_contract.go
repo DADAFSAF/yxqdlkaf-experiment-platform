@@ -9,6 +9,7 @@ import (
 // ProcessSpec is a Provider-prepared native executable and its declared limits.
 // Executable must be a self-contained binary or have deployment-controlled dependencies.
 type ProcessSpec struct {
+	ExpectedVersion string
 	// Metrics optionally consumes structured stdout instead of storing it as logs.
 	// The writer must be bounded and must never wait for its consumer. Executor
 	// closes it after the launched process exits and its stdout has drained.

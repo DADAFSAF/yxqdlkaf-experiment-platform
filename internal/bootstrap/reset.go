@@ -42,6 +42,9 @@ func (d recordingDeployment) resolveReset(e planner.Execution, request scenario.
 			return reject("other operations have no registered preservation policy for this reset")
 		}
 	}
+	if route := approval.Route; route != nil && (contract.RetiredExecutor(route.Executor.ID) || contract.RetiredProvider(route.Provider.ID)) {
+		return reject("retired reset route")
+	}
 	var expected *contract.ResetBaseline
 	if approval.ExpectedMount != nil {
 		v := *approval.ExpectedMount

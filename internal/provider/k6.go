@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -53,7 +55,7 @@ func NewK6Strategy(op contract.OperationIntent, assets K6Assets) (*K6Strategy, *
 		Script string `json:"support_artifact_sha256"`
 		Digest string `json:"contract_digest"`
 	}
-	if op.Provider != (contract.Ref{ID: capability.K6Implementation, Version: "v1"}) ||
+	if contract.ParseHTTPEndpoint(i.Endpoint) == nil || op.Provider != (contract.Ref{ID: capability.K6Implementation, Version: "v1"}) ||
 		op.Executor != (contract.Ref{ID: capability.NativeExecutor, Version: "v1"}) ||
 		json.Unmarshal(op.Binding, &b) != nil || op.BindingDigest == "" || b.Digest != op.BindingDigest || len(b.Tool) != 64 ||
 		op.RecordedAt.IsZero() || !op.Deadline.After(op.RecordedAt) ||
@@ -68,15 +70,19 @@ func NewK6Strategy(op contract.OperationIntent, assets K6Assets) (*K6Strategy, *
 	c := i.Controls
 	stream := newLoadStream(origin, op.RecordedAt, time.Duration(c.WindowMS)*time.Millisecond)
 	spec := executor.ProcessSpec{
-		Executable: assets.Executable, SHA256: b.Tool, MaxExecutableBytes: assets.MaxExecutableBytes, MaxLogBytes: assets.MaxLogBytes,
-		Arguments: []string{"run", "--quiet", "--no-usage-report", "--address", "", "--out", "json", "entry.js"},
-		Environment: []string{"HOME=.", "TMPDIR=.", "PG_RATE=" + strconv.FormatInt(c.IterationsPerSecond, 10),
+		ExpectedVersion: i.ToolVersion, Executable: assets.Executable, SHA256: b.Tool, MaxExecutableBytes: assets.MaxExecutableBytes, MaxLogBytes: assets.MaxLogBytes,
+		Arguments: []string{"run", "--quiet", "--no-usage-report", "--log-format=json", "--address", "", "--out", "json", "entry.js"},
+		Environment: []string{"HOME=.", "TMPDIR=.", "K6_AUTO_EXTENSION_RESOLUTION=false", "PG_RATE=" + strconv.FormatInt(c.IterationsPerSecond, 10),
 			"PG_DURATION=" + strconv.FormatInt(c.DurationSeconds, 10) + "s", "PG_VUS=" + strconv.FormatInt(c.MaxVUs, 10),
 			"PG_INCLUDE_TIMEOUTS=" + strconv.FormatBool(c.IncludeTimeouts), "PG_OPERATION=" + op.OperationID, "PG_METHOD=" + i.Method, "PG_ENDPOINT=" + i.Endpoint},
 		SupportFiles: map[string][]byte{"entry.js": []byte(k6Entry), "workload.js": append([]byte(nil), assets.Script...)},
 		InputFiles: []executor.InputFile{{Name: "sample.dat", MaxBytes: assets.MaxSampleBytes,
 			Open: func(ctx context.Context) (io.ReadCloser, error) { return assets.Artifacts.OpenBound(ctx, ledger, use) }}},
 		OutputFiles: []string{"summary.json"}, Metrics: k6Pipe{stream},
+	}
+	spec, err = specWithProjectFiles(spec, op, assets.Artifacts, assets.Uses, i.Script, i.Template, "workload.js", assets.Script, i.MatchesTemplate)
+	if err != nil {
+		return nil, nil, err
 	}
 	return &K6Strategy{identity: (contract.StartCall{Intent: op}).Identity(), spec: spec}, stream, nil
 }
@@ -193,4 +199,38 @@ func (p *K6Process) Start(ctx context.Context, call contract.StartCall) (contrac
 		receipt.Load = strategy.stream
 	}
 	return receipt, err
+}
+
+// Control qualifies the original process result only after verified reclamation.
+// Exit 107 alone indicates a script exception, not necessarily a missing module.
+func (p *K6Process) Control(ctx context.Context, call contract.ControlCall) (contract.ControlReceipt, error) {
+	receipt, err := p.Process.Control(ctx, call)
+	s := receipt.Snapshot
+	if err != nil || s == nil || !s.Exited || !s.Reclaimed || s.ToolFailure != "" || s.ExitCode == nil || *s.ExitCode != 107 {
+		return receipt, err
+	}
+	s.ToolFailure = contract.ScriptException
+	if logs, ok := p.executor.(interface {
+		RawLogs(executor.ProcessRef) ([]byte, []byte, bool, error)
+	}); ok {
+		ref := executor.ProcessRef{RunID: call.RunID, AttemptID: call.AttemptID, OperationID: call.OperationID, Handle: call.Handle}
+		combined, stderr, cut, logErr := logs.RawLogs(ref)
+		if logErr == nil && !cut && (missingK6Module(stderr) || missingK6Module(combined)) {
+			s.ToolFailure = contract.MissingDependency
+		}
+	}
+	return receipt, nil
+}
+
+func missingK6Module(stderr []byte) bool {
+	for line := range bytes.Lines(stderr) {
+		var event struct{ Level, Hint, Msg string }
+		if json.Unmarshal(line, &event) != nil || event.Level != "error" || event.Hint != "script exception" {
+			continue
+		}
+		if strings.HasPrefix(event.Msg, "GoError: unknown module: k6/") {
+			return true
+		}
+	}
+	return false
 }

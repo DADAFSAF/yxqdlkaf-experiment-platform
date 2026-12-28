@@ -2,8 +2,10 @@ package bootstrap
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -95,9 +97,9 @@ func (d *comparisonDeployment) resolve(step scenario.Step, provider contract.Pro
 	}, nil
 }
 
-func (d recordingDeployment) checkComparisonInputs(ctx context.Context, execution planner.Execution, step planner.ExecutionStep) error {
+func (d recordingDeployment) checkDatasetInputs(ctx context.Context, execution planner.Execution, step planner.ExecutionStep, slots ...string) error {
 	samples, _ := d.samples.(comparisonSamples)
-	for _, slot := range []string{"left", "right"} {
+	for _, slot := range slots {
 		source := step.Inputs[slot]
 		ref := source.Artifact
 		if ref == nil && source.Step != "" {
@@ -128,14 +130,10 @@ func (d recordingDeployment) checkComparisonInputs(ctx context.Context, executio
 	return nil
 }
 
-// ComparisonBinding returns the same process key as the frozen comparison plan.
-func ComparisonBinding(directory *catalog.Catalog, tool string) (dispatch.Binding, error) {
-	declaration, ok := directory.Provider(contract.Ref{ID: capability.ComparisonImplementation, Version: "v1"})
-	if !ok {
-		return dispatch.Binding{}, errors.New("comparison provider declaration missing")
-	}
+// ComparisonBindings uses the same adapter digest as the frozen plan.
+func ComparisonBindings(directory *catalog.Catalog, tool string) ([]dispatch.Binding, error) {
 	_, addon := duckdbtool.Adapter()
-	return processBinding(declaration, tool, addon)
+	return ProcessBindings(directory, capability.ComparisonImplementation, tool, addon)
 }
 
 func matchesComparisonIntent(frozen, current json.RawMessage) bool {
@@ -148,24 +146,92 @@ func matchesComparisonIntent(frozen, current json.RawMessage) bool {
 	return e1 == nil && e2 == nil && slices.Equal(want.Keys, got.Keys) && slices.Equal(want.Fields, got.Fields)
 }
 
-func supportedComparisonBatch(plan planner.Execution) bool {
-	if plan.ModelBudget != nil || len(plan.Steps) > 2 {
+// A report has one comparison result. Its named inputs may come from
+// independent producers, each with its own immutable output and coverage.
+func supportedComparisonBatch(directory *catalog.Catalog, plan planner.Execution) bool {
+	if plan.ModelBudget != nil || len(plan.Steps) == 0 {
 		return false
 	}
-	generated, comparisons := 0, 0
-	for _, step := range plan.Steps {
+	generated := map[string]bool{}
+	var comparison *planner.ExecutionStep
+	var replays []*planner.ExecutionStep
+	for i := range plan.Steps {
+		step := &plan.Steps[i]
 		if step.StopAfter != nil {
 			return false
 		}
-		if step.Capability == capability.GeneratorRef {
-			generated++
-		} else if step.Capability == capability.ComparisonRef {
-			comparisons++
-		} else {
+		switch {
+		case step.Capability == capability.GeneratorRef:
+			if generated[step.ID] {
+				return false
+			}
+			generated[step.ID] = true
+		case replayContract(directory, step.Capability):
+			replays = append(replays, step)
+		case step.Capability == capability.ComparisonRef:
+			if comparison != nil {
+				return false
+			}
+			comparison = step
+		default:
 			return false
 		}
 	}
-	return generated <= 1 && comparisons <= 1
+	if len(replays) != 0 {
+		if len(generated) != 2 || comparison == nil || !orderedSampleChain(plan, replays, *comparison) {
+			return false
+		}
+	}
+	if len(generated) <= 1 {
+		return true
+	}
+	if comparison == nil {
+		return false
+	}
+	for _, slot := range []string{"left", "right"} {
+		src := comparison.Inputs[slot]
+		if src.Output == "dataset" && src.Artifact == nil {
+			delete(generated, src.Step)
+		}
+	}
+	return len(generated) == 0
+}
+
+// A project supplies the compatible capture and exports its confirmed target
+// snapshot with a registered script. Never compare a partial query result.
+func orderedSampleChain(plan planner.Execution, replays []*planner.ExecutionStep, comparison planner.ExecutionStep) bool {
+	expected, actual := comparison.Inputs["left"], comparison.Inputs["right"]
+	if expected.Step == "" || actual.Step == "" || actual.Coverage != nil {
+		return false
+	}
+	// Follow success edges backwards from the query. This covers serial and
+	// parallel replays, independent of the order used to declare the steps.
+	steps := make(map[string][]scenario.Dependency, len(plan.Steps))
+	for _, s := range plan.Steps {
+		steps[s.ID] = s.Dependencies
+	}
+	required := map[string]bool{}
+	queue := []string{actual.Step}
+	for len(queue) > 0 {
+		id := queue[0]
+		queue = queue[1:]
+		if required[id] {
+			continue
+		}
+		required[id] = true
+		for _, dep := range steps[id] {
+			if dep.Gate == scenario.AfterSuccess {
+				queue = append(queue, dep.Step)
+			}
+		}
+	}
+	for _, s := range replays {
+		src := s.Inputs["scope"]
+		if !required[s.ID] || src.Step != expected.Step || src.Output != "dataset" || src.Artifact != nil {
+			return false
+		}
+	}
+	return true
 }
 
 func (d *comparisonDeployment) resolveGenerator(step scenario.Step, declared contract.Provider) (planner.StepMaterial, error) {
@@ -179,6 +245,11 @@ func (d *comparisonDeployment) resolveGenerator(step scenario.Step, declared con
 		return planner.StepMaterial{}, errors.New("invalid project generator binding")
 	}
 	var intent capability.GeneratorIntent
+	var err error
+	intent.Script, intent.Template, err = capability.ProjectInputs(step)
+	if err != nil {
+		return planner.StepMaterial{}, err
+	}
 	if json.Unmarshal(step.Parameters["rows"], &intent.Rows) != nil || json.Unmarshal(step.Parameters["keyField"], &intent.KeyField) != nil {
 		return planner.StepMaterial{}, &scenario.FieldError{Field: "parameters", Detail: "rows and keyField are required"}
 	}
@@ -204,11 +275,37 @@ func (d *comparisonDeployment) resolveGenerator(step scenario.Step, declared con
 	}, nil
 }
 
-// GeneratorBinding matches a registered project script to its frozen process contract.
-func GeneratorBinding(directory *catalog.Catalog, tool, script string) (dispatch.Binding, error) {
-	declaration, ok := directory.Provider(contract.Ref{ID: capability.GeneratorImplementation, Version: "v1"})
+// GeneratorBindings binds each matching declaration to the pinned project script.
+func GeneratorBindings(directory *catalog.Catalog, tool, script string) ([]dispatch.Binding, error) {
+	return ProcessBindings(directory, capability.GeneratorImplementation, tool, script)
+}
+
+type projectFiles interface {
+	ProjectFile(context.Context, string, contract.Ref, contract.Ref, string) ([]byte, error)
+}
+
+func (d recordingDeployment) checkProjectFiles(ctx context.Context, project, suffix string, m planner.StepMaterial, script, template contract.Ref, matches func([]byte) bool) error {
+	files, ok := d.samples.(projectFiles)
 	if !ok {
-		return dispatch.Binding{}, errors.New("generator provider declaration missing")
+		return &scenario.FieldError{Field: "inputs", Detail: "project files unavailable"}
 	}
-	return processBinding(declaration, tool, script)
+	if script.Valid() {
+		data, err := files.ProjectFile(ctx, project, script, capability.ProjectScriptRef, suffix)
+		if err != nil {
+			return err
+		}
+		if fmt.Sprintf("%x", sha256.Sum256(data)) != m.Binding.SupportArtifactSHA256 {
+			return &scenario.FieldError{Field: "inputs.script", Detail: "project script unavailable or not approved for this target"}
+		}
+	}
+	if template.Valid() {
+		data, err := files.ProjectFile(ctx, project, template, capability.ParameterTemplateRef, ".json")
+		if err != nil {
+			return err
+		}
+		if !matches(data) {
+			return &scenario.FieldError{Field: "inputs.template", Detail: "template must match effective parameters exactly"}
+		}
+	}
+	return nil
 }

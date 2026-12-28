@@ -16,6 +16,7 @@ import (
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/persistence"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/planner"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/runtime"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/scenario"
 )
 
 // Previewer is the shared write-side preview entry point.
@@ -26,12 +27,19 @@ type Previewer interface {
 // RegisterPreview exposes discovery and plan creation. Preview needs an exact
 // saved scenario version and writes a plan only after all checks pass.
 func RegisterPreview(mux *http.ServeMux, directory *catalog.Catalog, preview Previewer, defaultBudget int64, readOnly bool) error {
-	if mux == nil || directory == nil || !common.ValidBudgetMS(defaultBudget) {
+	if mux == nil || (directory == nil && !readOnly) || !common.ValidBudgetMS(defaultBudget) {
 		return errors.New("preview routes require a catalog and valid default budget")
 	}
 	routes := previewRoutes{catalog: directory, preview: preview, budget: defaultBudget, readOnly: readOnly}
-	mux.HandleFunc("GET /api/v3/capabilities", routes.capabilities)
-	mux.HandleFunc("GET /api/v3/capabilities/{id}/versions/{version}", routes.capability)
+	list, detail := routes.capabilities, routes.capability
+	if directory == nil {
+		list = func(w http.ResponseWriter, _ *http.Request) {
+			writeError(w, http.StatusServiceUnavailable, "catalog_unavailable")
+		}
+		detail = list
+	}
+	mux.HandleFunc("GET /api/v3/capabilities", list)
+	mux.HandleFunc("GET /api/v3/capabilities/{id}/versions/{version}", detail)
 	mux.HandleFunc("POST /api/v3/plans", routes.plan)
 	return nil
 }
@@ -48,9 +56,22 @@ type disabledProvider struct {
 	Reason string `json:"reason"`
 }
 
+// ModelTarget exposes public input names and limits, never the scoring key or credentials.
+type ModelTarget struct {
+	ScoreInput bool              `json:"score_input,omitempty"`
+	Project    string            `json:"project_id"`
+	Target     string            `json:"target"`
+	Calls      int64             `json:"model_calls"`
+	Context    string            `json:"context_field"`
+	Fields     map[string]string `json:"input_fields"`
+}
+
 type capabilityView struct {
+	ModelTargets      []ModelTarget      `json:"model_targets,omitempty"`
+	Providers         []contract.Ref     `json:"providers"`
 	DisabledProviders []disabledProvider `json:"disabled_providers,omitempty"`
 	contract.Capability
+	PreviewOnly       bool   `json:"preview_only,omitempty"`
 	Unavailable       bool   `json:"unavailable,omitempty"`
 	UnavailableReason string `json:"unavailable_reason,omitempty"`
 }
@@ -59,7 +80,9 @@ func (p previewRoutes) view(c contract.Capability) capabilityView {
 	v := capabilityView{Capability: c}
 	ref := contract.Ref{ID: c.Metadata.ID, Version: c.Metadata.Version}
 	providers := p.catalog.ProvidersFor(ref)
+	v.Providers = make([]contract.Ref, 0, len(providers))
 	for _, provider := range providers {
+		v.Providers = append(v.Providers, provider.Metadata)
 		if reason := provider.Spec.StartupDisabledReason; reason != "" {
 			v.DisabledProviders = append(v.DisabledProviders, disabledProvider{provider.Metadata, reason})
 		}
@@ -67,10 +90,18 @@ func (p previewRoutes) view(c contract.Capability) capabilityView {
 	if status, ok := p.preview.(interface{ UnavailableReason(contract.Ref) string }); ok {
 		v.UnavailableReason = status.UnavailableReason(ref)
 	}
-	if v.UnavailableReason == "" && len(providers) > 0 && len(v.DisabledProviders) == len(providers) {
+	if len(providers) == 0 {
+		v.UnavailableReason = "providers_missing"
+	} else if len(v.DisabledProviders) == len(providers) {
 		v.UnavailableReason = "providers_disabled"
 	}
+	v.PreviewOnly = strings.HasSuffix(v.UnavailableReason, "_preview_only")
 	v.Unavailable = v.UnavailableReason != ""
+	if source, ok := p.preview.(interface {
+		ModelTargets(contract.Ref) []ModelTarget
+	}); ok && !v.Unavailable {
+		v.ModelTargets = source.ModelTargets(ref)
+	}
 	return v
 }
 
@@ -143,6 +174,16 @@ func (p previewRoutes) capability(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, p.view(value))
+}
+
+type displayedBinding struct {
+	Origin       *scenario.Origin           `json:"origin,omitempty"`
+	Inputs       map[string]scenario.Source `json:"inputs,omitempty"`
+	Dependencies []scenario.Dependency      `json:"dependencies,omitempty"`
+	StopAfter    *scenario.Dependency       `json:"stop_after,omitempty"`
+	StepID       string                     `json:"step_key"`
+	Provider     contract.Ref               `json:"provider"`
+	Basis        planner.SelectionBasis     `json:"basis"`
 }
 
 func (p previewRoutes) plan(w http.ResponseWriter, r *http.Request) {
@@ -221,18 +262,14 @@ func (p previewRoutes) plan(w http.ResponseWriter, r *http.Request) {
 		writePreviewError(w, err)
 		return
 	}
-	type displayedBinding struct {
-		StepID   string                 `json:"step_key"`
-		Provider contract.Ref           `json:"provider"`
-		Basis    planner.SelectionBasis `json:"basis"`
-	}
 	bindings := make([]displayedBinding, 0, len(result.Bindings))
 	for _, item := range result.Bindings {
-		bindings = append(bindings, displayedBinding{item.StepID, item.Binding.Provider.Metadata, item.Binding.Basis})
+		bindings = append(bindings, displayedBinding{StepID: item.StepID, Provider: item.Binding.Provider.Metadata, Basis: item.Binding.Basis, Origin: item.Origin, Inputs: item.Inputs, Dependencies: item.Dependencies, StopAfter: item.StopAfter})
 	}
 	w.Header().Set("Location", "/api/v3/plans/"+result.ID)
 	writeJSON(w, http.StatusCreated, struct {
 		planner.PlanRef
+		Eligibility  planner.Eligibility                              `json:"eligibility,omitempty"`
 		Reset        *planner.ResetView                               `json:"reset,omitempty"`
 		BudgetMS     int64                                            `json:"budget_ms"`
 		BudgetSource planner.ParameterSource                          `json:"budget_source"`
@@ -240,7 +277,7 @@ func (p previewRoutes) plan(w http.ResponseWriter, r *http.Request) {
 		Bindings     []displayedBinding                               `json:"bindings"`
 		Parameters   map[string]map[string]planner.EffectiveParameter `json:"parameters"`
 		Limits       map[string]map[string]int64                      `json:"limits,omitempty"`
-	}{result.PlanRef, result.Reset, result.BudgetMS, result.BudgetSource, result.ModelBudget, bindings, result.Parameters, result.Limits})
+	}{result.PlanRef, result.Eligibility, result.Reset, result.BudgetMS, result.BudgetSource, result.ModelBudget, bindings, result.Parameters, result.Limits})
 }
 
 func writePreviewError(w http.ResponseWriter, err error) {

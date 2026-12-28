@@ -1,0 +1,18 @@
+kind: Capability
+metadata:
+  id: task.http.execute
+  version: v1
+  name: HTTP 异步任务
+  category: operations
+  tags: [http, 异步任务]
+spec:
+  adapter: http-task
+  defaultProvider: {id: http-task, version: v1}
+  targetKind: http-task-endpoint
+  parameters:
+    input: {type: object, required: false}
+    scoreFrom: {type: object, required: false}
+    timeoutSeconds: {allowOverride: true, type: integer, minimum: 1, maximum: 3600, default: 60, unit: s}
+  inputs: []
+  outputs: []
+  requiredActions: [start, inspect, stop]

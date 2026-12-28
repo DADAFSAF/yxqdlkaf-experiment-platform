@@ -15,6 +15,7 @@ import (
 // ResetTarget binds an independent post-reset verification to the original
 // machine, continuous occupancy proof, frozen baseline and two distinct tasks.
 type ResetTarget struct {
+	PlanID                                                string `json:"-"`
 	RunID, PlanDigest, BindingSHA256                      string
 	Summary                                               artifact.BoundUse
 	Machine, PriorProof                                   contract.Ref
@@ -107,6 +108,7 @@ func (r Runs) resetTarget(ctx context.Context, tx *sql.Tx, run string, plan plan
 		!obs.RootLVM || obs.Health != "healthy" || obs.RootUUID != p.ExpectedMount.RootUUID || obs.Status != p.ExpectedMount.MountStatus {
 		return t, ErrResetPending
 	}
+	t.PlanID = plan.ID
 	t.RunID, t.PlanDigest, t.BindingSHA256 = run, plan.Digest, p.BindingSHA256
 	t.Machine, t.Lease, t.Baseline, t.Summary = p.Request.Machine, p.ExclusiveLease, p.Baseline, u
 	t.ResetAttempt, t.ResetOperation, t.ResetHandle, t.ResetQuery = reset.AttemptID, reset.OperationID, reset.Handle, done.Call.RequestID

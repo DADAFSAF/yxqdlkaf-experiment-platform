@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
+	"unicode/utf8"
 )
 
 // A failed dial cannot have reached the server. A broken connection after
@@ -40,11 +42,13 @@ func (c call) response(req *http.Request, res *http.Response, out io.Writer) err
 	if status < 200 || status >= 300 {
 		raw, err := io.ReadAll(io.LimitReader(res.Body, 65537))
 		var problem struct{ Code string }
-		if err != nil || len(raw) > 65536 || kind != "application/json" || json.Unmarshal(raw, &problem) != nil || problem.Code == "" {
+		if err != nil || len(raw) > 65536 || kind != "application/json" || !decodeReceipt(raw, &problem) || problem.Code == "" {
 			return c.transportError(req, fmt.Errorf("HTTP %d without a valid API error", status))
 		}
 		failure := fmt.Errorf("HTTP %d: %s", status, bytes.TrimSpace(raw))
-		if status >= 500 && problem.Code != "run_intake_paused" && problem.Code != "run_recovery_in_progress" {
+		refused := c.name == "submit" && status == http.StatusServiceUnavailable &&
+			(problem.Code == "run_intake_paused" || problem.Code == "run_recovery_in_progress")
+		if status >= 500 && !refused {
 			return c.transportError(req, failure)
 		}
 		return failure
@@ -73,6 +77,63 @@ func (c call) response(req *http.Request, res *http.Response, out io.Writer) err
 	return err
 }
 
+// Check the protocol envelopes before encoding/json can merge two receipts.
+// Tool parameters, business values and other payloads have their own schemas.
+// Skip them intact, including their case-sensitive keys and large integers.
+func decodeReceipt(raw []byte, dst any) bool {
+	if !utf8.Valid(raw) {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	return uniqueReceiptFields(dec) && json.Unmarshal(raw, dst) == nil
+}
+
+func uniqueReceiptFields(dec *json.Decoder) bool {
+	token, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	if token == nil {
+		return true // Optional nested reference. The typed checks enforce required values.
+	}
+	if token != json.Delim('{') && token != json.Delim('[') {
+		return false
+	}
+	seen := make(map[string]bool)
+	var skip json.RawMessage
+	for dec.More() {
+		if token == json.Delim('[') {
+			if !uniqueReceiptFields(dec) {
+				return false
+			}
+			continue
+		}
+		k, err := dec.Token()
+		key, ok := k.(string)
+		if err != nil || !ok || len(key) != utf8.RuneCountInString(key) {
+			return false
+		}
+		key = strings.ToLower(key)
+		if seen[key] {
+			return false
+		}
+		seen[key] = true
+		switch key {
+		case "left", "right", "configuration", "ref", "from", "metadata", "result", "events":
+			if !uniqueReceiptFields(dec) {
+				return false
+			}
+		default:
+			if dec.Decode(&skip) != nil {
+				return false
+			}
+		}
+	}
+	_, err = dec.Token()
+	return err == nil
+}
+
 type scenarioIdentity struct{ ID, Version string }
 
 type scenarioWrite struct {
@@ -95,7 +156,7 @@ func (c call) validResponse(req *http.Request, status int, raw []byte) bool {
 	switch c.name {
 	case "scenario", "create", "revise", "copy":
 		var saved scenarioReceipt
-		if json.Unmarshal(raw, &saved) != nil {
+		if !decodeReceipt(raw, &saved) {
 			return false
 		}
 		ref := saved.Configuration.Ref
@@ -120,7 +181,7 @@ func (c call) validResponse(req *http.Request, status int, raw []byte) bool {
 			((c.name == "scenario" && status == 200) || (c.name != "scenario" && status == 201))
 	case "compare":
 		var pair struct{ Left, Right scenarioReceipt }
-		if status != 200 || json.Unmarshal(raw, &pair) != nil {
+		if status != 200 || !decodeReceipt(raw, &pair) {
 			return false
 		}
 		q := req.URL.Query()
@@ -128,14 +189,14 @@ func (c call) validResponse(req *http.Request, status int, raw []byte) bool {
 		return left.ID == q.Get("left_id") && left.Version == q.Get("left_version") && right.ID == q.Get("right_id") && right.Version == q.Get("right_version")
 	case "capability":
 		var capability struct{ Metadata struct{ ID, Version string } }
-		return status == 200 && json.Unmarshal(raw, &capability) == nil && capability.Metadata.ID == c.id && capability.Metadata.Version == c.version
+		return status == 200 && decodeReceipt(raw, &capability) && capability.Metadata.ID == c.id && capability.Metadata.Version == c.version
 	case "evaluations":
 		var items []struct {
 			Run   string `json:"run_id"`
 			ID    string `json:"evaluation_id"`
 			State string
 		}
-		if status != 200 || json.Unmarshal(raw, &items) != nil || items == nil {
+		if status != 200 || !decodeReceipt(raw, &items) || items == nil {
 			return false
 		}
 		for _, item := range items {
@@ -149,7 +210,7 @@ func (c call) validResponse(req *http.Request, status int, raw []byte) bool {
 			Run string `json:"run_id"`
 			ID  string `json:"evidence_id"`
 		}
-		return status == 200 && json.Unmarshal(raw, &evidence) == nil && evidence.Run == c.id && evidence.ID == c.evidenceID
+		return status == 200 && decodeReceipt(raw, &evidence) && evidence.Run == c.id && evidence.ID == c.evidenceID
 	case "preview", "plan":
 		plan, ok := decodeFrozenPlan(raw)
 		return ok &&
@@ -159,7 +220,7 @@ func (c call) validResponse(req *http.Request, status int, raw []byte) bool {
 	case "upload":
 		var sample struct{ Ref struct{ ID, Version string } }
 		requested := req.URL.Query().Get("file_id")
-		if status != 201 || json.Unmarshal(raw, &sample) != nil || !segment.MatchString(sample.Ref.ID) || (requested != "" && sample.Ref.ID != requested) {
+		if status != 201 || !decodeReceipt(raw, &sample) || !segment.MatchString(sample.Ref.ID) || (requested != "" && sample.Ref.ID != requested) {
 			return false
 		}
 		version, err := strconv.ParseInt(sample.Ref.Version, 10, 64)
@@ -169,29 +230,39 @@ func (c call) validResponse(req *http.Request, status int, raw []byte) bool {
 			ID      string `json:"retrospective_id"`
 			Version string
 		}
-		return json.Unmarshal(raw, &review) == nil && review.ID != "" && review.Version != "" &&
+		return decodeReceipt(raw, &review) && review.ID != "" && review.Version != "" &&
 			((c.name == "review-save" && status == 201) || (c.name == "review" && status == 200 && review.ID == c.id && review.Version == req.URL.Query().Get("version")))
 	default:
 		return status == http.StatusOK && json.Valid(raw)
 	}
 }
 
+func terminalStatus(status string) bool {
+	return status == "completed" || status == "failed" || status == "cancelled"
+}
+
 func (c call) validRunResponse(req *http.Request, status int, raw []byte) bool {
 	var v struct {
-		Run                    string `json:"run_id"`
-		Plan                   string `json:"plan_id"`
-		Request                string `json:"request_id"`
-		Review                 string `json:"reconcile_id"`
-		Operation              string `json:"operation_id"`
-		Report                 string `json:"report_id"`
-		Evaluation             string `json:"evaluation_id"`
-		Stream                 string `json:"event_stream_version"`
+		Run              string `json:"run_id"`
+		Plan             string `json:"plan_id"`
+		Request          string `json:"request_id"`
+		Review           string `json:"reconcile_id"`
+		Operation        string `json:"operation_id"`
+		Report           string `json:"report_id"`
+		Evaluation       string `json:"evaluation_id"`
+		Stream           string `json:"event_stream_version"`
+		StopRequested    *bool  `json:"stop_requested"`
+		OpenRecoveryCase *bool  `json:"open_recovery_case"`
+		StopIntent       string `json:"stop_intent_id"`
+		Result           struct {
+			RunStatus string `json:"run_status"`
+		} `json:"result"`
 		Events                 []struct{ Seq int64 }
 		Next                   *int64 `json:"next_after_seq"`
 		More                   *bool  `json:"has_more"`
 		Status, State, Version string
 	}
-	if json.Unmarshal(raw, &v) != nil {
+	if !decodeReceipt(raw, &v) {
 		return false
 	}
 	if c.name == "events" {
@@ -221,7 +292,7 @@ func (c call) validRunResponse(req *http.Request, status int, raw []byte) bool {
 	if !segment.MatchString(v.Run) || (c.id != "" && v.Run != c.id) {
 		return false
 	}
-	terminal := v.Status == "completed" || v.Status == "failed" || v.Status == "cancelled"
+	terminal := terminalStatus(v.Status)
 	active := v.Status == "accepted" || v.Status == "running" || v.Status == "needs_review"
 	switch c.name {
 	case "submit":
@@ -229,13 +300,22 @@ func (c call) validRunResponse(req *http.Request, status int, raw []byte) bool {
 	case "run":
 		return status == 200 && (active || terminal) && v.Plan != "" && hexDigest.MatchString(v.Stream)
 	case "cancel":
-		return v.Request != "" && ((status == 200 && terminal) || (status == 202 && active))
+		// A recorded request may have no effect. A retry can refer to a
+		// different request's original stop intent, even after termination.
+		if !segment.MatchString(v.Request) || v.StopRequested == nil || v.OpenRecoveryCase == nil {
+			return false
+		}
+		if *v.StopRequested != (v.StopIntent != "") || v.StopIntent != "" && !segment.MatchString(v.StopIntent) {
+			return false
+		}
+		return status == http.StatusOK && terminal || status == http.StatusAccepted && active
 	case "report":
 		version := req.URL.Query().Get("version")
 		if version == "" {
 			version = "v1"
 		}
-		return status == 200 && v.Report == c.id+"-report" && v.Version == version
+		return status == http.StatusOK && v.Report == c.id+"-report" && v.Version == version &&
+			v.State == "completed" && hexDigest.MatchString(v.Stream) && terminalStatus(v.Result.RunStatus)
 	case "reevaluate":
 		return v.Evaluation != "" && v.State != "" && (status == 200 || status == 202)
 	case "reconcile", "reconciliation":

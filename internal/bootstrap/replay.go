@@ -70,7 +70,7 @@ func (d recordingDeployment) checkReplaySample(ctx context.Context, execution pl
 		return nil
 	}
 	for _, producer := range execution.Steps {
-		if producer.ID == sample.Step && producer.Capability == (contract.Ref{ID: capability.HTTPRecordID, Version: "v1"}) && sample.Output == "capture" {
+		if producer.ID == sample.Step && recordingContract(d.directory, producer.Capability) && sample.Output == "capture" {
 			return nil
 		}
 	}

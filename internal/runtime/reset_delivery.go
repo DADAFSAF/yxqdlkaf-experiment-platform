@@ -14,9 +14,11 @@ import (
 // ResetHandoff routes the independent cleanup operation, never an ordinary
 // scenario step. An accepted reset still requires later result reconciliation.
 type ResetHandoff struct {
-	Runs      persistence.Runs
-	Inspector func(planner.Snapshot, string, contract.ControlCall) (ExecutionRouter, error)
-	Router    func(planner.Snapshot, string, contract.OperationIntent, persistence.ResetLedger) (ExecutionRouter, error)
+	// ObserveTarget is a read-only attestation, never a substitute receipt.
+	ObserveTarget func(context.Context, planner.Snapshot, contract.OperationIntent, contract.ResetClearance) (contract.ResetClearance, error)
+	Runs          persistence.Runs
+	Inspector     func(planner.Snapshot, string, contract.ControlCall) (ExecutionRouter, error)
+	Router        func(planner.Snapshot, string, contract.OperationIntent, persistence.ResetLedger) (ExecutionRouter, error)
 }
 
 func (h *ResetHandoff) send(ctx context.Context, s *ResetStage, b persistence.ResetPreparation, plan planner.Snapshot) error {
@@ -74,6 +76,17 @@ func (h *ResetHandoff) launch(ctx context.Context, s *ResetStage, b persistence.
 		save, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer stop()
 		out, err = d.RetryReceipt(save, out)
+	}
+	if out.Stored && action == "check_mount" && out.Fact.Delivery == contract.DispatchUnknown && out.Fact.StartHandle == "" && h.ObserveTarget != nil {
+		proof, observeErr := h.ObserveTarget(ctx, plan, op, b.Clearance)
+		if observeErr == nil {
+			if proof.PlanDigest != plan.Digest || proof.BindingSHA256 != b.Clearance.BindingSHA256 || proof.Proof == b.Clearance.Proof {
+				observeErr = persistence.ErrReceiptConflict
+			} else {
+				observeErr = ledger.ObserveUnconfirmedMount(ctx, out.Fact, proof)
+			}
+		}
+		return zero, errors.Join(persistence.ErrResetPending, err, observeErr)
 	}
 	if !out.Stored || out.Fact.Delivery != contract.Dispatched || out.Fact.StartHandle == "" {
 		return zero, errors.Join(persistence.ErrResetPending, err)

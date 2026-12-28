@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/persistence"
 )
 
@@ -161,7 +162,21 @@ func publicLoadWindow(event persistence.RunEvent) *loadWindowView {
 	return &w
 }
 
+type counterView struct {
+	Source  string    `json:"source_id"`
+	Version string    `json:"source_version"`
+	Start   time.Time `json:"window_start"`
+	End     time.Time `json:"window_end"`
+	Count   int64     `json:"request_count"`
+}
+
 type eventView struct {
+	Timing             contract.LaunchTiming   `json:"launch_timing,omitzero"`
+	CleanupDeadline    time.Time               `json:"cleanup_deadline,omitzero"`
+	Software           *contract.ToolRelease   `json:"software,omitempty"`
+	Tool               contract.Ref            `json:"tool,omitzero"`
+	Missing            *contract.CounterWindow `json:"missing_window,omitempty"`
+	Independent        *counterView            `json:"independent,omitempty"`
 	LoadWindow         *loadWindowView         `json:"load_window,omitempty"`
 	LoadObservationSeq int64                   `json:"load_observation_seq,omitempty"`
 	Prerequisites      []persistence.StepBasis `json:"prerequisites,omitempty"`
@@ -178,6 +193,7 @@ type eventView struct {
 	Action             string                  `json:"action,omitempty"`
 	Delivery           string                  `json:"delivery,omitempty"`
 	ErrorCode          string                  `json:"error_code,omitempty"`
+	WaitFailure        string                  `json:"wait_failure,omitempty"`
 	MiddlewareEvidence string                  `json:"middleware_evidence,omitempty"`
 	RemoteStatus       string                  `json:"remote_status,omitempty"`
 	RemoteExited       *bool                   `json:"remote_exited,omitempty"`
@@ -185,11 +201,47 @@ type eventView struct {
 	CleanupPending     bool                    `json:"cleanup_pending,omitempty"`
 }
 
+// A local wait decision and the outcome of the control request are distinct.
+// Expose only known task causes, never the request body or original handle.
+func publicTaskWait(call contract.ExecutionCall) string {
+	if call.Executor.ID == "task-http" && (call.Action == contract.ActionInspect || call.Action == contract.ActionStop) {
+		switch call.WaitFailure {
+		case "task_wait_timeout", "run_cancelled", "dependency_lost", "storage_outage", "recovery_interrupted":
+			return call.WaitFailure
+		}
+	}
+	return ""
+}
+
 func publicEvent(event persistence.RunEvent) eventView {
 	view := eventView{Seq: event.Seq, StepKey: event.StepKey, AttemptID: event.AttemptID, Kind: event.Kind,
 		OccurredAt: event.OccurredAt, ObservedAt: event.ObservedAt, InternalRequestID: event.InternalRequestID, ResultID: event.ResultID}
 	switch event.Kind {
-	case "load_observation":
+	case "collect_requested", "collect_dispatched":
+		view.Action = "collect"
+	case "collect_result":
+		view.Action = "collect"
+		view.ErrorCode = "observation_unavailable"
+		var r contract.CollectReceipt
+		if json.Unmarshal(event.Payload, &r) != nil || r.ID == "" || r.Request == "" || r.ID != event.ResultID || r.Request != event.InternalRequestID {
+			break
+		}
+		if m := r.Missing; r.Gap != "" && m != nil && m.Source != "" && m.Version != "" && m.End.After(m.Start) {
+			view.Missing = m
+		}
+		switch r.Gap {
+		case "observation_interrupted":
+			view.ErrorCode = r.Gap
+		case "observation_identity_mismatch", "observation_timeout_or_cancelled":
+			view.ErrorCode = r.Gap
+		case "":
+			o := r.Observation
+			if r.Read && o != nil && o.Step == event.StepKey && o.Attempt == event.AttemptID && o.Source != "" && o.Version != "" && o.End.After(o.Start) && o.Count != nil && *o.Count >= 0 && *o.Count <= 1<<53-1 {
+				view.Independent = &counterView{o.Source, o.Version, o.Start, o.End, *o.Count}
+				view.ErrorCode = ""
+			}
+		}
+	case "load_observation", "load_observation_late":
 		view.LoadWindow = publicLoadWindow(event)
 	case "step_schedulable", "step_finished", "step_ready":
 		var body struct {
@@ -214,19 +266,25 @@ func publicEvent(event persistence.RunEvent) eventView {
 	}
 	if event.Kind == "execution_call_recorded" {
 		var body struct {
-			Call struct {
-				Action string `json:"action"`
-			} `json:"call"`
+			Call contract.ExecutionCall `json:"call"`
 		}
 		if json.Unmarshal(event.Payload, &body) == nil {
-			view.Action = body.Call.Action
+			view.Action = string(body.Call.Action)
+			view.CleanupDeadline = body.Call.CleanupDeadline
+			view.WaitFailure = publicTaskWait(body.Call)
+			if body.Call.Tool.Valid() {
+				view.Tool = body.Call.Tool
+			}
 		}
 	}
 	if event.Kind == "execution_receipt_recorded" {
 		var body struct {
 			Fact struct {
-				Delivery  string `json:"delivery"`
-				ErrorCode string `json:"error_code"`
+				Timing    contract.LaunchTiming  `json:"launch_timing"`
+				Software  contract.ToolRelease   `json:"software"`
+				Call      contract.ExecutionCall `json:"call"`
+				Delivery  string                 `json:"delivery"`
+				ErrorCode string                 `json:"error_code"`
 				Snapshot  struct {
 					MiddlewareEvidence string
 					RemoteStatus       string
@@ -237,7 +295,18 @@ func publicEvent(event persistence.RunEvent) eventView {
 			} `json:"fact"`
 		}
 		if json.Unmarshal(event.Payload, &body) == nil {
+			view.CleanupDeadline = body.Fact.Call.CleanupDeadline
+			if body.Fact.Call.Action == contract.ActionStart {
+				view.Timing = body.Fact.Timing
+			}
+			if body.Fact.Call.Tool.Valid() {
+				view.Tool = body.Fact.Call.Tool
+				if body.Fact.Call.Action == contract.ActionStart {
+					view.Software = &body.Fact.Software
+				}
+			}
 			view.Delivery, view.ErrorCode = body.Fact.Delivery, body.Fact.ErrorCode
+			view.WaitFailure = publicTaskWait(body.Fact.Call)
 			view.RemoteStatus = body.Fact.Snapshot.RemoteStatus
 			view.CleanupPending = body.Fact.Snapshot.CleanupPending
 			if view.RemoteStatus != "" {

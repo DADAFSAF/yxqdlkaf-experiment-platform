@@ -91,17 +91,25 @@ func (s ConsoleHistory) DeleteReview(ctx context.Context, id, version string) er
 	if err = lockReview(ctx, tx, id); err != nil {
 		return err
 	}
-	var head string
-	err = tx.QueryRowContext(ctx, `SELECT version FROM retrospectives WHERE retrospective_id=$1 ORDER BY substring(version from 2)::bigint DESC LIMIT 1`, id).Scan(&head)
-	if err != nil {
+	if err = checkReviewBase(ctx, tx, id, version); err != nil {
 		return err
-	}
-	if head != version {
-		return retrospective.ErrConflict
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE retrospectives SET source_ref=source_ref || jsonb_build_object('deleted_at', statement_timestamp()) WHERE retrospective_id=$1`, id)
 	if err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// Call after lockReview so concurrent writers cannot advance the head.
+func checkReviewBase(ctx context.Context, tx *sql.Tx, id, version string) error {
+	var head string
+	err := tx.QueryRowContext(ctx, `SELECT version FROM retrospectives WHERE retrospective_id=$1 ORDER BY substring(version from 2)::bigint DESC LIMIT 1`, id).Scan(&head)
+	if err != nil {
+		return err
+	}
+	if head != version {
+		return &retrospective.VersionConflict{Current: head}
+	}
+	return nil
 }

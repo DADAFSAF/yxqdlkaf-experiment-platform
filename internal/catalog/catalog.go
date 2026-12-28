@@ -26,8 +26,10 @@ type Registry struct {
 
 // Catalog is the validated, immutable view of a set of declarations.
 type Catalog struct {
-	capabilities map[contract.Ref]declaration[contract.Capability]
-	providers    map[contract.Ref]declaration[contract.Provider]
+	byImplementation map[string][]contract.Ref
+	byCapability     map[contract.Ref][]contract.Ref
+	capabilities     map[contract.Ref]declaration[contract.Capability]
+	providers        map[contract.Ref]declaration[contract.Provider]
 }
 
 type declaration[T any] struct {
@@ -46,10 +48,19 @@ func Load(source fs.FS, registry Registry) (*Catalog, error) {
 		return nil, err
 	}
 	catalog := &Catalog{
+		byImplementation: make(map[string][]contract.Ref), byCapability: make(map[contract.Ref][]contract.Ref),
 		capabilities: make(map[contract.Ref]declaration[contract.Capability]),
 		providers:    make(map[contract.Ref]declaration[contract.Provider]),
 	}
+	recommended := map[string]string{}
 	for _, entry := range capabilityFiles {
+		if entry.value.Metadata.Recommended {
+			id := entry.value.Metadata.ID
+			if prior, ok := recommended[id]; ok {
+				return nil, fmt.Errorf("%s: metadata.recommended: duplicate recommendation for %s (also in %s)", entry.path, id, prior)
+			}
+			recommended[id] = entry.path
+		}
 		if err := validateCapability(entry, registry); err != nil {
 			return nil, err
 		}
@@ -68,6 +79,18 @@ func Load(source fs.FS, registry Registry) (*Catalog, error) {
 	}
 	if err := catalog.validateBindings(capabilityFiles, providerFiles); err != nil {
 		return nil, err
+	}
+	for _, e := range providerFiles {
+		p := e.value
+		catalog.byImplementation[p.Spec.Implementation] = append(catalog.byImplementation[p.Spec.Implementation], p.Metadata)
+		seen := map[contract.Ref]bool{}
+		for _, s := range p.Spec.Supports {
+			ref := contract.Ref{ID: s.Capability, Version: s.Version}
+			if !seen[ref] {
+				catalog.byCapability[ref] = append(catalog.byCapability[ref], p.Metadata)
+				seen[ref] = true
+			}
+		}
 	}
 	return catalog, nil
 }
@@ -196,24 +219,50 @@ func copyCapability(value contract.Capability) contract.Capability {
 			maximum := *param.Maximum
 			param.Maximum = &maximum
 		}
-		if items, ok := param.Default.([]any); ok {
-			param.Default = slices.Clone(items)
-		}
+		param.Default = copyDefault(param.Default)
 		value.Spec.Parameters[name] = param
 	}
 	return value
 }
 
+// Defaults may contain nested mutable YAML collections inside objects.
+// Preserve scalar types (including large integers) without a JSON round trip.
+func copyDefault(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for key, item := range v {
+			out[key] = copyDefault(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = copyDefault(item)
+		}
+		return out
+	default:
+		return value
+	}
+}
+
 // ProvidersFor returns detached tool declarations for an exact capability version,
 // in ID and version order. Disabled declarations remain visible for diagnosis.
 func (c *Catalog) ProvidersFor(ref contract.Ref) []contract.Provider {
-	wanted := contract.CapabilitySupport{Capability: ref.ID, Version: ref.Version}
+	return c.providerCopies(c.byCapability[ref])
+}
+
+// ProvidersImplementing returns detached declarations, including those kept
+// for control of an existing operation after new starts are disabled.
+func (c *Catalog) ProvidersImplementing(implementation string) []contract.Provider {
+	return c.providerCopies(c.byImplementation[implementation])
+}
+
+func (c *Catalog) providerCopies(keys []contract.Ref) []contract.Provider {
 	var providers []contract.Provider
-	for key, entry := range c.providers {
-		if slices.Contains(entry.value.Spec.Supports, wanted) {
-			provider, _ := c.Provider(key)
-			providers = append(providers, provider)
-		}
+	for _, key := range keys {
+		p, _ := c.Provider(key)
+		providers = append(providers, p)
 	}
 	slices.SortFunc(providers, func(a, b contract.Provider) int {
 		if order := strings.Compare(a.Metadata.ID, b.Metadata.ID); order != 0 {

@@ -85,7 +85,7 @@ func (e Evaluations) Reassess(ctx context.Context, run, key string, request eval
 		return empty, err
 	}
 	var ids []string
-	if err := json.Unmarshal(refs, &ids); err != nil || ids == nil || !matchesEvidenceList(ids, published.Evidence) {
+	if err := json.Unmarshal(refs, &ids); err != nil || ids == nil || !matchesFrozenEvidence(raw, ids, published) {
 		return empty, errPublication
 	}
 	var input evaluation.Result
@@ -96,7 +96,9 @@ func (e Evaluations) Reassess(ctx context.Context, run, key string, request eval
 		return empty, err
 	}
 	input.ThroughSeq = seq
-	if err = pinEvidence(ctx, tx, run, refs, &input); err != nil {
+	// Rebuild availability for this acceptance, without appending to the initial snapshot.
+	input.Pinned = nil
+	if err = pinEvidence(ctx, tx, run, refs, published.Evidence, &input); err != nil {
 		return empty, err
 	}
 	if err = includeLateRecords(ctx, tx, run, &input); err != nil {
@@ -129,14 +131,14 @@ func (e Evaluations) Reassess(ctx context.Context, run, key string, request eval
 	return EvaluationView{ID: id, RunID: run, Rule: request.Rule, State: "pending"}, nil
 }
 
-func pinEvidence(ctx context.Context, tx *sql.Tx, run string, refs []byte, input *evaluation.Result) error {
-	rows, err := tx.QueryContext(ctx, `SELECT x.id,COALESCE(v.step_key,''),COALESCE(a.file_id,''),COALESCE(a.version::text,''),
+func pinEvidence(ctx context.Context, tx *sql.Tx, run string, refs []byte, original []evaluation.EvidenceResult, input *evaluation.Result) error {
+	rows, err := tx.QueryContext(ctx, `SELECT x.id,a.artifact_id IS NULL,
     COALESCE(a.availability,'missing'),COALESCE(a.retained,false),a.expires_at,owner.finished_at,owner.artifact_retention_ms,statement_timestamp()
     FROM jsonb_array_elements_text($2::jsonb) WITH ORDINALITY x(id,ord)
     LEFT JOIN evidence v ON v.run_id=$1 AND v.evidence_id=x.id
     JOIN evaluations first_eval ON first_eval.run_id=$1 AND first_eval.initial
     JOIN reports r ON r.run_id=first_eval.run_id AND r.evaluation_id=first_eval.evaluation_id AND r.version='v1'
-    LEFT JOIN artifacts a ON a.artifact_id=v.artifact_id AND `+producedEvidenceSQL+` AND `+reportFileSQL+`
+    LEFT JOIN artifacts a ON a.artifact_id=v.artifact_id AND `+boundEvidenceSQL+` AND `+reportFileSQL+`
     LEFT JOIN runs owner ON owner.run_id=a.producer_run
     ORDER BY x.ord`, run, string(refs))
 	if err != nil {
@@ -144,14 +146,22 @@ func pinEvidence(ctx context.Context, tx *sql.Tx, run string, refs []byte, input
 	}
 	defer rows.Close()
 	for rows.Next() {
+		var id string
 		var item evaluation.EvidenceResult
 		var indexed IndexedArtifact
 		var expiry, finished sql.NullTime
 		var retention sql.NullInt64
 		var now time.Time
-		if err := rows.Scan(&item.ID, &item.StepKey, &item.File.ID, &item.File.Version, &indexed.Availability, &indexed.Retained, &expiry, &finished, &retention, &now); err != nil {
+		if err := rows.Scan(&id, &item.BindingMissing, &indexed.Availability, &indexed.Retained, &expiry, &finished, &retention, &now); err != nil {
 			return err
 		}
+		// Keep the published identity even if the current association is gone
+		// or points at a different step or version.
+		i := len(input.Pinned)
+		if i >= len(original) || original[i].ID != id {
+			return errPublication
+		}
+		item.Evidence = original[i].Evidence
 		if err := indexed.resolveAvailability(now, expiry, finished, retention); err != nil {
 			return err
 		}
@@ -161,7 +171,13 @@ func pinEvidence(ctx context.Context, tx *sql.Tx, run string, refs []byte, input
 		}
 		input.Pinned = append(input.Pinned, item)
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(input.Pinned) != len(original) {
+		return errPublication
+	}
+	return nil
 }
 
 // A later confirmed inspection may fill a gap for the exact original attempt.
@@ -174,7 +190,7 @@ func includeLateRecords(ctx context.Context, tx *sql.Tx, run string, input *eval
 		}
 		// Legacy summaries can still be read, but cannot identify a new
 		// observation without the frozen attempt and task.
-		if task.AttemptID == "" || task.TaskID == "" {
+		if task.AttemptID == "" || task.RemoteID() == "" {
 			continue
 		}
 		var raw []byte
@@ -186,18 +202,16 @@ func includeLateRecords(ctx context.Context, tx *sql.Tx, run string, input *eval
         JOIN run_events c ON c.run_id=e.run_id AND c.step_key=e.step_key AND c.attempt_id=e.attempt_id
           AND c.kind='execution_call_recorded' AND c.internal_request_id=e.internal_request_id AND c.seq<e.seq
         WHERE e.run_id=$1 AND e.step_key=$2 AND e.seq<=$3 AND e.seq>f.seq AND f.kind='step_finished'
-        AND e.attempt_id=$6 AND a.operation_type='start'
-        AND c.payload->'call' = e.payload#>'{fact,call}'
+        AND e.attempt_id=$6 AND a.operation_type='start'`+validTaskStartSQL+`
+        AND c.payload#>'{call,recovery_id}' IS NULL AND c.payload->'call' = e.payload#>'{fact,call}'
         AND c.payload->'call' @> jsonb_build_object('run_id',a.run_id,'step_key',a.step_key,'attempt_id',a.attempt_id,
           'operation_id',a.operation_id,'provider',a.provider_ref,'executor',a.executor_ref,
           'binding_digest',a.binding_digest,'request_id',e.internal_request_id)
-        AND e.payload#>>'{fact,result_id}'=e.result_id AND e.payload#>>'{fact,delivery}'='dispatched'
-        AND e.payload#>'{fact,error_code}' IS NULL
-        AND e.kind='execution_receipt_recorded' AND e.payload #>> '{fact,call,action}'='inspect'
-        AND e.payload #>> '{fact,call,handle}'=$4 AND (a.external_handle #>> '{}')=$4
-        AND e.payload #>> '{fact,snapshot,Reclaimed}'='true' AND e.payload #>> '{fact,snapshot,RemoteStatus}'=$5
+        AND e.payload#>>'{fact,result_id}'=e.result_id AND `+taskReleaseSQL+`
+        AND e.payload #>> '{fact,call,handle}'=$4 AND (`+originalControlHandle+`)=$4
+        AND e.payload #>> '{fact,snapshot,RemoteStatus}'=$5
         AND e.payload #>> '{fact,snapshot,RemoteFacts,records,status}' IN ('available','invalid_format')
-        ORDER BY e.seq DESC LIMIT 1`, run, task.Step, input.ThroughSeq, task.TaskID, task.Status, task.AttemptID).Scan(&raw, &digest, &observed, &callDigest)
+        ORDER BY e.seq DESC LIMIT 1`, run, task.Step, input.ThroughSeq, task.RemoteID(), task.Status, task.AttemptID).Scan(&raw, &digest, &observed, &callDigest)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}

@@ -14,6 +14,7 @@ import (
 // PreviewSettings maps deployment-owned project targets and a released tool
 // contract to a local execution position.
 type PreviewSettings struct {
+	HTTPTasks           []HTTPTask          `json:"http_tasks,omitempty"`
 	MiddlewareExecution bool                `json:"middleware_execution,omitempty"`
 	Middleware          []MiddlewareRoute   `json:"middleware_routes,omitempty"`
 	Comparison          *ComparisonSettings `json:"comparison,omitempty"`

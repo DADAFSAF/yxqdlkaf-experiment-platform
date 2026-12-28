@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/artifact"
@@ -18,6 +19,7 @@ const (
 	LoadRule = "http-load-v1"
 	// RecordingRule identifies the frozen evaluation contract for HTTP recording.
 	RecordingRule = "http-recording-v1"
+	HTTPTaskRule  = "http-task-v1"
 	// TrafficRule compares recorded and observed HTTP statuses from replay.
 	TrafficRule = "http-traffic-v1"
 	// HarnessRule reports verified state from the original registered task.
@@ -57,6 +59,24 @@ type Dimension struct {
 type EvidenceResult struct {
 	Evidence
 	Status string `json:"status"`
+	// The original reference remains visible, but was not bound to this evaluation.
+	BindingMissing bool `json:"binding_missing,omitempty"`
+}
+
+// ValidSnapshot checks admission state. Only a worker that has opened the
+// original file can produce a verified result.
+func (e EvidenceResult) ValidSnapshot() bool {
+	if e.ID == "" || e.BindingMissing && e.Status != "missing" {
+		return false
+	}
+	switch e.Status {
+	case "missing":
+		return true
+	case "available", "expired", "cleanup_pending", "excluded_from_backup", "corrupt", "unavailable":
+		return e.File.Valid()
+	default:
+		return false
+	}
 }
 
 // ReplayCounts summarizes the disposition of entries in a replay result.
@@ -68,25 +88,36 @@ type ReplayCounts struct {
 	NotSent      int `json:"not_sent"`
 }
 
-// RemoteObservation describes a terminal read of the original Harness task.
+// RemoteObservation describes a terminal read of the original remote task.
 type RemoteObservation struct {
 	AttemptID      string                `json:"attempt_id,omitempty"`
 	LocalStatus    string                `json:"local_status,omitempty"`
 	LocalErrorCode string                `json:"local_error_code,omitempty"`
 	Step           string                `json:"step_key"`
-	TaskID         string                `json:"harness_run_id"`
+	TaskID         string                `json:"harness_run_id,omitempty"`
+	OperationID    string                `json:"task_id,omitempty"`
 	Status         string                `json:"status"`
 	Facts          *contract.RemoteFacts `json:"facts,omitempty"`
 }
 
 // ModelUsage separates verified calls from reservations lacking final counts.
 type ModelUsage struct {
-	Limit           int64 `json:"limit"`
-	Confirmed       int64 `json:"confirmed_calls"`
-	Held            int64 `json:"held_calls"`
-	MeasuredTasks   int   `json:"measured_tasks"`
-	UnmeasuredTasks int   `json:"unmeasured_tasks"`
-	Skipped         int   `json:"skipped_for_budget"`
+	Limit           int64           `json:"limit"`
+	Confirmed       int64           `json:"confirmed_calls"`
+	Held            int64           `json:"held_calls"`
+	MeasuredTasks   int             `json:"measured_tasks"`
+	UnmeasuredTasks int             `json:"unmeasured_tasks"`
+	Skipped         int             `json:"skipped_for_budget"`
+	TestedTasks     *ModelCallUsage `json:"tested_tasks,omitempty"`
+	ScoringTasks    *ModelCallUsage `json:"scoring_tasks,omitempty"`
+}
+
+// ModelCallUsage reports the known and retained calls for one task role.
+type ModelCallUsage struct {
+	Confirmed  int64 `json:"confirmed_calls"`
+	Held       int64 `json:"held_calls"`
+	Measured   int   `json:"measured_tasks"`
+	Unmeasured int   `json:"unmeasured_tasks"`
 }
 
 // Result is the pinned report body computed under one saved rule.
@@ -138,19 +169,18 @@ type Worker struct {
 	Repository Repository
 	Artifacts  EvidenceReader
 	OnError    func(error)
+	active     sync.Map // evaluation IDs claimed by the current process worker
 }
 
 // Run reconciles pending evaluations on startup and on a bounded polling interval.
-func (w Worker) Run(ctx context.Context) {
+func (w *Worker) Run(ctx context.Context) {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		slice, cancel := context.WithTimeout(ctx, 10*time.Second)
-		err := w.Sweep(slice)
-		cancel()
+		err := w.Sweep(ctx)
 		if err != nil && ctx.Err() == nil && w.OnError != nil {
 			w.OnError(err)
 		}
@@ -163,43 +193,66 @@ func (w Worker) Run(ctx context.Context) {
 }
 
 // Sweep processes a bounded set of committed evaluations.
-func (w Worker) Sweep(ctx context.Context) error {
+func (w *Worker) Sweep(ctx context.Context) error {
 	if w.Repository == nil || w.Artifacts == nil {
 		return errors.New("evaluation worker requires storage and artifact reader")
 	}
-	ids, err := w.Repository.PendingEvaluations(ctx, 10)
+	lookup, closeLookup := context.WithTimeout(ctx, 10*time.Second)
+	ids, err := w.Repository.PendingEvaluations(lookup, 10)
+	closeLookup()
 	if err != nil {
 		return err
 	}
 	var failures []error
 	for _, id := range ids {
-		if ctx.Err() != nil {
+		if err := ctx.Err(); err != nil {
+			failures = append(failures, err)
 			break
 		}
-		if err := w.process(ctx, id); err != nil {
+		job, closeJob := context.WithTimeout(ctx, 10*time.Second)
+		err := w.process(job, id)
+		closeJob()
+		if err != nil {
 			failures = append(failures, err)
 		}
 	}
 	return errors.Join(failures...)
 }
 
-func (w Worker) process(ctx context.Context, id string) error {
+func (w *Worker) process(ctx context.Context, id string) error {
+	if _, busy := w.active.LoadOrStore(id, struct{}{}); busy {
+		return nil
+	}
+	defer w.active.Delete(id)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	job, eligible, err := w.Repository.Begin(ctx, id, MaxAttempts)
 	if err != nil || !eligible {
 		return err
 	}
 	result, err := w.compute(ctx, job)
 	if err != nil {
-		updateErr := w.Repository.RecordFailure(ctx, id, "evaluation_input_unavailable", MaxAttempts)
-		return errors.Join(err, updateErr)
+		return w.recordAttemptFailure(ctx, id, "evaluation_input_unavailable", err)
 	}
-	// Publishing may have committed even if the result was lost. The next
-	// sweep reads committed state before attempting computation again.
-	return w.Repository.Publish(ctx, job, result)
+	if err := w.Repository.Publish(ctx, job, result); err != nil {
+		// The write may have committed. RecordFailure only updates a
+		// still-running evaluation and cannot overwrite its report.
+		return w.recordAttemptFailure(ctx, id, "evaluation_publication_failed", err)
+	}
+	return nil
 }
 
-func (w Worker) compute(ctx context.Context, job Job) (Result, error) {
-	if job.Rule != MinimumFlowsRule && job.Rule != RequiredRecordsRule && job.Rule != RecordingRule && job.Rule != LoadRule && job.Rule != TrafficRule && job.Rule != HarnessRule && job.Rule != ComparisonRule && job.Rule != GenerationRule {
+func (w *Worker) recordAttemptFailure(ctx context.Context, id, code string, err error) error {
+	// A timed-out attempt must not also cancel the bounded failure write.
+	save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	updateErr := w.Repository.RecordFailure(save, id, code, MaxAttempts)
+	return errors.Join(err, updateErr)
+}
+
+func (w *Worker) compute(ctx context.Context, job Job) (Result, error) {
+	if job.Rule != MinimumFlowsRule && job.Rule != RequiredRecordsRule && job.Rule != HTTPTaskRule && job.Rule != RecordingRule && job.Rule != LoadRule && job.Rule != TrafficRule && job.Rule != HarnessRule && job.Rule != ComparisonRule && job.Rule != GenerationRule {
 		return Result{}, errors.New("unknown persisted evaluation rule")
 	}
 	var result Result
@@ -209,14 +262,14 @@ func (w Worker) compute(ctx context.Context, job Job) (Result, error) {
 	if result.RunStatus != "completed" && result.RunStatus != "failed" && result.RunStatus != "cancelled" {
 		return Result{}, errors.New("recording evaluation input lacks terminal run status")
 	}
-	if result.ThroughSeq > 0 && len(result.Pinned) != len(job.EvidenceIDs) {
-		return Result{}, errors.New("incomplete reassessment evidence snapshot")
+	if (result.ThroughSeq > 0 || result.Pinned != nil) && len(result.Pinned) != len(job.EvidenceIDs) {
+		return Result{}, errors.New("incomplete evaluation evidence snapshot")
 	}
 	result.Evidence = make([]EvidenceResult, 0, len(job.EvidenceIDs))
 	for i, id := range job.EvidenceIDs {
 		var evidence Evidence
 		if result.Pinned != nil {
-			if i >= len(result.Pinned) || result.Pinned[i].ID != id {
+			if result.Pinned[i].ID != id || !result.Pinned[i].ValidSnapshot() {
 				return Result{}, errors.New("evaluation evidence snapshot mismatch")
 			}
 			pinned := result.Pinned[i]
@@ -225,11 +278,22 @@ func (w Worker) compute(ctx context.Context, job Job) (Result, error) {
 				continue
 			}
 			evidence = pinned.Evidence
-		} else {
-			var err error
-			evidence, err = w.Repository.FindEvidence(ctx, job.RunID, id)
-			if err != nil {
+		}
+		if result.ThroughSeq == 0 {
+			// For a first report only verify the association; never follow a replacement.
+			indexed, err := w.Repository.FindEvidence(ctx, job.RunID, id)
+			if err != nil && !errors.Is(err, artifact.ErrNotIndexed) {
 				return Result{}, err
+			}
+			if result.Pinned == nil {
+				evidence = indexed
+				if err != nil {
+					evidence = Evidence{ID: id}
+				}
+			}
+			if err != nil || indexed != evidence || evidence.ID != id || !evidence.File.Valid() {
+				result.Evidence = append(result.Evidence, EvidenceResult{Evidence: evidence, Status: "missing"})
+				continue
 			}
 		}
 		reader, err := w.Artifacts.Open(ctx, evidence.File)
@@ -237,12 +301,15 @@ func (w Worker) compute(ctx context.Context, job Job) (Result, error) {
 		switch {
 		case errors.Is(err, artifact.ErrPastRetention):
 			status = "expired"
-		case errors.Is(err, artifact.ErrBodyMissing):
+		case errors.Is(err, artifact.ErrBodyMissing), errors.Is(err, artifact.ErrNotIndexed):
 			status = "missing"
 		case errors.Is(err, artifact.ErrIntegrity):
 			status = "corrupt"
 		case errors.Is(err, artifact.ErrUnavailable):
 			status = "unavailable"
+			if state, ok := artifact.UnavailableState(err); ok {
+				status = string(state)
+			}
 		case err != nil:
 			return Result{}, err
 		default:
@@ -349,10 +416,18 @@ func (w Worker) compute(ctx context.Context, job Job) (Result, error) {
 			evidence.Status, evidence.Reason = "passed", "original_harness_task_state_verified"
 		}
 	}
+	if job.Rule == HTTPTaskRule {
+		cleanupReason = "task_terminal_cleanup_confirmed"
+		effect.Status, effect.Reason = "unverified", "task_result_not_assessed"
+		evidence.Status, evidence.Reason = "unverified", "no_confirmed_task_state"
+		if len(result.Remote) > 0 {
+			evidence.Status, evidence.Reason = "passed", "original_task_state_verified"
+		}
+	}
 	var additional []Dimension
 	if len(result.Assertions) > 0 {
 		verdict, coverage := result.evaluateRecords()
-		if job.Rule == HarnessRule || job.Rule == RequiredRecordsRule {
+		if job.Rule == HTTPTaskRule || job.Rule == HarnessRule || job.Rule == RequiredRecordsRule {
 			effect, evidence = verdict, coverage
 		} else {
 			verdict.Name, coverage.Name = "agent_effect", "agent_evidence"

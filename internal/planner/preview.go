@@ -40,6 +40,7 @@ type StepMaterial struct {
 
 // PreviewResult describes the confirmed plan and its effective values.
 type PreviewResult struct {
+	Eligibility  Eligibility
 	Reset        *ResetView
 	BudgetMS     int64
 	BudgetSource ParameterSource
@@ -53,12 +54,14 @@ type PreviewResult struct {
 // PreviewService prepares and stores a plan under a single preview generation.
 // The candidate resolver and whole-plan check must be side-effect free.
 type PreviewService struct {
+	InitialRule      func([]ExecutionStep) string
 	ResolveReset     func(Execution, scenario.ResetRequest) (*ResetPlan, error)
 	Scenarios        ScenarioReader
 	Catalog          *catalog.Catalog
 	Freezer          Freezer
 	Policies         map[contract.Ref]ParameterPolicy
 	ResolveCandidate func(context.Context, scenario.Step, contract.Provider) (StepMaterial, error)
+	CanExecute       func(Execution) bool
 	CheckExecution   func(context.Context, Execution) error
 }
 
@@ -111,6 +114,9 @@ func (s PreviewService) Preview(ctx context.Context, request PreviewRequest, bud
 			budgetSource = FromOverride
 		}
 		execution := Execution{SchemaVersion: PlanSchemaVersion, ProjectID: resolved.ProjectID, BudgetMS: effectiveBudget, Rules: rules, Steps: steps}
+		if s.InitialRule != nil {
+			execution.EvaluationRule = s.InitialRule(steps)
+		}
 		execution.ModelBudget = request.ModelBudget
 		if execution.ModelBudget == nil {
 			execution.ModelBudget = resolved.ModelBudget
@@ -126,7 +132,7 @@ func (s PreviewService) Preview(ctx context.Context, request PreviewRequest, bud
 		}
 		if request := resolved.Reset; request != nil {
 			if s.ResolveReset == nil {
-				return contract.Ref{}, Execution{}, &RelationshipError{Step: request.Step, Field: "reset", Detail: "no registered reset approval resolver"}
+				return contract.Ref{}, Execution{}, &RelationshipError{Step: request.Step, Field: "reset", Detail: "no independent reset tool and site verifier registered"}
 			}
 			execution.Reset, err = s.ResolveReset(execution, *request)
 			if err != nil {
@@ -150,6 +156,11 @@ func (s PreviewService) Preview(ctx context.Context, request PreviewRequest, bud
 		if err := s.CheckExecution(ctx, execution); err != nil {
 			return contract.Ref{}, Execution{}, err
 		}
+		execution.Eligibility = PreviewOnly
+		if s.CanExecute != nil && s.CanExecute(execution) {
+			execution.Eligibility = Executable
+		}
+		result.Eligibility = execution.Eligibility
 		result.Bindings, result.Parameters = bindings, effective
 		result.Limits = make(map[string]map[string]int64)
 		for _, step := range steps {
@@ -200,7 +211,13 @@ func (s PreviewService) resolveParameters(definition scenario.Definition, overri
 func (s PreviewService) bind(ctx context.Context, definition scenario.Definition, effective map[string]map[string]EffectiveParameter) ([]ExecutionStep, []BoundStep, error) {
 	candidates := make(map[string]map[contract.Ref]StepMaterial, len(definition.Steps))
 	bindings, err := PrepareBindings(s.Catalog, definition, func(step scenario.Step, provider contract.Provider) (map[string]Output, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		material, err := s.ResolveCandidate(ctx, step, provider)
+		if stopped := ctx.Err(); stopped != nil {
+			return nil, stopped
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -227,7 +244,7 @@ func (s PreviewService) bind(ctx context.Context, definition scenario.Definition
 			}
 		}
 		steps = append(steps, ExecutionStep{
-			ID: source.ID, Capability: source.Capability, AdapterContract: material.AdapterContract,
+			Basis: binding.Binding.Basis, Origin: source.Origin, ID: source.ID, Capability: source.Capability, AdapterContract: material.AdapterContract,
 			Target: material.Target, Binding: material.Binding, BudgetMS: material.BudgetMS, Parameters: parameters, Limits: material.Limits,
 			Inputs: source.Inputs, Outputs: binding.Outputs, Dependencies: source.Dependencies, StopAfter: source.StopAfter,
 			Resources: material.Resources, Intent: material.Intent, Cleanup: material.Cleanup,

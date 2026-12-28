@@ -1,6 +1,7 @@
 package persistence
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -52,7 +53,7 @@ func (r Runs) CompleteTrafficStep(ctx context.Context, c TrafficCompletion) erro
 		c.Latency != nil && !validLatencyEvidence(c) ||
 		c.Coverage != nil && (!c.Output.Valid() || c.Slot != "dataset" || !(contract.DatasetRequirement{MinRows: 1}).SatisfiedBy(c.Coverage)) ||
 		c.Comparison != nil && (!c.Output.Valid() || c.Slot != "result" || c.FailureCode != "") ||
-		c.Remote != nil && (c.AttemptID == "" || c.Remote.Step != c.StepKey || c.Remote.TaskID == "" || c.Remote.Status == "") {
+		c.Remote != nil && (c.AttemptID == "" || c.Remote.Step != c.StepKey || (c.Remote.TaskID == "") == (c.Remote.OperationID == "") || c.Remote.Status == "") {
 		return errors.New("invalid traffic step completion")
 	}
 	c.FinishedAt = c.FinishedAt.UTC().Truncate(time.Microsecond)
@@ -118,7 +119,7 @@ func (r Runs) CompleteTrafficStep(ctx context.Context, c TrafficCompletion) erro
 		return errors.Join(errors.New("traffic step terminal transition requires one pending or running step"), err)
 	}
 	facts, err := json.Marshal(trafficStepFact{FlowCount: c.FlowCount, StopReason: c.StopReason, Replay: c.Replay, Comparison: c.Comparison, Coverage: c.Coverage,
-		FailureCode: c.FailureCode, Skipped: c.Skipped, EvidenceID: evidenceID, Remote: c.Remote, Latency: c.Latency})
+		FailureCode: c.FailureCode, Skipped: c.Skipped, EvidenceID: evidenceID, EvidenceFile: c.Output, Remote: c.Remote, Latency: c.Latency})
 	if err != nil {
 		return err
 	}
@@ -153,16 +154,17 @@ func validLatencyEvidence(c TrafficCompletion) bool {
 }
 
 type trafficStepFact struct {
-	Coverage    *contract.DatasetCoverage     `json:"dataset_coverage,omitempty"`
-	Comparison  *contract.ComparisonCounts    `json:"data_comparison,omitempty"`
-	Latency     *LatencyEvidence              `json:"latency,omitempty"`
-	FlowCount   int64                         `json:"flow_count,omitempty"`
-	StopReason  string                        `json:"stop_reason,omitempty"`
-	Replay      *evaluation.ReplayCounts      `json:"replay,omitempty"`
-	FailureCode string                        `json:"failure_code,omitempty"`
-	Skipped     bool                          `json:"skipped,omitempty"`
-	EvidenceID  string                        `json:"evidence_id,omitempty"`
-	Remote      *evaluation.RemoteObservation `json:"remote_task,omitempty"`
+	EvidenceFile contract.Ref                  `json:"evidence_file,omitzero"`
+	Coverage     *contract.DatasetCoverage     `json:"dataset_coverage,omitempty"`
+	Comparison   *contract.ComparisonCounts    `json:"data_comparison,omitempty"`
+	Latency      *LatencyEvidence              `json:"latency,omitempty"`
+	FlowCount    int64                         `json:"flow_count,omitempty"`
+	StopReason   string                        `json:"stop_reason,omitempty"`
+	Replay       *evaluation.ReplayCounts      `json:"replay,omitempty"`
+	FailureCode  string                        `json:"failure_code,omitempty"`
+	Skipped      bool                          `json:"skipped,omitempty"`
+	EvidenceID   string                        `json:"evidence_id,omitempty"`
+	Remote       *evaluation.RemoteObservation `json:"remote_task,omitempty"`
 }
 
 func verifyTrafficBoundary(ctx context.Context, tx *sql.Tx, c TrafficCompletion) error {
@@ -216,14 +218,12 @@ func verifyTrafficBoundary(ctx context.Context, tx *sql.Tx, c TrafficCompletion)
 		err = tx.QueryRowContext(ctx, `SELECT EXISTS(
 			SELECT 1 FROM run_events e JOIN attempts a USING (run_id,step_key,attempt_id)
 			WHERE e.run_id=$1 AND e.step_key=$2 AND e.attempt_id=$3
-				AND e.kind='execution_receipt_recorded' AND a.external_handle #>> '{}'=$4
-				AND e.payload #>> '{fact,call,action}'='inspect'
-				AND e.payload #>> '{fact,snapshot,Reclaimed}'='true'
+				AND `+taskReleaseSQL+` AND (`+originalControlHandle+`)=$4 AND e.payload #>> '{fact,call,handle}'=$4
 				AND e.payload #>> '{fact,snapshot,RemoteStatus}'=$5
 				AND COALESCE(e.payload #> '{fact,snapshot,RemoteFacts}','null'::jsonb)=$6::jsonb)`,
-			c.RunID, c.StepKey, c.AttemptID, c.Remote.TaskID, c.Remote.Status, string(facts)).Scan(&verified)
+			c.RunID, c.StepKey, c.AttemptID, cmp.Or(c.Remote.OperationID, c.Remote.TaskID), c.Remote.Status, string(facts)).Scan(&verified)
 		if err != nil || !verified {
-			return errors.Join(errors.New("Harness completion requires the original terminal query receipt"), err)
+			return errors.Join(errors.New("remote completion requires the original terminal query receipt"), err)
 		}
 	}
 	status := "reclaimed"
@@ -288,11 +288,10 @@ func (r Runs) completeTrafficRun(ctx context.Context, runID string, hasReplay bo
 	}
 	defer tx.Rollback()
 	var previous sql.NullInt64
-	var stopRequested, hasHarness, released bool
+	var stopRequested, released bool
 	var planID, decision string
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(r.outcome_reason,''), r.outcome_event_seq,`+releasedRunSQL+`,r.stop_requested,r.plan_id,EXISTS(
-			SELECT 1 FROM jsonb_array_elements(p.snapshot->'steps') s WHERE s #>> '{capability,id}'='agent.harness.task')
-		FROM runs r JOIN plans p ON p.plan_id=r.plan_id WHERE r.run_id=$1`, runID).Scan(&decision, &previous, &released, &stopRequested, &planID, &hasHarness); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(r.outcome_reason,''), r.outcome_event_seq,`+releasedRunSQL+`,r.stop_requested,r.plan_id
+		FROM runs r WHERE r.run_id=$1`, runID).Scan(&decision, &previous, &released, &stopRequested, &planID); err != nil {
 		return err
 	}
 	if previous.Valid {
@@ -335,29 +334,25 @@ func (r Runs) completeTrafficRun(ctx context.Context, runID string, hasReplay bo
 	if err != nil {
 		return err
 	}
-	load := false
-	for _, step := range plan.Execution.Steps {
-		load = load || step.Capability == capability.HTTPLoadRef
-	}
-	comparison, generation := false, false
-	for _, step := range plan.Execution.Steps {
-		comparison = comparison || step.Capability == capability.ComparisonRef
-		generation = generation || step.Capability == capability.GeneratorRef
-	}
-	if comparison && report.RunStatus == "completed" {
-		report.Reason = "comparison_completed"
-	} else if generation && report.RunStatus == "completed" {
-		report.Reason = "generation_completed"
-	}
-	if load && report.RunStatus == "completed" {
-		report.Reason = "load_completed"
+	rule := plan.Execution.EvaluationRule
+	if rule == "" {
+		rule = evaluation.InitialRuleV1(plan.Execution.Steps)
 	}
 	if stopRequested {
 		report.RunStatus, report.Reason = "cancelled", "run_cancelled"
 	} else if decision != "" {
 		report.RunStatus, report.Reason = "failed", decision
-	} else if hasHarness && !hasReplay && report.RunStatus == "completed" {
-		report.Reason = "harness_task_completed"
+	} else if report.RunStatus == "completed" {
+		switch rule {
+		case evaluation.ComparisonRule:
+			report.Reason = "comparison_completed"
+		case evaluation.GenerationRule:
+			report.Reason = "generation_completed"
+		case evaluation.LoadRule:
+			report.Reason = "load_completed"
+		case evaluation.HTTPTaskRule:
+			report.Reason = "task_completed"
+		}
 	}
 	fixed, err := json.Marshal(report)
 	if err != nil {
@@ -366,18 +361,6 @@ func (r Runs) completeTrafficRun(ctx context.Context, runID string, hasReplay bo
 	refs, err := json.Marshal(evidence)
 	if err != nil {
 		return err
-	}
-	rule := evaluation.RecordingRule
-	if comparison {
-		rule = evaluation.ComparisonRule
-	} else if generation {
-		rule = evaluation.GenerationRule
-	} else if load {
-		rule = evaluation.LoadRule
-	} else if hasReplay {
-		rule = evaluation.TrafficRule
-	} else if hasHarness {
-		rule = evaluation.HarnessRule
 	}
 	evaluationID := runID + "-initial"
 	if _, err := tx.ExecContext(ctx, `
@@ -425,6 +408,13 @@ func (r Runs) completeTrafficRun(ctx context.Context, runID string, hasReplay bo
 	return commitExecutionWrite(tx)
 }
 
+func replayOutputStep(s planner.ExecutionStep) bool {
+	if s.AdapterContract == (contract.Ref{}) {
+		return s.Capability == (contract.Ref{ID: capability.HTTPReplayID, Version: "v1"})
+	}
+	return s.AdapterContract == (contract.Ref{ID: capability.HTTPReplayAdapter, Version: "v1"})
+}
+
 func trafficEvaluationInputs(ctx context.Context, tx *sql.Tx, runID string, hasReplay bool, plan planner.Execution) (evaluation.Result, []string, error) {
 	report := evaluation.Result{RunStatus: "completed", Reason: "recording_completed"}
 	if hasReplay {
@@ -437,23 +427,30 @@ func trafficEvaluationInputs(ctx context.Context, tx *sql.Tx, runID string, hasR
 	steps := make(map[string]planner.ExecutionStep, len(plan.Steps))
 	for _, step := range plan.Steps {
 		steps[step.ID] = step
-		if report.Replay != nil && step.Capability == (contract.Ref{ID: capability.HTTPReplayID, Version: "v1"}) {
+		if report.Replay != nil && replayOutputStep(step) {
 			report.Replay.MissingSteps++
 		}
 	}
 	var fault planner.ExecutionStep
 	var intervention trafficStepFact
 	attempts := make(map[string]string)
-	rows, err := tx.QueryContext(ctx, `SELECT payload->'result',step_key,COALESCE(attempt_id,''),COALESCE(payload->>'status','') FROM run_events
-        WHERE run_id=$1 AND kind='step_finished' ORDER BY seq`, runID)
+	rows, err := tx.QueryContext(ctx, `SELECT e.payload->'result',e.step_key,COALESCE(e.attempt_id,''),COALESCE(e.payload->>'status',''),
+           COALESCE(a.file_id,''),COALESCE(a.version::text,''),j.request_spec#>'{body,score_evidence}',COALESCE(j.status,'')
+        FROM run_events e LEFT JOIN attempts j ON j.run_id=e.run_id AND j.step_key=e.step_key AND j.attempt_id=e.attempt_id
+        LEFT JOIN evidence v ON v.run_id=e.run_id AND v.step_key=e.step_key
+          AND v.attempt_id=e.attempt_id AND v.evidence_id=e.payload#>>'{result,evidence_id}'
+        LEFT JOIN artifacts a ON a.artifact_id=v.artifact_id AND `+producedEvidenceSQL+`
+        WHERE e.run_id=$1 AND e.kind='step_finished' ORDER BY e.seq`, runID)
 	if err != nil {
 		return report, nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var raw []byte
-		var step, attempt, localStatus string
-		if err := rows.Scan(&raw, &step, &attempt, &localStatus); err != nil {
+		var step, attempt, localStatus, attemptStatus string
+		var indexed contract.Ref
+		var scoreRaw []byte
+		if err := rows.Scan(&raw, &step, &attempt, &localStatus, &indexed.ID, &indexed.Version, &scoreRaw, &attemptStatus); err != nil {
 			return report, nil, err
 		}
 		attempts[step] = attempt
@@ -462,7 +459,7 @@ func trafficEvaluationInputs(ctx context.Context, tx *sql.Tx, runID string, hasR
 		if err := json.Unmarshal(raw, &result); err != nil {
 			return report, nil, err
 		}
-		if steps[step].Capability == capability.NetworkLatencyRef {
+		if matchesReportAdapter(steps[step], capability.LatencyAdapter, capability.NetworkLatencyRef) {
 			fault, intervention = steps[step], result
 		}
 		if rule := steps[step].Binding.RecordAssertion; rule != nil {
@@ -470,20 +467,31 @@ func trafficEvaluationInputs(ctx context.Context, tx *sql.Tx, runID string, hasR
 			if result.Remote == nil {
 				check.UnavailableReason = result.FailureCode
 			}
+			if source := steps[step].Binding.ScoreFrom; source != nil {
+				check.ScoreFor = source.Step
+				if result.Remote == nil {
+					check.UnavailableReason = scoringUnavailable(result, attempt, attemptStatus)
+				}
+				if !result.Skipped && !bindScoreReceipt(&check, runID, scoreRaw, report.Remote) && check.UnavailableReason == "" {
+					check.UnavailableReason = "scoring_evidence_missing"
+				}
+			}
 			report.Assertions = append(report.Assertions, check)
 		}
 		if usage := report.ModelUsage; usage != nil {
 			if result.FailureCode == "model_budget_exhausted" {
 				usage.Skipped++
 			}
-			if result.Remote != nil && ceiling > 0 {
-				facts := result.Remote.Facts
-				if facts == nil || facts.ModelCalls == nil || *facts.ModelCalls < 0 || *facts.ModelCalls > ceiling {
-					usage.Held += ceiling
-					usage.UnmeasuredTasks++
-				} else {
-					usage.Confirmed += *facts.ModelCalls
-					usage.MeasuredTasks++
+			if ceiling > 0 {
+				role := &usage.TestedTasks
+				if steps[step].Binding.ScoreFrom != nil {
+					role = &usage.ScoringTasks
+				}
+				if *role == nil {
+					*role = &evaluation.ModelCallUsage{}
+				}
+				if result.Remote != nil {
+					recordModelUsage(usage, *role, result.Remote.Facts, ceiling)
 				}
 			}
 		}
@@ -491,27 +499,38 @@ func trafficEvaluationInputs(ctx context.Context, tx *sql.Tx, runID string, hasR
 		if result.StopReason != "" {
 			report.StopReason = result.StopReason
 		}
-		if result.FailureCode != "" && (!result.Skipped || result.FailureCode == "dependency_lost" || result.FailureCode == "prerequisite_unavailable" || result.FailureCode == "deadline_exceeded" || result.FailureCode == "storage_outage" || result.FailureCode == "model_budget_exhausted") &&
+		optionalScore := steps[step].Binding.ScoreFrom != nil && steps[step].Binding.ScoreFrom.Optional
+		if !optionalScore && result.FailureCode != "" && (!result.Skipped || result.FailureCode == "dependency_lost" || result.FailureCode == "prerequisite_unavailable" || result.FailureCode == "deadline_exceeded" || result.FailureCode == "storage_outage" || result.FailureCode == "model_budget_exhausted") &&
 			(report.RunStatus == "completed" || report.Reason == "recovery_not_dispatched") {
 			report.RunStatus, report.Reason = "failed", result.FailureCode
 		}
-		if result.Coverage != nil && result.EvidenceID != "" && steps[step].Capability == capability.GeneratorRef {
+		if result.Coverage != nil && result.EvidenceID != "" && matchesReportAdapter(steps[step], capability.GeneratorImplementation, capability.GeneratorRef) {
 			report.Generation = append(report.Generation, evaluation.GenerationSummary{
 				Step: step, Requested: result.Coverage.Requested, Reported: result.Coverage.Reported, Verified: result.Coverage.Verified,
 			})
 		}
-		if result.Comparison != nil && result.EvidenceID != "" && steps[step].Capability == capability.ComparisonRef {
+		if result.Comparison != nil && result.EvidenceID != "" && matchesReportAdapter(steps[step], capability.ComparisonAdapter, capability.ComparisonRef) {
 			report.DataComparison = result.Comparison
 		}
 		if result.EvidenceID != "" {
 			evidence = append(evidence, result.EvidenceID)
+			file := result.EvidenceFile
+			if file == (contract.Ref{}) {
+				// Old step events lack a file reference. Resolve it once in this terminal transaction.
+				file = indexed
+			}
+			pin := evaluation.EvidenceResult{Evidence: evaluation.Evidence{ID: result.EvidenceID, StepKey: step, File: file}, Status: "available"}
+			if !file.Valid() || file != indexed {
+				pin.Status = "missing"
+			}
+			report.Pinned = append(report.Pinned, pin)
 		}
 		if result.Remote != nil {
 			remote := *result.Remote
 			remote.AttemptID, remote.LocalStatus, remote.LocalErrorCode = attempt, localStatus, result.FailureCode
 			report.Remote = append(report.Remote, remote)
 		}
-		if report.Replay != nil && steps[step].Capability == (contract.Ref{ID: capability.HTTPReplayID, Version: "v1"}) &&
+		if report.Replay != nil && replayOutputStep(steps[step]) &&
 			result.Replay != nil && result.EvidenceID != "" {
 			report.Replay.MissingSteps--
 			report.Replay.Matched += result.Replay.Matched
@@ -532,28 +551,32 @@ func trafficEvaluationInputs(ctx context.Context, tx *sql.Tx, runID string, hasR
 	return report, evidence, err
 }
 
-// MarkTrafficStepStarted projects the committed original handle into running status.
+// MarkTrafficStepStarted projects a committed handle or verified original task observation.
 func (r Runs) MarkTrafficStepStarted(ctx context.Context, intent contract.OperationIntent) error {
 	tx, err := r.beginExecutionWrite(ctx, intent.RunID)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	var confirmed bool
+	var effective sql.NullTime
 	if err := tx.QueryRowContext(ctx, `
-		SELECT EXISTS (SELECT 1 FROM attempts WHERE run_id=$1 AND step_key=$2 AND attempt_id=$3 AND operation_id=$4
-			AND external_handle IS NOT NULL)`, intent.RunID, intent.StepKey, intent.AttemptID, intent.OperationID).Scan(&confirmed); err != nil {
+		SELECT CASE WHEN a.external_handle IS NOT NULL THEN statement_timestamp()
+			ELSE (SELECT min(e.observed_at) FROM run_events e
+				WHERE e.run_id=a.run_id AND e.step_key=a.step_key AND e.attempt_id=a.attempt_id
+				AND `+observedOriginalTaskSQL+`) END
+		FROM attempts a WHERE run_id=$1 AND step_key=$2 AND attempt_id=$3 AND operation_id=$4`+validTaskStartSQL,
+		intent.RunID, intent.StepKey, intent.AttemptID, intent.OperationID).Scan(&effective); err != nil {
 		return fmt.Errorf("verify committed traffic step handle: %w", err)
 	}
-	if !confirmed {
-		return errors.New("traffic step start lacks committed original handle")
+	if !effective.Valid {
+		return errors.New("traffic step start lacks original execution evidence")
 	}
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE runs SET status='running',started_at=COALESCE(started_at,statement_timestamp()) WHERE run_id=$1 AND finished_at IS NULL`, intent.RunID); err != nil {
+		UPDATE runs SET status='running',started_at=COALESCE(started_at,$2) WHERE run_id=$1 AND finished_at IS NULL`, intent.RunID, effective.Time); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE step_runs SET status='running',effective_at=statement_timestamp() WHERE run_id=$1 AND step_key=$2 AND ended_at IS NULL`, intent.RunID, intent.StepKey); err != nil {
+		UPDATE step_runs SET status='running',effective_at=COALESCE(effective_at,$3) WHERE run_id=$1 AND step_key=$2 AND ended_at IS NULL`, intent.RunID, intent.StepKey, effective.Time); err != nil {
 		return err
 	}
 	return commitExecutionWrite(tx)
@@ -593,7 +616,15 @@ func (r Runs) ValidateStartDispatch(ctx context.Context, intent contract.Operati
 	if err != nil {
 		return err
 	}
+	specDigest, err := auditDigest(intent.Payload)
+	if err != nil {
+		return err
+	}
 	group, err := json.Marshal(intent.SlotGroup)
+	if err != nil {
+		return err
+	}
+	reservation, err := json.Marshal(intent.ModelReservation)
 	if err != nil {
 		return err
 	}
@@ -603,27 +634,36 @@ func (r Runs) ValidateStartDispatch(ctx context.Context, intent contract.Operati
 			AND status='intent_recorded' AND external_handle IS NULL AND binding=$5::jsonb
 			AND intent #> '{intent,payload}'=$6::jsonb AND binding_digest=$7
 			AND COALESCE(intent #> '{intent,slot_group}','null'::jsonb)=$11::jsonb
- AND COALESCE(external_idem_key,'')=$10 AND ($10='' OR request_spec=$6::jsonb)`+pendingDispatch+`)`,
-		intent.RunID, intent.StepKey, intent.AttemptID, intent.OperationID, string(intent.Binding), string(intent.Payload), intent.BindingDigest, audit.RequestID, payload, intent.ExternalKey, string(group)).Scan(&current)
+			AND COALESCE(intent #> '{intent,model_reservation}','null'::jsonb)=$13::jsonb
+ AND COALESCE(external_idem_key,'')=$10 AND ($10='' OR (request_spec=$6::jsonb AND request_spec_digest=$12))`+pendingDispatch+`)`,
+		intent.RunID, intent.StepKey, intent.AttemptID, intent.OperationID, string(intent.Binding), string(intent.Payload), intent.BindingDigest, audit.RequestID, payload, intent.ExternalKey, string(group), specDigest, string(reservation)).Scan(&current)
 	if err != nil {
 		return fmt.Errorf("check committed start binding: %w", err)
 	}
 	if !current {
 		return ErrReceiptConflict
 	}
-	return nil
+	return r.validateScoringSource(ctx, intent)
 }
 
 // ValidateControlDispatch checks the exact original binding and handle without consulting a current default.
 func (r Runs) ValidateControlDispatch(ctx context.Context, call contract.ControlCall) error {
-	payload, err := dispatchPayload(call.ExecutionCall())
+	audit := call.ExecutionCall()
+	payload, err := dispatchPayload(audit)
 	if err != nil {
 		return err
 	}
+	guard := pendingDispatch + validTaskStartSQL
+	if audit.RecoveryID != "" {
+		guard += " AND EXISTS (SELECT FROM (SELECT $9::jsonb->'call' AS body) data WHERE EXISTS (" + taskCaseControlSQL + "))"
+	}
+	if isHTTPTaskStop(audit) {
+		guard += pendingTaskStop
+	}
 	var current bool
 	err = r.DB.QueryRowContext(ctx, `
-		SELECT EXISTS (SELECT 1 FROM attempts WHERE run_id=$1 AND step_key=$2 AND attempt_id=$3 AND operation_id=$4
-			AND binding=$5::jsonb AND `+originalControlHandle+`=$6 AND $6<>'' AND binding_digest=$7`+pendingDispatch+`)`,
+		SELECT EXISTS (SELECT 1 FROM attempts a WHERE run_id=$1 AND step_key=$2 AND attempt_id=$3 AND operation_id=$4
+			AND binding=$5::jsonb AND `+originalControlHandle+`=$6 AND $6<>'' AND binding_digest=$7`+guard+`)`,
 		call.RunID, call.StepKey, call.AttemptID, call.OperationID, string(call.Binding), call.Handle, call.BindingDigest, call.RequestID, payload).Scan(&current)
 	if err != nil {
 		return fmt.Errorf("check committed original control binding: %w", err)

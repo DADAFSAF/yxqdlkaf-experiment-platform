@@ -62,16 +62,26 @@ func (e RunEvidenceReader) ListEvidence(ctx context.Context, runID, after string
 }
 
 // Runtime outputs must come from the exact producing step and attempt.
-// Run-level references to uploaded samples have no producer attempt.
 const producedEvidenceSQL = `a.producer_run=v.run_id AND a.producer_step=v.step_key
     AND a.producer_attempt=v.attempt_id AND v.source_ref->'output'=to_jsonb(a.producer_output)`
+
+// A shared upload must have been used by this Run. Released uses are
+// historical evidence too. A file ID or an evidence row alone is insufficient.
+const boundEvidenceSQL = `((` + producedEvidenceSQL + `) OR (
+    a.upload_key IS NOT NULL AND v.attempt_id IS NULL AND v.step_key IS NULL AND v.operation_id IS NULL
+    AND EXISTS (SELECT 1 FROM artifact_uses u JOIN runs owner ON owner.run_id=u.run_id
+        JOIN plans p ON p.plan_id=owner.plan_id
+        WHERE u.run_id=v.run_id AND u.artifact_id=a.artifact_id AND p.project_id=a.upload_project_id)
+))`
 
 // A report fixes one file version per evidence ID. A later index repair
 // cannot redirect a historical download or a new evaluation to another file.
 const reportFileSQL = `(
  SELECT count(*)=1 AND bool_and(
    COALESCE(item->>'step_key','')=COALESCE(v.step_key,'')
-   AND item->'file'=jsonb_build_object('id',a.file_id,'version',a.version::text))
+   AND COALESCE(item->'binding_missing','false'::jsonb)='false'::jsonb
+   AND CASE WHEN v.artifact_id IS NULL THEN COALESCE(item#>>'{file,id}','')='' AND COALESCE(item#>>'{file,version}','')=''
+            ELSE item->'file'=jsonb_build_object('id',a.file_id,'version',a.version::text) END)
  FROM jsonb_array_elements(CASE WHEN jsonb_typeof(r.body->'evidence')='array'
    THEN r.body->'evidence' ELSE '[]'::jsonb END) item
  WHERE item->>'evidence_id'=v.evidence_id
@@ -97,11 +107,11 @@ func (e RunEvidenceReader) FindEvidence(ctx context.Context, runID, id string, r
 			a.file_id,a.version
 		FROM evidence v LEFT JOIN artifacts a ON a.artifact_id=v.artifact_id
 		WHERE v.run_id=$1 AND v.evidence_id=$2
-          AND (v.artifact_id IS NULL OR (v.attempt_id IS NULL AND v.step_key IS NULL AND v.operation_id IS NULL AND a.upload_key IS NOT NULL) OR (`+producedEvidenceSQL+`))
+          AND (v.artifact_id IS NULL OR `+boundEvidenceSQL+`)
           AND ($3='' OR EXISTS (
 			SELECT 1 FROM reports r JOIN evaluations e USING(run_id,evaluation_id)
 			WHERE r.run_id=v.run_id AND r.report_id=$3 AND r.version=$4 AND e.evidence_refs ? v.evidence_id
-              AND `+publicationSQL+` AND (v.artifact_id IS NULL OR `+reportFileSQL+`)
+              AND `+publicationSQL+` AND `+reportFileSQL+`
 		))`, runID, id, reportID, reportVersion).Scan(&result.ID, &result.StepKey, &result.AttemptID, &result.ObservedAt, &result.GapReason, &fileID, &fileVersion)
 	if err != nil {
 		return RunEvidence{}, fmt.Errorf("read Run-scoped evidence: %w", err)

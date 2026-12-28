@@ -34,10 +34,12 @@ func (p *StartPool) Start(ctx context.Context, call contract.StartCall, prepare 
 	}
 	ctx, cancel := context.WithDeadline(ctx, call.Permit.Deadline())
 	defer cancel()
+	receipt.Timing.WaitingAt = time.Now().UTC()
 	receipt.Reservation, err = p.acquire(ctx, call)
 	if err != nil {
 		return receipt, err
 	}
+	receipt.Timing.AcquiredAt = time.Now().UTC()
 	owned := true
 	defer func() {
 		if receipt.Reservation != "" && (err != nil || receipt.Delivery != contract.Dispatched) {
@@ -64,6 +66,7 @@ func (p *StartPool) Start(ctx context.Context, call contract.StartCall, prepare 
 	if err := call.Permit.Claim(ctx, id); err != nil {
 		return receipt, err
 	}
+	receipt.Timing.ClaimedAt = time.Now().UTC()
 	select {
 	case <-call.Permit.Done():
 		return receipt, errors.New("executor launch withdrawn before send")

@@ -80,7 +80,7 @@ type Publisher struct {
 	bodies      *LocalStore
 	index       Index
 	writeGate   chan struct{}
-	unconfirmed map[string]bool
+	unconfirmed map[PublicationIdentity]Record
 }
 
 // NewPublisher joins a local volume to the index responsible for availability.
@@ -88,7 +88,7 @@ func NewPublisher(bodies *LocalStore, index Index) (*Publisher, error) {
 	if bodies == nil || index == nil {
 		return nil, errors.New("artifact publisher requires body storage and an index")
 	}
-	return &Publisher{bodies: bodies, index: index, writeGate: make(chan struct{}, 1), unconfirmed: make(map[string]bool)}, nil
+	return &Publisher{bodies: bodies, index: index, writeGate: make(chan struct{}, 1), unconfirmed: make(map[PublicationIdentity]Record)}, nil
 }
 
 // Publish stages already validated bytes, applies publication identity and
@@ -118,6 +118,10 @@ func (p *Publisher) Publish(ctx context.Context, spec PublicationSpec, source io
 		return Record{}, ctx.Err()
 	}
 
+	return p.publishStaged(ctx, spec, staged, digest)
+}
+
+func (p *Publisher) publishStaged(ctx context.Context, spec PublicationSpec, staged stagedBody, digest string) (Record, error) {
 	record, err := p.index.Lookup(ctx, spec.Identity)
 	if err == nil {
 		return p.checkExisting(ctx, record, spec.Identity, digest)
@@ -125,37 +129,61 @@ func (p *Publisher) Publish(ctx context.Context, spec PublicationSpec, source io
 	if !errors.Is(err, ErrNotIndexed) {
 		return Record{}, fmt.Errorf("lookup artifact publication: %w", err)
 	}
+	if candidate, retry := p.unconfirmed[spec.Identity]; retry {
+		return p.resumePublication(ctx, candidate, digest)
+	}
 	body, err := p.bodies.install(ctx, staged)
 	if err != nil {
 		return Record{}, err
 	}
-	record, err = p.index.Create(ctx, Record{
-		ReportedRows: spec.ReportedRows, ProjectID: spec.ProjectID, Identity: spec.Identity, Kind: spec.Kind, RequestedFileID: spec.FileID,
-		OriginalName: spec.OriginalName, RequestDigest: digest, Body: body, Available: true,
-	})
+	candidate := Record{ProjectID: spec.ProjectID, Identity: spec.Identity, Kind: spec.Kind,
+		RequestedFileID: spec.FileID, OriginalName: spec.OriginalName, RequestDigest: digest, Body: body, Available: true}
+	if spec.ReportedRows != nil {
+		rows := *spec.ReportedRows
+		candidate.ReportedRows = &rows
+	}
+	return p.registerPublication(ctx, candidate)
+}
+
+// Resume verifies the existing body before attempting registration under the
+// same unique publication identity. It never allocates another body.
+func (p *Publisher) resumePublication(ctx context.Context, candidate Record, digest string) (Record, error) {
+	if candidate.RequestDigest != digest {
+		return Record{}, ErrPublicationConflict
+	}
+	reader, err := p.bodies.OpenVerified(ctx, candidate.Body)
+	if err != nil {
+		return Record{}, errors.Join(ErrIndexCommitUnknown, err)
+	}
+	if err := reader.Close(); err != nil {
+		return Record{}, errors.Join(ErrIndexCommitUnknown, err)
+	}
+	return p.registerPublication(ctx, candidate)
+}
+
+func (p *Publisher) registerPublication(ctx context.Context, candidate Record) (Record, error) {
+	record, err := p.index.Create(ctx, candidate)
 	if errors.Is(err, ErrIndexCommitUnknown) || errors.Is(err, ErrPublicationConflict) {
 		if errors.Is(err, ErrIndexCommitUnknown) {
-			p.unconfirmed[body.Key] = true
+			p.unconfirmed[candidate.Identity] = candidate
 		}
-		record, err = p.index.Lookup(ctx, spec.Identity)
+		record, err = p.index.Lookup(ctx, candidate.Identity)
 		if err != nil {
 			return Record{}, fmt.Errorf("confirm artifact publication: %w: %w", ErrIndexCommitUnknown, err)
 		}
-		if record.Ref.Valid() && record.Identity == spec.Identity && record.Body == body {
-			delete(p.unconfirmed, body.Key)
-		}
-		return p.checkExisting(ctx, record, spec.Identity, digest)
+		return p.checkExisting(ctx, record, candidate.Identity, candidate.RequestDigest)
 	}
 	if err != nil {
 		return Record{}, fmt.Errorf("register published artifact: %w", err)
 	}
-	if record.Identity != spec.Identity || record.RequestDigest != digest || record.Body != body ||
+	if record.Identity != candidate.Identity || record.RequestDigest != candidate.RequestDigest || record.Body != candidate.Body ||
 		!record.Ref.Valid() {
-		p.unconfirmed[body.Key] = true
+		p.unconfirmed[candidate.Identity] = candidate
 		return Record{}, ErrIndexCommitUnknown
 	}
+	delete(p.unconfirmed, candidate.Identity)
 	if !record.Available {
-		return p.checkExisting(ctx, record, spec.Identity, digest)
+		return p.checkExisting(ctx, record, candidate.Identity, candidate.RequestDigest)
 	}
 	return record, nil
 }
@@ -188,6 +216,7 @@ func (p *Publisher) checkExisting(ctx context.Context, record Record, identity P
 	if !record.Ref.Valid() || record.Identity != identity {
 		return Record{}, ErrIndexCommitUnknown
 	}
+	delete(p.unconfirmed, identity)
 	if record.RequestDigest != digest {
 		return Record{}, ErrPublicationConflict
 	}
@@ -200,12 +229,16 @@ func (p *Publisher) checkExisting(ctx context.Context, record Record, identity P
 		}
 		return Record{}, ErrBodyMissing
 	}
+	return p.verifyExistingBody(ctx, record)
+}
+
+func (p *Publisher) verifyExistingBody(ctx context.Context, record Record) (Record, error) {
 	reader, err := p.bodies.OpenVerified(ctx, record.Body)
 	if err != nil {
 		// Only a direct upload may return an unavailable receipt. Runtime
 		// outputs still require verified bytes before their producer can finish.
 		index, ok := p.index.(LifecycleIndex)
-		if !ok || identity.UploadKey == "" {
+		if !ok || record.Identity.UploadKey == "" {
 			return Record{}, err
 		}
 		var state Availability

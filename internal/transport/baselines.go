@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"regexp"
 
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/persistence"
 )
+
+var baselineID = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
 type BaselineStore interface {
 	SaveBaseline(context.Context, persistence.BaselineRef) (persistence.Baseline, error)
@@ -50,7 +53,7 @@ func RegisterBaselines(mux *http.ServeMux, store BaselineStore, readOnly bool) {
 	})
 	mux.HandleFunc("GET /api/v3/baselines/{id}", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
-		if len(id) != 64 || r.URL.RawQuery != "" {
+		if !baselineID.MatchString(id) || r.URL.RawQuery != "" {
 			writeError(w, 400, "invalid_baseline")
 			return
 		}

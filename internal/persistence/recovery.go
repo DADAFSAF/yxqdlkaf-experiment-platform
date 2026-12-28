@@ -15,39 +15,75 @@ func (r Runs) RecoveryAttempts(ctx context.Context, runID string) ([]contract.Re
 	return listRecoveryAttempts(ctx, r.DB, runID)
 }
 
+const startNotDispatchedSQL = `COALESCE(bool_or(e.kind='execution_receipt_recorded' AND c.payload #>> '{call,action}'='start'
+        AND e.payload #>> '{fact,delivery}'='not_dispatched'),false)`
+
 // attemptFactsSQL is correlated with attempts a. Keep conflicting events in
 // the aggregate: filtering them out could turn a disputed start into no send.
 // Every receipt must repeat the preceding registered call, including its handle.
 const attemptFactsSQL = `
  SELECT count(*)=0 AS no_calls,
+    min((e.payload #>> '{call,cleanup_deadline}')::timestamptz) FILTER (WHERE e.kind='execution_call_recorded' AND e.payload#>'{call,recovery_id}' IS NULL) AS cleanup_deadline,
+    min(e.observed_at) FILTER (WHERE c.payload#>'{call,recovery_id}' IS NULL AND ` + taskReleaseSQL + `) AS release_observed_at,
     COALESCE(bool_or(e.kind='execution_call_recorded' AND c.payload #>> '{call,action}'='start'),false) AS start_recorded,
-    COALESCE(bool_or(e.kind='execution_receipt_recorded' AND c.payload #>> '{call,action}'='start'
-        AND e.payload #>> '{fact,delivery}'='not_dispatched'),false) AS not_dispatched,
+    COALESCE(bool_or(e.kind='execution_call_recorded' AND c.payload #>> '{call,action}'='stop' AND c.payload#>'{call,recovery_id}' IS NULL),false) AS stop_recorded,
+    COALESCE(bool_or(e.kind='execution_receipt_recorded' AND c.payload #>> '{call,action}'='stop' AND c.payload#>'{call,recovery_id}' IS NULL
+        AND e.payload #>> '{fact,delivery}'='dispatched' AND e.payload #>> '{fact,error_code}' IS NULL),false) AS stop_accepted,
+    COALESCE(bool_or(CASE WHEN a.binding->>'handle_scope' IN ('http-task','http-task-lookup')
+        THEN ` + taskExitSQL + `
+        ELSE e.kind='execution_receipt_recorded' AND c.payload #>> '{call,action}'='inspect'
+        AND e.payload #>> '{fact,delivery}'='dispatched' AND e.payload #> '{fact,snapshot,Exited}'='true'::jsonb END),false) AS exit_observed,
+    ` + startNotDispatchedSQL + ` AS not_dispatched,
+    COALESCE(max(e.payload #>> '{fact,error_code}') FILTER (
+       WHERE e.kind='execution_receipt_recorded' AND c.payload #>> '{call,action}'='start'
+         AND e.payload #>> '{fact,delivery}'='not_dispatched'),'') AS start_error_code,
+    COALESCE((array_agg(CASE WHEN e.payload#>>'{fact,snapshot,image_unavailable}'='true' THEN 'image_unavailable'
+        ELSE e.payload#>>'{fact,snapshot,tool_failure}' END ORDER BY e.seq DESC)
+        FILTER (WHERE e.kind='execution_receipt_recorded' AND ` + reclaimedSnapshotSQL + ` AND (e.payload#>>'{fact,snapshot,image_unavailable}'='true'
+            OR e.payload#>>'{fact,snapshot,tool_failure}' IS NOT NULL)))[1],'') AS tool_failure,
     CASE WHEN a.binding->>'handle_scope'='proxy-rule' THEN EXISTS(
        SELECT 1 FROM run_events proof WHERE proof.run_id=a.run_id AND proof.step_key=a.step_key
         AND proof.attempt_id=a.attempt_id AND proof.kind='proxy_removal_confirmed'
         AND proof.payload#>>'{absence_check,operation_id}'=a.operation_id
         AND proof.payload#>>'{absence_check,handle}'=a.external_idem_key)
-    ELSE COALESCE(bool_or(e.kind='execution_receipt_recorded' AND e.payload #>> '{fact,snapshot,Reclaimed}'='true'),false) END AS reclaimed,
+    WHEN a.binding->>'handle_scope' IN ('http-task','http-task-lookup')
+      THEN COALESCE(bool_or(c.payload#>'{call,recovery_id}' IS NULL AND ` + taskReleaseSQL + `),false)
+    ELSE COALESCE(bool_or(e.kind='execution_receipt_recorded' AND ` + reclaimedSnapshotSQL + `),false) END AS reclaimed,
     COALESCE((array_agg(e.payload #>> '{call,wait_failure}' ORDER BY e.seq) FILTER (
-        WHERE e.kind='execution_call_recorded' AND e.payload #>> '{call,action}'='stop'
+        WHERE e.kind='execution_call_recorded' AND (e.payload #>> '{call,action}'='stop' OR (a.binding->>'handle_scope' IN ('http-task','http-task-lookup') AND e.payload #>> '{call,action}'='inspect'))
         AND e.payload #>> '{call,wait_failure}' IS NOT NULL))[1],'') AS wait_failure,
     COALESCE(bool_or((
         c.payload->'call' @> jsonb_build_object(
             'run_id',a.run_id,'step_key',a.step_key,'attempt_id',a.attempt_id,'operation_id',a.operation_id,
             'provider',a.provider_ref,'executor',a.executor_ref,'binding_digest',a.binding_digest,
             'request_id',e.internal_request_id)
+        AND (c.payload #> '{call,tool}' IS NULL OR c.payload #> '{call,tool}'=a.binding->'provider')
         AND (c.payload #>> '{call,action}'='start' OR (
+ a.binding->>'handle_scope'='http-task-lookup' AND a.external_idem_key=a.operation_id
+ AND c.payload #>> '{call,action}'='inspect' AND c.payload #>> '{call,handle}'='lookup:'||a.operation_id) OR (
             c.payload #>> '{call,action}' IN ('inspect','stop') AND c.payload #>> '{call,handle}'= (` + originalControlHandle + `)))
         AND (e.kind='execution_call_recorded' OR (
             c.seq<e.seq AND e.payload #> '{fact,call}'=c.payload->'call'
             AND e.payload #>> '{fact,result_id}'=e.result_id
+ AND (e.payload #> '{fact,snapshot,resolved_handle}' IS NULL OR (
+ a.binding->>'handle_scope'='http-task-lookup' AND c.payload #>> '{call,action}'='inspect'
+ AND c.payload #>> '{call,handle}'='lookup:'||a.operation_id AND e.payload #>> '{fact,delivery}'='dispatched'
+ AND e.payload #> '{fact,snapshot,resolved_handle}'=a.external_handle))
             AND (e.payload #> '{fact,start_handle}' IS NULL OR (
                 c.payload #>> '{call,action}'='start' AND e.payload #>> '{fact,delivery}'='dispatched'
                 AND e.payload #> '{fact,start_handle}'=a.external_handle))))
     ) IS NOT TRUE),false)
     OR (a.external_handle IS NOT NULL AND NOT COALESCE(bool_or(
-        e.kind='execution_receipt_recorded' AND e.payload #> '{fact,start_handle}'=a.external_handle),false))
+        e.kind='execution_receipt_recorded' AND (e.payload #> '{fact,start_handle}'=a.external_handle OR e.payload #> '{fact,snapshot,resolved_handle}'=a.external_handle)),false))
+    OR count(*) FILTER (WHERE e.kind='execution_call_recorded' AND c.payload #>> '{call,action}'='start') > 1
+    OR (a.binding->>'handle_scope' IN ('http-task','http-task-lookup') AND count(*)>0
+        AND (COALESCE(a.operation_id,'')='' OR count(*) FILTER (WHERE e.kind='execution_call_recorded' AND c.payload #>> '{call,action}'='start')=0))
+    OR (a.operation_type='start' AND ` + startNotDispatchedSQL + ` AND (
+        a.external_handle IS NOT NULL OR COALESCE(bool_or(` + observedOriginalTaskSQL + `
+        OR (e.kind='execution_receipt_recorded' AND c.payload #>> '{call,action}'='start'
+            AND e.payload #>> '{fact,delivery}'='dispatched')),false)))
+    OR (a.binding->>'handle_scope' IN ('http-task','http-task-lookup') AND
+        count(DISTINCT e.payload#>>'{fact,snapshot,RemoteStatus}') FILTER (WHERE c.payload#>'{call,recovery_id}' IS NULL AND ` + taskExitSQL + `) > 1)
     AS identity_conflict
  FROM run_events e LEFT JOIN run_events c
    ON c.run_id=e.run_id AND c.step_key=e.step_key AND c.attempt_id=e.attempt_id
@@ -59,7 +95,8 @@ func listRecoveryAttempts(ctx context.Context, db recoveryQuerier, runID string)
 	rows, err := db.QueryContext(ctx, `
 		SELECT a.run_id,a.step_key,a.attempt_id,a.operation_id,a.operation_type,a.status,a.provider_ref,a.executor_ref,
 			a.binding_digest,a.binding,COALESCE(a.external_handle #>> '{}',''),a.deadline_at,
-			f.start_recorded,f.not_dispatched,f.reclaimed,f.wait_failure,f.identity_conflict
+            (SELECT min(observed_at) FROM run_events WHERE run_id=$1 AND kind='run_stop_requested'), f.release_observed_at,f.cleanup_deadline,
+			f.start_recorded,f.stop_recorded,f.stop_accepted,f.exit_observed,f.not_dispatched,f.start_error_code,f.tool_failure,f.reclaimed,f.wait_failure,f.identity_conflict
 		FROM attempts a CROSS JOIN LATERAL (`+attemptFactsSQL+`) f WHERE a.run_id=$1 ORDER BY a.step_key,a.attempt_no,a.operation_type`, runID)
 	if err != nil {
 		return nil, fmt.Errorf("query original attempts: %w", err)
@@ -70,8 +107,8 @@ func listRecoveryAttempts(ctx context.Context, db recoveryQuerier, runID string)
 		var attempt contract.RecoveryAttempt
 		var provider, executor []byte
 		if err := rows.Scan(&attempt.RunID, &attempt.StepKey, &attempt.AttemptID, &attempt.OperationID, &attempt.OperationType, &attempt.Status,
-			&provider, &executor, &attempt.BindingDigest, &attempt.Binding, &attempt.Handle, &attempt.Deadline,
-			&attempt.StartRecorded, &attempt.NotDispatched, &attempt.Reclaimed, &attempt.WaitFailure, &attempt.IdentityConflict); err != nil {
+			&provider, &executor, &attempt.BindingDigest, &attempt.Binding, &attempt.Handle, &attempt.Deadline, &attempt.StopRequestedAt, &attempt.ReleaseObservedAt, &attempt.CleanupDeadline,
+			&attempt.StartRecorded, &attempt.StopRecorded, &attempt.StopAccepted, &attempt.ExitObserved, &attempt.NotDispatched, &attempt.StartErrorCode, &attempt.ToolFailure, &attempt.Reclaimed, &attempt.WaitFailure, &attempt.IdentityConflict); err != nil {
 			return nil, fmt.Errorf("read original attempt: %w", err)
 		}
 		if err := json.Unmarshal(provider, &attempt.Provider); err != nil {
@@ -79,6 +116,10 @@ func listRecoveryAttempts(ctx context.Context, db recoveryQuerier, runID string)
 		}
 		if err := json.Unmarshal(executor, &attempt.Executor); err != nil {
 			return nil, fmt.Errorf("decode original executor reference: %w", err)
+		}
+		if attempt.IdentityConflict {
+			attempt.Reclaimed = false
+			attempt.ReleaseObservedAt = nil
 		}
 		attempt.Deadline = attempt.Deadline.UTC()
 		result = append(result, attempt)
@@ -205,11 +246,14 @@ const pendingLeaseSQL = `EXISTS (SELECT 1 FROM resource_leases l WHERE l.owner_r
  (l.released_at IS NULL OR l.release_state <> 'released'))`
 const pendingInputSQL = `EXISTS (SELECT 1 FROM artifact_uses u WHERE u.run_id=r.run_id AND u.released_at IS NULL)`
 const pendingCaseSQL = `EXISTS (SELECT 1 FROM run_recovery_cases c WHERE c.run_id=r.run_id AND c.closed_at IS NULL)`
-const releasedRunSQL = terminalProofSQL + " AND NOT " + pendingLeaseSQL + " AND NOT " + pendingInputSQL + " AND NOT " + pendingCaseSQL
+const originalReleaseSQL = terminalProofSQL + " AND NOT " + pendingLeaseSQL + " AND NOT " + pendingInputSQL
+const releasedRunSQL = originalReleaseSQL + " AND NOT " + pendingCaseSQL
 
 func listRecoveryRuns(ctx context.Context, db recoveryQuerier) ([]contract.RecoveryRun, error) {
+	// Both the filter and result need the same correlated release proofs.
+	// Compute them once per Run in this read snapshot.
 	rows, err := db.QueryContext(ctx, `
-		WITH recovery_flags AS (
+  WITH recovery_flags AS MATERIALIZED (
 			SELECT r.run_id, r.plan_id, r.status,
 				NOT `+terminalProofSQL+` AS terminal_incomplete,
                 `+pendingLeaseSQL+` AS unreleased_resources,
@@ -217,7 +261,8 @@ func listRecoveryRuns(ctx context.Context, db recoveryQuerier) ([]contract.Recov
                 `+pendingCaseSQL+` AS open_recovery_case
 			FROM runs r
 		)
-		SELECT run_id,plan_id,status,terminal_incomplete,unreleased_resources,unreleased_inputs,open_recovery_case FROM recovery_flags
+		SELECT run_id,plan_id,status,terminal_incomplete,unreleased_resources,unreleased_inputs,open_recovery_case,coalesce(t.traceparent,''),coalesce(t.tracestate,'') FROM recovery_flags f
+ LEFT JOIN LATERAL (SELECT traceparent,tracestate FROM requests WHERE operation='submit' AND run_id=f.run_id ORDER BY accepted_at,request_id LIMIT 1) t ON true
 		WHERE terminal_incomplete OR unreleased_resources OR unreleased_inputs OR open_recovery_case ORDER BY run_id`)
 	if err != nil {
 		return nil, fmt.Errorf("query isolated runs: %w", err)
@@ -227,7 +272,7 @@ func listRecoveryRuns(ctx context.Context, db recoveryQuerier) ([]contract.Recov
 	for rows.Next() {
 		var run contract.RecoveryRun
 		if err := rows.Scan(&run.RunID, &run.PlanID, &run.Status, &run.TerminalIncomplete, &run.UnreleasedResources,
-			&run.UnreleasedInputs, &run.OpenRecoveryCase); err != nil {
+			&run.UnreleasedInputs, &run.OpenRecoveryCase, &run.Traceparent, &run.Tracestate); err != nil {
 			return nil, fmt.Errorf("decode isolated run: %w", err)
 		}
 		result = append(result, run)

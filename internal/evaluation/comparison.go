@@ -3,6 +3,7 @@ package evaluation
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/planner"
@@ -31,6 +32,8 @@ type GroupTotals struct {
 	Rate          *float64    `json:"matched_pass_rate,omitempty"`
 	ExecutionMS   MetricTotal `json:"execution_ms"`
 	ModelCalls    MetricTotal `json:"model_calls"`
+	TotalTokens   MetricTotal `json:"total_tokens"`
+	CostUSDMicros MetricTotal `json:"cost_usd_micros"`
 	MCPCalls      MetricTotal `json:"mcp_calls"`
 }
 
@@ -48,12 +51,13 @@ type PairResult struct {
 }
 
 type PairSide struct {
-	Step    string                      `json:"step_key"`
-	Attempt string                      `json:"attempt_id,omitempty"`
-	Profile *contract.ComparisonProfile `json:"comparison,omitempty"`
-	TaskID  string                      `json:"harness_run_id,omitempty"`
-	Status  string                      `json:"status"`
-	Reason  string                      `json:"reason,omitempty"`
+	OperationID string                      `json:"task_id,omitempty"`
+	Step        string                      `json:"step_key"`
+	Attempt     string                      `json:"attempt_id,omitempty"`
+	Profile     *contract.ComparisonProfile `json:"comparison,omitempty"`
+	TaskID      string                      `json:"harness_run_id,omitempty"`
+	Status      string                      `json:"status"`
+	Reason      string                      `json:"reason,omitempty"`
 }
 
 // FreezeComparisons joins the exact Run attempts to the plan's step keys.
@@ -62,6 +66,21 @@ func FreezeComparisons(pairs []planner.ModelPair, steps map[string]planner.Execu
 	var results []TaskComparison
 	indexes := make(map[contract.Ref]int)
 	baselines := make(map[contract.Ref]planner.ModelPair)
+	graders := make(map[string]planner.ExecutionStep)
+	for _, step := range steps {
+		if src := step.Binding.ScoreFrom; src != nil {
+			// Step IDs differ across repeats. Compare the frozen scoring
+			// conditions without changing the plan's source reference.
+			copied := *src
+			copied.Step = ""
+			step.Binding.ScoreFrom = &copied
+			graders[src.Step] = step
+		}
+	}
+	sameGrader := func(x, y string) bool {
+		a, b := graders[x], graders[y]
+		return sameTrial(a, b) && reflect.DeepEqual(a.Limits, b.Limits)
+	}
 	for _, pair := range pairs {
 		if pair.Task == nil {
 			continue
@@ -79,7 +98,8 @@ func FreezeComparisons(pairs []planner.ModelPair, steps map[string]planner.Execu
 			first, ok := baselines[*pair.Task]
 			if !ok {
 				baselines[*pair.Task] = pair
-			} else if !sameTrial(steps[first.A], a) || !sameTrial(steps[first.B], b) {
+			} else if !sameTrial(steps[first.A], a) || !sameTrial(steps[first.B], b) ||
+				!sameGrader(first.A, pair.A) || !sameGrader(first.B, pair.B) {
 				condition = "repetition_conditions_changed"
 			}
 		}
@@ -105,15 +125,19 @@ func comparisonMismatch(a, b planner.ExecutionStep) string {
 		return "tools_version_changed"
 	case x.Environment != y.Environment:
 		return "environment_changed"
-	case x.ContextField != y.ContextField || a.Target != b.Target || !reflect.DeepEqual(a.Binding, b.Binding):
+	case x.RequireTrace != y.RequireTrace || x.ContextField != y.ContextField || a.Target != b.Target || !reflect.DeepEqual(a.Binding, b.Binding):
 		return "binding_changed"
 	}
-	var left, right map[string]json.RawMessage
+	// Compare decoded values, as sent to the tool. Model inputs contain only
+	// strings, booleans and integers within the exact JSON safe range.
+	var left, right map[string]any
 	if json.Unmarshal(a.Parameters["input"].Value, &left) != nil || json.Unmarshal(b.Parameters["input"].Value, &right) != nil {
 		return "missing_input"
 	}
 	field := x.ContextField
-	if left[field] == nil || right[field] == nil || reflect.DeepEqual(left[field], right[field]) {
+	contextA, _ := left[field].(string)
+	contextB, _ := right[field].(string)
+	if strings.TrimSpace(contextA) == "" || strings.TrimSpace(contextB) == "" || contextA == contextB {
 		return "missing_context_contrast"
 	}
 	delete(left, field)
@@ -124,36 +148,80 @@ func comparisonMismatch(a, b planner.ExecutionStep) string {
 	return ""
 }
 
-func (r *Result) evaluateComparisons() {
-	if len(r.Comparisons) == 0 {
-		return
-	}
+// Resolve each side once. Only the bound observations may affect both its
+// totals and the check for an execution reused elsewhere in the same Run.
+func (r *Result) bindComparisonSides() map[string]bool {
 	type binding struct{ step, attempt string }
 	checks := make(map[binding]RecordCheck, len(r.Assertions))
 	for _, check := range r.Assertions {
-		checks[binding{check.Step, check.AttemptID}] = check
+		key := binding{check.Step, check.AttemptID}
+		if _, found := checks[key]; found {
+			// Conflicting checks must not select a verdict by arrival order.
+			checks[key] = RecordCheck{}
+			continue
+		}
+		checks[key] = check
 	}
 	tasks := observationsByStep(r.Remote)
-	counts := make(map[string]int, len(r.Remote))
-	for _, task := range r.Remote {
-		counts[task.TaskID]++
+	unpaired := r.observationsForAssertions()
+	handles, attempts := make(map[string]string), make(map[string]string)
+	reused := make(map[string]bool)
+	claim := func(owners map[string]string, id, step string) {
+		if id == "" {
+			return
+		}
+		if other, found := owners[id]; found {
+			reused[other], reused[step] = true, true
+		} else {
+			owners[id] = step
+		}
 	}
 	addSide := func(group *GroupTotals, side *PairSide) {
-		task, issue := originalObservation(tasks[side.Step], side.Attempt)
-		check, ok := checks[binding{side.Step, side.Attempt}]
-		if !ok {
+		observations := tasks[side.Step]
+		task, issue := originalObservation(observations, side.Attempt)
+		attempt := side.Attempt
+		if attempt == "" {
+			attempt = task.AttemptID
+		}
+		check, ok := checks[binding{side.Step, attempt}]
+		if !ok && len(observations) == 1 {
 			check = checks[binding{step: side.Step}]
 		}
 		group.add(side, task, check, issue)
+		claim(handles, task.RemoteID(), side.Step)
+		claim(attempts, attempt, side.Step)
 	}
 	for i := range r.Comparisons {
 		group := &r.Comparisons[i]
 		group.A, group.B = GroupTotals{}, GroupTotals{}
-		group.Comparable, group.Excluded, group.Delta = 0, 0, nil
 		for j := range group.Pairs {
 			pair := &group.Pairs[j]
 			addSide(&group.A, &pair.A)
 			addSide(&group.B, &pair.B)
+			delete(unpaired, pair.A.Step)
+			delete(unpaired, pair.B.Step)
+		}
+	}
+	// A step outside the comparison can also claim either execution identity.
+	for _, observations := range unpaired {
+		for _, task := range observations {
+			claim(handles, task.RemoteID(), task.Step)
+			claim(attempts, task.AttemptID, task.Step)
+		}
+	}
+	return reused
+}
+
+func (r *Result) evaluateComparisons() {
+	if len(r.Comparisons) == 0 {
+		return
+	}
+	reused := r.bindComparisonSides()
+	for i := range r.Comparisons {
+		group := &r.Comparisons[i]
+		group.Comparable, group.Excluded, group.Delta = 0, 0, nil
+		for j := range group.Pairs {
+			pair := &group.Pairs[j]
 			pair.Exclusion = pair.Condition
 			if pair.Exclusion == "" {
 				switch {
@@ -161,7 +229,7 @@ func (r *Result) evaluateComparisons() {
 					pair.Exclusion = "a_" + pair.A.Status
 				case !pair.B.valid():
 					pair.Exclusion = "b_" + pair.B.Status
-				case counts[pair.A.TaskID] != 1 || counts[pair.B.TaskID] != 1 || pair.A.Attempt == pair.B.Attempt:
+				case reused[pair.A.Step] || reused[pair.B.Step]:
 					pair.Exclusion = "reused_execution"
 				}
 			}
@@ -197,7 +265,7 @@ func (m *MetricTotal) add(value *int64) {
 
 func (g *GroupTotals) add(side *PairSide, task RemoteObservation, check RecordCheck, bindingIssue string) {
 	g.Planned++
-	side.TaskID = task.TaskID
+	side.TaskID, side.OperationID = task.TaskID, task.OperationID
 	side.Status, side.Reason = check.Status, check.Reason
 	if bindingIssue != "" {
 		side.Status, side.Reason = "unverified", bindingIssue
@@ -208,11 +276,13 @@ func (g *GroupTotals) add(side *PairSide, task RemoteObservation, check RecordCh
 		g.ExecutionMS.add(task.Facts.ExecutionMS)
 		g.ModelCalls.add(task.Facts.ModelCalls)
 		g.MCPCalls.add(task.Facts.MCPCalls)
+		g.TotalTokens.add(task.Facts.TotalTokens)
+		g.CostUSDMicros.add(task.Facts.CostUSDMicros)
 		if task.Facts.ExecutionMS != nil || task.Facts.WorkerExitConfirmed != nil && *task.Facts.WorkerExitConfirmed {
 			g.Executed++
 		}
 	}
-	if side.Attempt == "" || task.TaskID == "" || task.Status != "succeeded" {
+	if task.RemoteID() == "" || task.Status != "succeeded" {
 		side.Status = "incomplete"
 		if task.Status != "" {
 			side.Reason = task.Status
@@ -220,7 +290,12 @@ func (g *GroupTotals) add(side *PairSide, task RemoteObservation, check RecordCh
 		g.Incomplete++
 		return
 	}
-	if check.TaskID != task.TaskID {
+	if side.Profile != nil && side.Profile.RequireTrace && (task.Facts == nil || task.Facts.TraceID == "") {
+		side.Status, side.Reason = "unverified", "required_trace_missing"
+		g.Unverified++
+		return
+	}
+	if check.TaskID != task.TaskID || check.OperationID != task.OperationID {
 		side.Status, side.Reason = "unverified", "missing_bound_assertion"
 	}
 	switch side.Status {

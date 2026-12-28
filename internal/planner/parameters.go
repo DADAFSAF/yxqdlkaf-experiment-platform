@@ -29,10 +29,9 @@ type ParameterBounds struct {
 	Maximum *float64
 }
 
-// ParameterPolicy permits named overrides and sets deployment hard limits.
+// ParameterPolicy sets deployment hard limits.
 type ParameterPolicy struct {
-	AllowOverride map[string]bool
-	HardBounds    map[string]ParameterBounds
+	HardBounds map[string]ParameterBounds
 }
 
 // EffectiveParameter retains the normalized value, source and declared unit.
@@ -51,7 +50,7 @@ func ResolveParameters(step string, schema map[string]contract.Parameter, saved,
 		}
 	}
 	for _, name := range sortedKeys(overrides) {
-		if _, known := schema[name]; !known || !policy.AllowOverride[name] {
+		if _, known := schema[name]; !known || !schema[name].AllowOverride {
 			return nil, parameterError(step, name, "parameter override is not allowed")
 		}
 	}
@@ -229,7 +228,10 @@ func checkFrozenParameters(step ExecutionStep, schema map[string]contract.Parame
 		}
 	}
 	for _, name := range sortedKeys(schema) {
-		if _, ok := step.Parameters[name]; !ok && schema[name].Required {
+		// A compatible declaration may add a defaulted field after freeze.
+		// Its default belongs only to new previews, even for required fields.
+		spec := schema[name]
+		if _, ok := step.Parameters[name]; !ok && spec.Required && spec.Default == nil {
 			return parameterError(step.ID, name, "required value absent from frozen plan")
 		}
 	}

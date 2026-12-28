@@ -13,6 +13,8 @@ type modelAllowance struct {
 	reservations map[string]*contract.ModelReservation
 	held         map[string]bool
 	exhausted    bool
+	invalidUsage bool
+	optional     map[string]bool
 }
 
 func newModelAllowance(plan planner.Execution) *modelAllowance {
@@ -21,6 +23,7 @@ func newModelAllowance(plan planner.Execution) *modelAllowance {
 		return a
 	}
 	a.remaining = plan.ModelBudget.Limit
+	a.optional = map[string]bool{}
 	for _, step := range plan.Steps {
 		if n := step.Limits["model_calls"]; n > 0 {
 			a.reservations[step.ID] = &contract.ModelReservation{First: step.ID, PerStep: n}
@@ -30,6 +33,27 @@ func newModelAllowance(plan planner.Execution) *modelAllowance {
 		reservation := a.reservations[pair.A]
 		reservation.Second = pair.B
 		a.reservations[pair.B] = reservation
+	}
+	for _, step := range plan.Steps {
+		src := step.Binding.ScoreFrom
+		if src == nil {
+			continue
+		}
+		score := a.reservations[step.ID]
+		score.Scores = src.Step
+		if src.Optional {
+			a.optional[step.ID] = true
+			continue
+		}
+		parent := a.reservations[src.Step]
+		if parent != nil {
+			if parent.First == src.Step {
+				parent.FirstScore = step.ID
+			} else {
+				parent.SecondScore = step.ID
+			}
+			parent.PerScore = score.PerStep
+		}
 	}
 	return a
 }
@@ -52,21 +76,29 @@ func (a *modelAllowance) reserve(step string) (*contract.ModelReservation, bool)
 	if a.held[step] {
 		return r, true
 	}
-	if a.exhausted || step != r.First {
+	if a.invalidUsage || a.exhausted && !a.optional[step] || step != r.First || r.Scores != "" && !a.optional[step] {
 		return nil, false
 	}
-	required := r.PerStep
-	if r.Second != "" {
-		required += r.PerStep
+	members := [...]string{step, r.Second, r.FirstScore, r.SecondScore}
+	left := a.remaining
+	for _, id := range members {
+		if id == "" {
+			continue
+		}
+		cost := a.reservations[id].PerStep
+		if cost > left {
+			if !a.optional[step] {
+				a.exhausted = true
+			}
+			return nil, false
+		}
+		left -= cost
 	}
-	if required > a.remaining {
-		a.exhausted = true
-		return nil, false
-	}
-	a.remaining -= required
-	a.held[step] = true
-	if r.Second != "" {
-		a.held[r.Second] = true
+	a.remaining = left
+	for _, id := range members {
+		if id != "" {
+			a.held[id] = true
+		}
 	}
 	return r, true
 }
@@ -89,7 +121,7 @@ func (a *modelAllowance) settle(c persistence.TrafficCompletion) {
 	}
 	used := *facts.ModelCalls
 	if used < 0 || used > limit {
-		a.exhausted = true
+		a.invalidUsage = true
 		return
 	}
 	a.remaining += limit - used

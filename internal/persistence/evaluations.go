@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/artifact"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/evaluation"
 )
 
@@ -58,7 +60,7 @@ func (e Evaluations) Begin(ctx context.Context, id string, limit int) (evaluatio
 	err := e.DB.QueryRowContext(ctx, `
 		UPDATE evaluations e SET
 			state=CASE WHEN recovery_attempts >= $2 THEN 'failed' ELSE 'running' END,
-			failure_code=CASE WHEN recovery_attempts >= $2 THEN COALESCE(failure_code,'evaluation_attempts_exhausted') ELSE NULL END,
+			failure_code=CASE WHEN recovery_attempts >= $2 THEN COALESCE(failure_code,'evaluation_attempts_exhausted') ELSE failure_code END,
 			recovery_attempts=LEAST(recovery_attempts+1,$2)
 		WHERE evaluation_id=$1 AND state IN ('pending','running')
 			AND EXISTS (SELECT 1 FROM runs r WHERE r.run_id=e.run_id AND `+evaluationReadySQL+`)
@@ -86,8 +88,11 @@ func (e Evaluations) FindEvidence(ctx context.Context, runID, id string) (evalua
 	var version int64
 	err := e.DB.QueryRowContext(ctx, `
 		SELECT v.evidence_id,COALESCE(v.step_key,''),a.file_id,a.version FROM evidence v JOIN artifacts a
-			ON a.artifact_id=v.artifact_id AND `+producedEvidenceSQL+`
+			ON a.artifact_id=v.artifact_id AND `+boundEvidenceSQL+`
 		WHERE v.run_id=$1 AND v.evidence_id=$2`, runID, id).Scan(&result.ID, &result.StepKey, &result.File.ID, &version)
+	if errors.Is(err, sql.ErrNoRows) {
+		return evaluation.Evidence{}, artifact.ErrNotIndexed
+	}
 	if err != nil {
 		return evaluation.Evidence{}, fmt.Errorf("read fixed recording evidence: %w", err)
 	}
@@ -109,9 +114,36 @@ func matchesEvidenceList(ids []string, items []evaluation.EvidenceResult) bool {
 	return true
 }
 
+// Older initial jobs have only evidence IDs. New snapshots also bind the
+// step, the file version and the event cutoff accepted for this evaluation.
+func matchesFrozenEvidence(fixed []byte, ids []string, result evaluation.Result) bool {
+	var input struct {
+		Pinned     []evaluation.EvidenceResult `json:"evidence_snapshot"`
+		ThroughSeq int64                       `json:"through_seq"`
+	}
+	if json.Unmarshal(fixed, &input) != nil || !matchesEvidenceList(ids, result.Evidence) ||
+		input.ThroughSeq != result.ThroughSeq || !slices.Equal(input.Pinned, result.Pinned) {
+		return false
+	}
+	if input.Pinned == nil && input.ThroughSeq == 0 {
+		return true
+	}
+	if len(input.Pinned) != len(ids) {
+		return false
+	}
+	for i, pin := range input.Pinned {
+		item := result.Evidence[i]
+		if !pin.ValidSnapshot() || pin.Evidence != item.Evidence || pin.BindingMissing != item.BindingMissing ||
+			(pin.Status != "available" && pin.Status != item.Status) {
+			return false
+		}
+	}
+	return true
+}
+
 // Publish commits one immutable report and corresponding evaluation dimensions together.
 func (e Evaluations) Publish(ctx context.Context, job evaluation.Job, result evaluation.Result) error {
-	if !matchesEvidenceList(job.EvidenceIDs, result.Evidence) {
+	if !matchesFrozenEvidence(job.FixedInputs, job.EvidenceIDs, result) {
 		return errPublication
 	}
 	body, err := json.Marshal(result)

@@ -34,7 +34,8 @@ func (c *ResponseCounts) Add(seq, failed, responses int64) {
 }
 
 func (c ResponseCounts) valid() bool {
-	return c.First > 0 && c.Last >= c.First && c.Count > 0 && c.Count <= c.Last-c.First+1 && c.Responses > 0 && c.Responses <= 1<<53-1 && c.Failed >= 0 && c.Failed <= c.Responses
+	return c.First > 0 && c.Last >= c.First && c.Count > 0 && c.Count <= c.Last-c.First+1 &&
+		(c.Count != 1 || c.First == c.Last) && c.Responses > 0 && c.Responses <= 1<<53-1 && c.Failed >= 0 && c.Failed <= c.Responses
 }
 
 // RateSpan requires evidence for both phases and a confirmed intervention.
@@ -51,6 +52,15 @@ func (p *LoadIntervention) RateSpan(phase string) (ResponseCounts, time.Time, ti
 	width := time.Duration(r.WidthMS) * time.Millisecond
 	span := time.Duration(a.Count) * width
 	if p.StableEnd.Sub(p.StableStart) != time.Duration(p.Windows.Count)*width || p.StableStart.Add(span).After(p.RuleAcceptedAt) || p.RecoveryStart.Sub(p.StableStart)%width != 0 {
+		return empty, time.Time{}, 0, false
+	}
+	// Other events may be interleaved, but each window and the fault start
+	// need distinct sequence numbers. Both spans are anchored at their start.
+	offset := int64(p.RecoveryStart.Sub(p.StableStart) / width)
+	between := offset - a.Count
+	after := p.Windows.Count - offset - b.Count
+	if between < 0 || between > b.First-a.Last-2 || after < 0 || after > p.Windows.LastSeq-b.Last ||
+		(after == 0 && b.Last != p.Windows.LastSeq) {
 		return empty, time.Time{}, 0, false
 	}
 	switch phase {

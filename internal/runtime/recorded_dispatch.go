@@ -58,8 +58,12 @@ func (r RecordedDispatch) Start(ctx context.Context, call contract.StartCall) (D
 	if err := r.Ledger.RecordCall(ctx, audit); err != nil {
 		return DispatchOutcome{}, err
 	}
+	// A successful write can race cancellation or evidence expiry.
+	if err := call.Permit.Check(ctx, call.Identity()); err != nil {
+		return r.refused(ctx, audit, err)
+	}
 	reply, err := r.Router.Start(ctx, call)
-	fact := contract.ReceiptFact{Call: audit, ResultID: "returned", Delivery: reply.Delivery, StartHandle: reply.Handle,
+	fact := contract.ReceiptFact{Call: audit, ResultID: "returned", Delivery: reply.Delivery, StartHandle: reply.Handle, Software: reply.Software, Timing: reply.Timing,
 		ObservedAt: reply.ObservedAt, ErrorCode: resultErrorCode(err)}
 	out, storeErr := r.store(ctx, fact, err)
 	out.Process = reply.Process
@@ -77,8 +81,20 @@ func (r RecordedDispatch) Control(ctx context.Context, call contract.ControlCall
 	if err := r.Ledger.RecordCall(ctx, audit); err != nil {
 		return DispatchOutcome{}, err
 	}
+	if err := ctx.Err(); err != nil {
+		return r.refused(ctx, audit, err)
+	}
+	if !time.Now().Before(audit.Deadline) {
+		return r.refused(ctx, audit, context.DeadlineExceeded)
+	}
 	reply, err := r.Router.Control(ctx, call)
 	return r.store(ctx, controlFact(audit, reply, err), err)
+}
+
+// refused records non-delivery for this call only. The original operation
+// can still be running, so this receipt contains no state or release proof.
+func (r RecordedDispatch) refused(ctx context.Context, call contract.ExecutionCall, cause error) (DispatchOutcome, error) {
+	return r.store(ctx, contract.ReceiptFact{Call: call, ResultID: "returned", Delivery: contract.NotDispatched, ObservedAt: time.Now().UTC(), ErrorCode: resultErrorCode(cause)}, cause)
 }
 
 type outageController interface {
@@ -123,8 +139,12 @@ func (r RecordedDispatch) backfillStop(ctx context.Context, stop unrecordedStop)
 }
 
 func controlFact(call contract.ExecutionCall, reply contract.ControlReceipt, err error) contract.ReceiptFact {
+	code := resultErrorCode(err)
+	if err == nil && reply.Snapshot != nil && reply.Snapshot.Exited && reply.Snapshot.Reclaimed {
+		code = reply.Snapshot.ToolFailure.Code()
+	}
 	return contract.ReceiptFact{Call: call, ResultID: "returned", Delivery: reply.Delivery, Snapshot: reply.Snapshot,
-		ObservedAt: reply.ObservedAt, ErrorCode: resultErrorCode(err)}
+		ObservedAt: reply.ObservedAt, ErrorCode: code}
 }
 
 func (r RecordedDispatch) store(ctx context.Context, fact contract.ReceiptFact, originalErr error) (DispatchOutcome, error) {
@@ -141,14 +161,38 @@ func (r RecordedDispatch) persist(ctx context.Context, outcome DispatchOutcome) 
 	return outcome, outcome.toolErr
 }
 
+// Only fixed local codes can replace the generic non-delivery reason.
+func notDispatchedCode(code, fallback string) string {
+	switch code {
+	case "namespace_unavailable", "image_unavailable", "credential_unavailable", "tool_unavailable", "tool_mismatch", "engine_unavailable", "deadline_exceeded", "canceled", "original_control_binding_unavailable":
+		return code
+	default:
+		return fallback
+	}
+}
+
 func resultErrorCode(err error) string {
 	switch {
 	case err == nil:
 		return ""
-	case errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, contract.ErrControlBindingUnavailable):
+		return "original_control_binding_unavailable"
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, ErrLaunchExpired):
 		return "deadline_exceeded"
-	case errors.Is(err, context.Canceled):
+	case errors.Is(err, context.Canceled), errors.Is(err, ErrLaunchClosed):
 		return "canceled"
+	case errors.Is(err, contract.ErrCredentialUnavailable):
+		return "credential_unavailable"
+	case errors.Is(err, contract.ErrNamespaceUnavailable):
+		return "namespace_unavailable"
+	case errors.Is(err, contract.ErrImageUnavailable):
+		return "image_unavailable"
+	case errors.Is(err, contract.ErrToolMismatch):
+		return "tool_mismatch"
+	case errors.Is(err, contract.ErrToolUnavailable):
+		return "tool_unavailable"
+	case errors.Is(err, contract.ErrEngineUnavailable):
+		return "engine_unavailable"
 	default:
 		return "execution_call_failed"
 	}

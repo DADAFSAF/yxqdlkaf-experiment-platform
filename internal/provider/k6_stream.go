@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -92,60 +93,86 @@ func (p k6Pipe) Write(b []byte) (int, error) {
 	return n, nil
 }
 
-func (s *LoadStream) point(line []byte) error {
-	var record struct {
-		Type, Metric string
-		Data         json.RawMessage
+// k6Fields rejects case aliases of protocol keys without restricting custom tags.
+func k6Fields(raw []byte, keys ...string) map[string]json.RawMessage {
+	fields := UniqueObjectFields(raw)
+	for name := range fields {
+		for _, key := range keys {
+			if name != key && strings.EqualFold(name, key) {
+				return nil
+			}
+		}
 	}
-	if json.Unmarshal(line, &record) != nil || record.Metric == "" || (record.Type != "Metric" && record.Type != "Point") {
+	return fields
+}
+
+func (s *LoadStream) point(line []byte) error {
+	record := k6Fields(line, "metric", "type", "data")
+	var kind, metric string
+	if json.Unmarshal(record["metric"], &metric) != nil || metric == "" || json.Unmarshal(record["type"], &kind) != nil || (kind != "Metric" && kind != "Point") {
 		return errors.New("invalid k6 metric envelope")
 	}
-	if record.Type != "Point" {
+	if kind != "Point" {
 		return nil
 	}
-	switch record.Metric {
+	switch metric {
 	case "pg_tick", "pg_request_starts", "dropped_iterations", "pg_http_ok", "pg_http_failed":
 	default:
 		return nil // completed HTTP responses and summaries never establish load
 	}
-	var data struct {
-		Time  time.Time
-		Value int64
-		Tags  struct {
-			Scenario  string
-			Operation string `json:"pg_operation"`
-		}
-	}
+	data := k6Fields(record["data"], "tags", "time", "value")
+	tags := k6Fields(data["tags"], "pg_operation", "scenario")
+	var operation, scenario string
+	var at time.Time
+	var value int64
 	now := s.now()
-	if json.Unmarshal(record.Data, &data) != nil || data.Tags.Operation != s.origin.OperationID || data.Tags.Scenario != "pg_load" ||
-		data.Time.Before(s.since) || data.Time.After(now) || data.Value != 1 {
+	if json.Unmarshal(tags["pg_operation"], &operation) != nil || operation == "" || operation != s.origin.OperationID ||
+		json.Unmarshal(tags["scenario"], &scenario) != nil || scenario != "pg_load" ||
+		json.Unmarshal(data["time"], &at) != nil || at.IsZero() || at.Before(s.since) || at.After(now) ||
+		json.Unmarshal(data["value"], &value) != nil || value != 1 {
 		return errors.New("invalid k6 point scope, time or counter")
 	}
-	return s.add(record.Metric, data.Time, now)
+	return s.add(metric, at, now)
+}
+
+// A marker after a gap cannot move the original sampling grid. Skip
+// wholly missing intervals in O(1); Runtime counts them from the timestamps.
+// A marker inside a window proves only its tail, never the entire window.
+func (s *LoadStream) resume(at time.Time) {
+	start := at
+	if !s.current.Start.IsZero() {
+		start = at.Add(-(at.Sub(s.current.Start) % s.width))
+	}
+	if !start.Equal(s.current.Start) {
+		s.current = contract.LoadObservation{Start: start}
+	}
+	s.current.Origin, s.current.End, s.current.Covered = s.origin, start.Add(s.width), at.Equal(start)
+	s.lastTick = at
+}
+
+// During a gap keep only the latest unsealed interval. A boundary tick
+// may arrive after its first counters. Never carry them into a later bucket.
+func (s *LoadStream) pendingCount(metric string, at time.Time) {
+	if elapsed := at.Sub(s.current.Start); elapsed >= s.width {
+		s.current = contract.LoadObservation{Start: at.Add(-(elapsed % s.width))}
+	}
+	addLoadCount(&s.current, metric)
 }
 
 func (s *LoadStream) add(metric string, at, received time.Time) error {
 	w := &s.current
-	if !w.Start.IsZero() && s.lastTick.IsZero() {
-		// A gap that ended with a non-marker does not establish coverage.
-		if metric != "pg_tick" {
-			return nil
-		}
-		if at.Before(w.Start) {
-			return errors.New("out-of-order k6 coverage marker")
-		}
-		*w = contract.LoadObservation{}
-	}
-	if w.Start.IsZero() {
-		if metric != "pg_tick" {
-			return errors.New("k6 stream did not start with a coverage marker")
-		}
-		*w = contract.LoadObservation{Origin: s.origin, Start: at, End: at.Add(s.width)}
-		s.lastTick = at
-		return nil
-	}
 	if at.Before(w.Start) {
 		return errors.New("late point for sealed k6 window")
+	}
+	if s.lastTick.IsZero() {
+		if metric == "pg_tick" {
+			s.resume(at)
+		} else if w.Start.IsZero() {
+			return errors.New("k6 stream did not start with a coverage marker")
+		} else {
+			s.pendingCount(metric, at)
+		}
+		return nil
 	}
 	if !at.Before(w.End) {
 		// An iteration can issue its measured request after a boundary.
@@ -155,7 +182,8 @@ func (s *LoadStream) add(metric string, at, received time.Time) error {
 			addLoadCount(&s.next, metric)
 			return nil
 		}
-		w.Covered = metric == "pg_tick" && at.Sub(s.lastTick) <= s.width
+		continuous := metric == "pg_tick" && at.Sub(s.lastTick) <= s.width
+		w.Covered = w.Covered && continuous
 		if !w.Covered {
 			// Partial point counts are not measurements of the entire window.
 			w.Starts, w.Dropped, w.Responses, w.Failed = 0, 0, 0, 0
@@ -167,14 +195,19 @@ func (s *LoadStream) add(metric string, at, received time.Time) error {
 			return errors.New("k6 observation queue overflow")
 		}
 		start := w.End
-		if !w.Covered {
-			start = at
-			s.lastTick = time.Time{}
-			s.next = contract.LoadObservation{}
-		}
 		*w = s.next
-		w.Origin, w.Start, w.End = s.origin, start, start.Add(s.width)
 		s.next = contract.LoadObservation{}
+		if !continuous {
+			w.Start = start
+			s.lastTick = time.Time{}
+			if metric == "pg_tick" {
+				s.resume(at)
+			} else {
+				s.pendingCount(metric, at)
+			}
+			return nil
+		}
+		w.Origin, w.Start, w.End, w.Covered = s.origin, start, start.Add(s.width), true
 	}
 	switch metric {
 	case "pg_tick":

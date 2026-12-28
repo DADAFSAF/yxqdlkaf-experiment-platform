@@ -87,6 +87,20 @@ func requestMaintenance(ctx context.Context, state, action string, limit time.Du
 		}
 		return fmt.Errorf("maintenance returned %d: %s", response.StatusCode, msg)
 	}
-	_, err = io.Copy(out, response.Body)
+	const limitBytes = 64 << 10
+	body, err := io.ReadAll(io.LimitReader(response.Body, limitBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(body) > limitBytes || !validMaintenanceReceipt(action, body) {
+		return errors.New("maintenance result unconfirmed: invalid receipt")
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	n, err := out.Write(body)
+	if err == nil && n != len(body) {
+		return io.ErrShortWrite
+	}
 	return err
 }

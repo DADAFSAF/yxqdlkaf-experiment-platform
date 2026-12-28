@@ -157,11 +157,11 @@ func insertUpload(ctx context.Context, tx *sql.Tx, c artifact.Record, fileID str
 	err := tx.QueryRowContext(ctx, `
 		INSERT INTO artifacts (
 			artifact_id,file_id,version,kind,schema_version,original_name,requested_file_id,body_key,sha256,
-			size_bytes,published_at,expires_at,availability,upload_key,request_digest,upload_project_id
-		) VALUES ($1,$2,$3,$4,$5,$6,NULLIF($7,''),$8,$9,$10,$11,$12,'available',$13,$14,NULLIF($15,''))
+			size_bytes,published_at,expires_at,availability,upload_key,request_digest,upload_project_id,retained
+		) VALUES ($1,$2,$3,$4,$5,$6,NULLIF($7,''),$8,$9,$10,$11,$12,'available',$13,$14,NULLIF($15,''),$16)
 		ON CONFLICT (upload_key) DO NOTHING RETURNING artifact_id`,
 		newRecordID(), fileID, version, c.Kind.ID, c.Kind.Version, c.OriginalName, c.RequestedFileID, c.Body.Key,
-		c.Body.SHA256, c.Body.SizeBytes, published, expires, c.Identity.UploadKey, c.RequestDigest, c.ProjectID).Scan(&id)
+		c.Body.SHA256, c.Body.SizeBytes, published, expires, c.Identity.UploadKey, c.RequestDigest, c.ProjectID, c.Kind.ID == "project-script" || c.Kind.ID == "parameter-template").Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return artifact.ErrPublicationConflict
 	}

@@ -44,6 +44,11 @@ type Body struct {
 	Integrity
 }
 
+// Valid checks the stored identity even when the point intentionally omits the body.
+func (b Body) Valid() bool {
+	return isHex(b.Key, 16) && b.Integrity.valid()
+}
+
 // LocalStore holds an open handle to a deployment-owned volume. Create it with
 // OpenLocalStore and close it once publication and read operations have drained.
 type LocalStore struct {
@@ -159,7 +164,7 @@ func writeBody(ctx context.Context, temp *os.File, source io.Reader, limit int64
 // OpenVerified verifies indexed metadata against the actual file and rewinds the
 // same descriptor. The caller owns the returned reader and must close it.
 func (s *LocalStore) OpenVerified(ctx context.Context, body Body) (io.ReadCloser, error) {
-	if !isHex(body.Key, 16) || !body.Integrity.valid() {
+	if !body.Valid() {
 		return nil, ErrInvalidBody
 	}
 	file, err := s.openBody(body.Key)
@@ -193,9 +198,11 @@ func (s *LocalStore) openBody(key string) (*os.File, error) {
 		return nil, fmt.Errorf("open artifact body: %w", err)
 	}
 	opened, err := file.Stat()
-	if err != nil || !os.SameFile(info, opened) {
-		file.Close()
-		return nil, errors.Join(ErrIntegrity, err)
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("stat opened artifact body: %w", err), file.Close())
+	}
+	if !os.SameFile(info, opened) {
+		return nil, errors.Join(ErrIntegrity, file.Close())
 	}
 	return file, nil
 }

@@ -15,12 +15,17 @@ import (
 func RegisterScenarios(mux *http.ServeMux, repository interface {
 	scenario.Store
 	scenario.HistoryReader
-}, readOnly bool) error {
+}, readOnly bool, referenceMappers ...map[scenario.Ref]scenario.StepReferenceMapper) error {
 	if mux == nil || repository == nil {
 		return errors.New("scenario routes require a repository")
 	}
-	handler := scenarioRoutes{service: scenario.Service{Store: repository}, readOnly: readOnly}
+	service := scenario.Service{Store: repository}
+	if len(referenceMappers) > 0 {
+		service.MapStepReferences = referenceMappers[0]
+	}
+	handler := scenarioRoutes{service: service, readOnly: readOnly}
 	mux.HandleFunc("GET /api/v3/scenarios", scenarioHistory(repository))
+	mux.HandleFunc("POST /api/v3/scenarios/import-steps", handler.importSteps)
 	mux.HandleFunc("POST /api/v3/scenarios", handler.create)
 	mux.HandleFunc("POST /api/v3/scenarios/{id}/versions", handler.revise)
 	mux.HandleFunc("GET /api/v3/scenarios/{id}/versions/{version}", handler.get)
@@ -183,4 +188,31 @@ func writeScenarioError(w http.ResponseWriter, err error) {
 	default:
 		writeError(w, http.StatusServiceUnavailable, "persistence_unavailable")
 	}
+}
+
+func (s scenarioRoutes) importSteps(w http.ResponseWriter, r *http.Request) {
+	if s.readOnly {
+		writeError(w, http.StatusServiceUnavailable, "read_only")
+		return
+	}
+	if r.URL.RawQuery != "" {
+		writeError(w, 400, "invalid_scenario_query")
+		return
+	}
+	var req scenario.StepImport
+	if !decodeJSONRequest(w, r, &fixedRequest{&req}, "invalid_scenario_json", "scenario_body_too_large") {
+		return
+	}
+	if !validSelector(req.Source.ID) || !validSelector(req.Source.Version) {
+		writeError(w, 400, "exact_scenario_versions_required")
+		return
+	}
+	steps, err := s.service.ImportSteps(r.Context(), req)
+	if err != nil {
+		writeScenarioError(w, err)
+		return
+	}
+	writeJSON(w, 200, struct {
+		Steps []scenario.Step `json:"steps"`
+	}{steps})
 }

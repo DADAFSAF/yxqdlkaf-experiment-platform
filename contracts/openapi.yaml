@@ -1,0 +1,2558 @@
+openapi: 3.0.3
+info:
+  title: 练兵场 V3
+  version: 3.0.0
+servers:
+  - url: /api/v3
+paths:
+  /capabilities:
+    get:
+      operationId: listCapabilities
+      summary: 按分类和标签查能力
+      parameters:
+        - $ref: "#/components/parameters/query_category"
+        - $ref: "#/components/parameters/query_tag"
+        - $ref: "#/components/parameters/query_q"
+        - $ref: "#/components/parameters/query_offset"
+        - $ref: "#/components/parameters/query_limit"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Capabilities"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /capabilities/{id}/versions/{version}:
+    get:
+      operationId: getCapability
+      summary: 读取能力版本
+      parameters:
+        - $ref: "#/components/parameters/path_id_required"
+        - $ref: "#/components/parameters/path_version_required"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Capability"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /scenarios:
+    get:
+      operationId: listScenarios
+      summary: 场景历史，游标须成对传递
+      parameters:
+        - $ref: "#/components/parameters/query_project_id"
+        - $ref: "#/components/parameters/query_q"
+        - $ref: "#/components/parameters/query_limit"
+        - $ref: "#/components/parameters/query_before_id"
+        - $ref: "#/components/parameters/query_before_version"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/History"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    post:
+      operationId: createScenario
+      summary: 保存新场景
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Scenario"
+      responses:
+        "201":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScenarioVersion"
+        "409":
+          description: 状态、版本或请求冲突，按 code 区分
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: 当前不可用，结果不明时保留原请求键
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /scenarios/import-steps:
+    post:
+      operationId: importSteps
+      summary: 展开已保存的步骤
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ImportSteps"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Steps"
+        "409":
+          description: 状态、版本或请求冲突，按 code 区分
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: 当前不可用，结果不明时保留原请求键
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /scenarios/{id}/versions:
+    post:
+      operationId: reviseScenario
+      summary: 按基准版本追加配置
+      parameters:
+        - $ref: "#/components/parameters/path_id_required"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Revise"
+      responses:
+        "201":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScenarioVersion"
+        "409":
+          description: 状态、版本或请求冲突，按 code 区分
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: 当前不可用，结果不明时保留原请求键
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /scenarios/{id}/versions/{version}:
+    get:
+      operationId: getScenario
+      summary: 读取指定场景版本
+      parameters:
+        - $ref: "#/components/parameters/path_id_required"
+        - $ref: "#/components/parameters/path_version_required"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScenarioVersion"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /scenarios/compare:
+    get:
+      operationId: compareScenarios
+      summary: 对照两份固定版本
+      parameters:
+        - $ref: "#/components/parameters/query_left_id_required"
+        - $ref: "#/components/parameters/query_left_version_required"
+        - $ref: "#/components/parameters/query_right_id_required"
+        - $ref: "#/components/parameters/query_right_version_required"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Comparison"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /plans:
+    post:
+      operationId: freezePlan
+      summary: 预检冻结或刷新原样重发计划
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Preview"
+      responses:
+        "201":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Plan"
+        "409":
+          description: 状态、版本或请求冲突，按 code 区分
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          description: 计划或绑定不符合约束
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: 当前不可用，结果不明时保留原请求键
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+      description: 刷新原样重发计划时只传 retry_of 与 source_plan_id。
+  /plans/{id}:
+    get:
+      operationId: getPlan
+      summary: 读取冻结计划
+      parameters:
+        - $ref: "#/components/parameters/path_id_required"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Plan"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /runs:
+    get:
+      operationId: listRuns
+      summary: 演练历史
+      parameters:
+        - $ref: "#/components/parameters/query_q"
+        - $ref: "#/components/parameters/query_offset"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Page"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    post:
+      operationId: submitRun
+      summary: 提交演练，结果不明时原键原文重试
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: 冻结计划的 submission_generation 加冒号和本次唯一请求键。查回时复用原值。
+          schema:
+            type: string
+            pattern: ^[^:]+:.+$
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Submission"
+      responses:
+        "202":
+          description: 已受理，执行结果另行查询
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Accepted"
+        "409":
+          description: 状态、版本或请求冲突，按 code 区分
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          description: 计划或绑定不符合约束
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: 当前不可用，结果不明时保留原请求键
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+      description: plan_digest 取冻结计划返回的 digest。原样重发带 retry_of，查询原受理结果沿用原请求键和正文。
+  /runs/{id}:
+    get:
+      operationId: getRun
+      summary: 读取批次快照
+      parameters:
+        - $ref: "#/components/parameters/path_id_required"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /runs/{id}/events:
+    get:
+      operationId: listEvents
+      summary: 按原事件流增量读取
+      parameters:
+        - $ref: "#/components/parameters/path_id_required"
+        - $ref: "#/components/parameters/query_event_stream_version_required"
+        - $ref: "#/components/parameters/query_after_seq_required"
+        - $ref: "#/components/parameters/query_limit"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Events"
+        "409":
+          description: 状态、版本或请求冲突，按 code 区分
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /runs/{id}/cancel:
+    post:
+      operationId: cancelRun
+      summary: 请求停止，受理后继续核对现场
+      parameters:
+        - $ref: "#/components/parameters/path_id_required"
+        - $ref: "#/components/parameters/query_event_stream_version"
+        - $ref: "#/components/parameters/header_Idempotency_Key_required"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Cancellation"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Cancelled"
+        "202":
+          description: 已受理，执行结果另行查询
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Cancelled"
+        "409":
+          description: 状态、版本或请求冲突，按 code 区分
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: 当前不可用，结果不明时保留原请求键
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /runs/{id}/reconcile:
+    post:
+      operationId: reconcileRun
+      summary: 提交补证
+      parameters:
+        - $ref: "#/components/parameters/path_id_required"
+        - $ref: "#/components/parameters/header_Idempotency_Key_required"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Reconcile"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Reconciled"
+        "202":
+          description: 已受理，执行结果另行查询
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Reconciled"
+        "409":
+          description: 状态、版本或请求冲突，按 code 区分
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: 当前不可用，结果不明时保留原请求键
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /runs/{id}/reconciliations/{rid}:
+    get:
+      operationId: getReconciliation
+      summary: 查回原核对结果
+      parameters:
+        - $ref: "#/components/parameters/path_id_required"
+        - $ref: "#/components/parameters/path_rid_required"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Reconciled"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /runs/{id}/evidence:
+    get:
+      operationId: listEvidence
+      summary: 分页查证据
+      parameters:
+        - $ref: "#/components/parameters/path_id_required"
+        - $ref: "#/components/parameters/query_after_id"
+        - $ref: "#/components/parameters/query_limit"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EvidenceList"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /runs/{id}/evidence/{evidence_id}:
+    get:
+      operationId: getEvidence
+      summary: 查证据索引
+      parameters:
+        - $ref: "#/components/parameters/path_id_required"
+        - $ref: "#/components/parameters/path_evidence_id_required"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Evidence"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /runs/{id}/evidence/{evidence_id}/content:
+    get:
+      operationId: readEvidence
+      summary: 读取证据原文
+      parameters:
+        - $ref: "#/components/parameters/path_id_required"
+        - $ref: "#/components/parameters/path_evidence_id_required"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "409":
+          description: 状态、版本或请求冲突，按 code 区分
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "410":
+          description: 已确认到期删除
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /runs/{id}/report:
+    get:
+      operationId: getReport
+      summary: 读取指定版本或默认报告
+      parameters:
+        - $ref: "#/components/parameters/path_id_required"
+        - $ref: "#/components/parameters/query_version"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Report"
+        "409":
+          description: 状态、版本或请求冲突，按 code 区分
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /runs/{id}/evaluations:
+    get:
+      operationId: listEvaluations
+      summary: 查询评测历史
+      parameters:
+        - $ref: "#/components/parameters/path_id_required"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Evaluations"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /runs/{id}/reevaluate:
+    post:
+      operationId: reassess
+      summary: 对原证据重评
+      parameters:
+        - $ref: "#/components/parameters/path_id_required"
+        - $ref: "#/components/parameters/header_Idempotency_Key_required"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Reevaluate"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Evaluation"
+        "202":
+          description: 已受理，执行结果另行查询
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Evaluation"
+        "409":
+          description: 状态、版本或请求冲突，按 code 区分
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: 当前不可用，结果不明时保留原请求键
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /runs/{id}/measurement:
+    get:
+      operationId: getMeasurement
+      summary: 读取原报告指标
+      parameters:
+        - $ref: "#/components/parameters/path_id_required"
+        - $ref: "#/components/parameters/query_report_id_required"
+        - $ref: "#/components/parameters/query_evaluation_id_required"
+        - $ref: "#/components/parameters/query_version_required"
+        - $ref: "#/components/parameters/query_rule_version_required"
+        - $ref: "#/components/parameters/query_metric_required"
+        - $ref: "#/components/parameters/query_window"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Measurement"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /baselines:
+    post:
+      operationId: saveBaseline
+      summary: 固定基线
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Baseline"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Measurement"
+        "409":
+          description: 状态、版本或请求冲突，按 code 区分
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: 当前不可用，结果不明时保留原请求键
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /baselines/{id}:
+    get:
+      operationId: getBaseline
+      summary: 查回基线
+      parameters:
+        - $ref: "#/components/parameters/path_id_required"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Measurement"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /retrospectives:
+    get:
+      operationId: listReviews
+      summary: 查看未隐藏的复盘
+      parameters:
+        - $ref: "#/components/parameters/query_q"
+        - $ref: "#/components/parameters/query_offset"
+        - $ref: "#/components/parameters/query_run_id"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Page"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    post:
+      operationId: saveReview
+      summary: 新建或修订复盘
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Draft"
+      responses:
+        "201":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Revision"
+        "409":
+          description: 状态、版本或请求冲突，按 code 区分
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: 当前不可用，结果不明时保留原请求键
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /retrospectives/{id}:
+    get:
+      operationId: getReview
+      summary: 读取固定复盘版本
+      parameters:
+        - $ref: "#/components/parameters/path_id_required"
+        - $ref: "#/components/parameters/query_version_required"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Revision"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    delete:
+      operationId: hideReview
+      summary: 按当前版本隐藏复盘
+      parameters:
+        - $ref: "#/components/parameters/path_id_required"
+        - $ref: "#/components/parameters/query_version_required"
+      responses:
+        "204":
+          description: 成功
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /retrospectives/{id}/export:
+    get:
+      operationId: exportReview
+      summary: 导出复盘
+      parameters:
+        - $ref: "#/components/parameters/path_id_required"
+        - $ref: "#/components/parameters/query_version_required"
+      responses:
+        "200":
+          description: 成功
+          content:
+            text/markdown:
+              schema:
+                type: string
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /artifacts/retain:
+    post:
+      operationId: retainArtifact
+      summary: 保留项目上传版本或指定演练证据，重复请求返回同一版本
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RetainArtifact"
+      responses:
+        "200":
+          description: 已确认保留
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Asset"
+        "404":
+          description: 版本不属于指定项目、演练或报告
+        "409":
+          description: 清理待完成、文件缺失或校验失败
+        "410":
+          description: 已到期删除
+        "503":
+          description: 只读或无法确认写入
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /samples:
+    get:
+      operationId: listCaptures
+      summary: 按项目列出录制样本
+      parameters:
+        - $ref: "#/components/parameters/query_project_id_required"
+        - $ref: "#/components/parameters/query_offset_required"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Assets"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    post:
+      operationId: uploadCaptures
+      summary: 上传或追加录制样本
+      parameters:
+        - $ref: "#/components/parameters/query_project_id_required"
+        - $ref: "#/components/parameters/query_file_id"
+        - $ref: "#/components/parameters/header_Idempotency_Key_required"
+        - $ref: "#/components/parameters/header_X_Sample_Name"
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+        description: 按原字节上传，X-Sample-Name 使用 URL 转义的文件名。追加版本时提供原 file_id。
+      responses:
+        "201":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Asset"
+        "409":
+          description: 状态、版本或请求冲突，按 code 区分
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: 当前不可用，结果不明时保留原请求键
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /comparison-datasets:
+    get:
+      operationId: listComparisonData
+      summary: 按项目列出对比数据集
+      parameters:
+        - $ref: "#/components/parameters/query_project_id_required"
+        - $ref: "#/components/parameters/query_offset_required"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Assets"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    post:
+      operationId: uploadComparisonData
+      summary: 上传或追加对比数据集
+      parameters:
+        - $ref: "#/components/parameters/query_project_id_required"
+        - $ref: "#/components/parameters/query_file_id"
+        - $ref: "#/components/parameters/header_Idempotency_Key_required"
+        - $ref: "#/components/parameters/header_X_Sample_Name"
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+        description: 按原字节上传，X-Sample-Name 使用 URL 转义的文件名。追加版本时提供原 file_id。
+      responses:
+        "201":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Asset"
+        "409":
+          description: 状态、版本或请求冲突，按 code 区分
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: 当前不可用，结果不明时保留原请求键
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /load-datasets:
+    get:
+      operationId: listLoadData
+      summary: 按项目列出压测样本
+      parameters:
+        - $ref: "#/components/parameters/query_project_id_required"
+        - $ref: "#/components/parameters/query_offset_required"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Assets"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    post:
+      operationId: uploadLoadData
+      summary: 上传或追加压测样本
+      parameters:
+        - $ref: "#/components/parameters/query_project_id_required"
+        - $ref: "#/components/parameters/query_file_id"
+        - $ref: "#/components/parameters/header_Idempotency_Key_required"
+        - $ref: "#/components/parameters/header_X_Sample_Name"
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+        description: 按原字节上传，X-Sample-Name 使用 URL 转义的文件名。追加版本时提供原 file_id。
+      responses:
+        "201":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Asset"
+        "409":
+          description: 状态、版本或请求冲突，按 code 区分
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: 当前不可用，结果不明时保留原请求键
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /project-scripts:
+    get:
+      operationId: listScripts
+      summary: 按项目列出项目脚本
+      parameters:
+        - $ref: "#/components/parameters/query_project_id_required"
+        - $ref: "#/components/parameters/query_offset_required"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Assets"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    post:
+      operationId: uploadScripts
+      summary: 上传或追加项目脚本
+      parameters:
+        - $ref: "#/components/parameters/query_project_id_required"
+        - $ref: "#/components/parameters/query_file_id"
+        - $ref: "#/components/parameters/header_Idempotency_Key_required"
+        - $ref: "#/components/parameters/header_X_Sample_Name"
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+        description: 按原字节上传，X-Sample-Name 使用 URL 转义的文件名。追加版本时提供原 file_id。
+      responses:
+        "201":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Asset"
+        "409":
+          description: 状态、版本或请求冲突，按 code 区分
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: 当前不可用，结果不明时保留原请求键
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /project-scripts/{file_id}/versions/{version}:
+    get:
+      operationId: readScripts
+      summary: 读取固定版本的项目脚本
+      parameters:
+        - $ref: "#/components/parameters/path_file_id_required"
+        - $ref: "#/components/parameters/path_version_required"
+        - $ref: "#/components/parameters/query_project_id_required"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "409":
+          description: 状态、版本或请求冲突，按 code 区分
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /parameter-templates:
+    get:
+      operationId: listTemplates
+      summary: 按项目列出参数模板
+      parameters:
+        - $ref: "#/components/parameters/query_project_id_required"
+        - $ref: "#/components/parameters/query_offset_required"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Assets"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    post:
+      operationId: uploadTemplates
+      summary: 上传或追加参数模板
+      parameters:
+        - $ref: "#/components/parameters/query_project_id_required"
+        - $ref: "#/components/parameters/query_file_id"
+        - $ref: "#/components/parameters/header_Idempotency_Key_required"
+        - $ref: "#/components/parameters/header_X_Sample_Name"
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+        description: 按原字节上传，X-Sample-Name 使用 URL 转义的文件名。追加版本时提供原 file_id。
+      responses:
+        "201":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Asset"
+        "409":
+          description: 状态、版本或请求冲突，按 code 区分
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: 当前不可用，结果不明时保留原请求键
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /parameter-templates/{file_id}/versions/{version}:
+    get:
+      operationId: readTemplates
+      summary: 读取固定版本的参数模板
+      parameters:
+        - $ref: "#/components/parameters/path_file_id_required"
+        - $ref: "#/components/parameters/path_version_required"
+        - $ref: "#/components/parameters/query_project_id_required"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "409":
+          description: 状态、版本或请求冲突，按 code 区分
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        default:
+          description: 按错误码处理
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+components:
+  parameters:
+    query_category:
+      name: category
+      in: query
+      required: false
+      schema:
+        type: string
+    query_tag:
+      name: tag
+      in: query
+      required: false
+      schema:
+        type: array
+        items:
+          type: string
+    query_q:
+      name: q
+      in: query
+      required: false
+      schema:
+        type: string
+    query_offset:
+      name: offset
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 0
+    query_limit:
+      name: limit
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 0
+    path_id_required:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+    path_version_required:
+      name: version
+      in: path
+      required: true
+      schema:
+        type: string
+    query_project_id:
+      name: project_id
+      in: query
+      required: false
+      schema:
+        type: string
+    query_before_id:
+      name: before_id
+      in: query
+      required: false
+      schema:
+        type: string
+    query_before_version:
+      name: before_version
+      in: query
+      required: false
+      schema:
+        type: string
+    query_left_id_required:
+      name: left_id
+      in: query
+      required: true
+      schema:
+        type: string
+    query_left_version_required:
+      name: left_version
+      in: query
+      required: true
+      schema:
+        type: string
+    query_right_id_required:
+      name: right_id
+      in: query
+      required: true
+      schema:
+        type: string
+    query_right_version_required:
+      name: right_version
+      in: query
+      required: true
+      schema:
+        type: string
+    header_Idempotency_Key_required:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema:
+        type: string
+    query_event_stream_version_required:
+      name: event_stream_version
+      in: query
+      required: true
+      schema:
+        type: string
+    query_after_seq_required:
+      name: after_seq
+      in: query
+      required: true
+      schema:
+        type: integer
+        minimum: 0
+    query_event_stream_version:
+      name: event_stream_version
+      in: query
+      required: false
+      schema:
+        type: string
+    path_rid_required:
+      name: rid
+      in: path
+      required: true
+      schema:
+        type: string
+    query_after_id:
+      name: after_id
+      in: query
+      required: false
+      schema:
+        type: string
+    path_evidence_id_required:
+      name: evidence_id
+      in: path
+      required: true
+      schema:
+        type: string
+    query_version:
+      name: version
+      in: query
+      required: false
+      schema:
+        type: string
+    query_report_id_required:
+      name: report_id
+      in: query
+      required: true
+      schema:
+        type: string
+    query_evaluation_id_required:
+      name: evaluation_id
+      in: query
+      required: true
+      schema:
+        type: string
+    query_version_required:
+      name: version
+      in: query
+      required: true
+      schema:
+        type: string
+    query_rule_version_required:
+      name: rule_version
+      in: query
+      required: true
+      schema:
+        type: string
+    query_metric_required:
+      name: metric
+      in: query
+      required: true
+      schema:
+        type: string
+    query_window:
+      name: window
+      in: query
+      required: false
+      schema:
+        type: string
+    query_run_id:
+      name: run_id
+      in: query
+      required: false
+      schema:
+        type: string
+    query_project_id_required:
+      name: project_id
+      in: query
+      required: true
+      schema:
+        type: string
+    query_offset_required:
+      name: offset
+      in: query
+      required: true
+      schema:
+        type: integer
+        minimum: 0
+    query_file_id:
+      name: file_id
+      in: query
+      required: false
+      schema:
+        type: string
+    header_X_Sample_Name:
+      name: X-Sample-Name
+      in: header
+      required: false
+      schema:
+        type: string
+        description: URL 转义后的原文件名
+    path_file_id_required:
+      name: file_id
+      in: path
+      required: true
+      schema:
+        type: string
+  schemas:
+    Ref:
+      type: object
+      properties:
+        id:
+          type: string
+        version:
+          type: string
+      required:
+        - id
+        - version
+    Error:
+      type: object
+      properties:
+        code:
+          type: string
+        step_key:
+          type: string
+        field:
+          type: string
+        detail:
+          type: string
+    Step:
+      type: object
+      properties:
+        id:
+          type: string
+        target:
+          type: string
+        origin:
+          type: object
+        capability:
+          $ref: "#/components/schemas/Ref"
+        provider:
+          $ref: "#/components/schemas/Ref"
+        parameters:
+          type: object
+        inputs:
+          type: object
+          additionalProperties:
+            type: object
+            properties:
+              step:
+                type: string
+              output:
+                type: string
+              artifact:
+                $ref: "#/components/schemas/Ref"
+              coverage:
+                type: object
+        dependencies:
+          type: array
+          items:
+            type: object
+        stop_after:
+          type: object
+      required:
+        - id
+        - capability
+        - target
+      additionalProperties: false
+    Scenario:
+      type: object
+      properties:
+        project_id:
+          type: string
+        name:
+          type: string
+        purpose:
+          type: string
+        from_run_id:
+          type: string
+        ref:
+          $ref: "#/components/schemas/Ref"
+        from:
+          $ref: "#/components/schemas/Ref"
+        reset:
+          type: object
+        variables:
+          type: object
+        assertions:
+          type: array
+          items: {}
+        budget_ms:
+          type: integer
+        model_budget:
+          type: object
+        steps:
+          type: array
+          items:
+            $ref: "#/components/schemas/Step"
+      required:
+        - project_id
+        - name
+        - steps
+      additionalProperties: false
+      example:
+        project_id: shop
+        name: 验证项目样本
+        steps:
+          - id: generate
+            capability:
+              id: data.generate
+              version: v1
+            target: workspace
+            parameters:
+              rows: 10
+              keyField: id
+            inputs:
+              template:
+                artifact:
+                  id: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+                  version: "1"
+    Revise:
+      type: object
+      properties:
+        project_id:
+          type: string
+        name:
+          type: string
+        purpose:
+          type: string
+        from_run_id:
+          type: string
+        ref:
+          $ref: "#/components/schemas/Ref"
+        from:
+          $ref: "#/components/schemas/Ref"
+        reset:
+          type: object
+        variables:
+          type: object
+        assertions:
+          type: array
+          items: {}
+        budget_ms:
+          type: integer
+        model_budget:
+          type: object
+        steps:
+          type: array
+          items:
+            $ref: "#/components/schemas/Step"
+        base_version:
+          type: string
+      required:
+        - project_id
+        - name
+        - steps
+        - base_version
+      additionalProperties: false
+      example:
+        project_id: shop
+        name: 验证项目样本
+        steps:
+          - id: generate
+            capability:
+              id: data.generate
+              version: v1
+            target: workspace
+            parameters:
+              rows: 10
+              keyField: id
+            inputs:
+              template:
+                artifact:
+                  id: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+                  version: "1"
+        base_version: v1
+    ScenarioVersion:
+      type: object
+      properties:
+        created_at:
+          type: string
+        configuration:
+          $ref: "#/components/schemas/Scenario"
+    ImportSteps:
+      type: object
+      example:
+        source:
+          id: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+          version: v1
+        include:
+          - load
+        external:
+          - node: prepare
+            step: seed
+      properties:
+        source:
+          $ref: "#/components/schemas/Ref"
+        include:
+          type: array
+          items:
+            type: string
+        external:
+          type: array
+          items:
+            type: object
+            properties:
+              node:
+                type: string
+              step:
+                type: string
+      required:
+        - source
+      additionalProperties: false
+    Preview:
+      oneOf:
+        - type: object
+          properties:
+            scenario_id:
+              type: string
+            scenario_version:
+              type: string
+            target_overrides:
+              type: object
+            parameter_overrides:
+              type: object
+            budget_ms:
+              type: integer
+            model_budget:
+              type: object
+          required:
+            - scenario_id
+            - scenario_version
+          additionalProperties: false
+        - type: object
+          properties:
+            retry_of:
+              type: string
+            source_plan_id:
+              type: string
+          required:
+            - retry_of
+            - source_plan_id
+          additionalProperties: false
+      example:
+        scenario_id: eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+        scenario_version: v1
+        parameter_overrides:
+          generate:
+            rows: 10
+    PlanBinding:
+      type: object
+      required: [step_key, provider, basis]
+      properties:
+        step_key:
+          type: string
+        provider:
+          $ref: "#/components/schemas/Ref"
+        basis:
+          type: string
+          enum: [explicit, default, unique]
+          description: 依次对应场景指定、目录默认和唯一满足步骤要求的候选。
+        origin:
+          type: object
+        inputs:
+          type: object
+          additionalProperties:
+            type: object
+        dependencies:
+          type: array
+          items:
+            type: object
+        stop_after:
+          type: object
+    Plan:
+      type: object
+      properties:
+        eligibility:
+          description: Frozen submission eligibility. Legacy plans without this field require fresh preview.
+          type: string
+          enum: [executable, preview_only]
+        plan_id:
+          type: string
+        digest:
+          type: string
+        submission_generation:
+          type: string
+        project_id:
+          type: string
+        steps:
+          type: array
+          items:
+            type: object
+            properties:
+              step_key:
+                type: string
+              provider:
+                $ref: "#/components/schemas/Ref"
+              basis:
+                type: string
+                enum: [explicit, default, unique]
+                description: 原计划冻结时的工具选择依据。旧快照未记录时省略，不按当前目录推断。
+        bindings:
+          description: 新场景预览冻结时逐步返回实际工具及选择依据。原计划查询和原样重发刷新通过 steps 返回冻结内容。
+          type: array
+          items:
+            $ref: "#/components/schemas/PlanBinding"
+        parameters:
+          type: object
+        budget_ms:
+          type: integer
+      required:
+        - plan_id
+        - digest
+        - submission_generation
+    Submission:
+      type: object
+      properties:
+        plan_id:
+          type: string
+        plan_digest:
+          type: string
+        retry_of:
+          type: string
+      required:
+        - plan_id
+        - plan_digest
+      additionalProperties: false
+      example:
+        plan_id: dddddddddddddddddddddddddddddddd
+        plan_digest: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    Accepted:
+      type: object
+      properties:
+        run_id:
+          type: string
+        status:
+          type: string
+      required:
+        - run_id
+        - status
+    Cancellation:
+      type: object
+      properties:
+        reason:
+          type: string
+      additionalProperties: false
+      example:
+        reason: 结束本轮演练
+    Reconcile:
+      type: object
+      properties:
+        operation_id:
+          type: string
+        note:
+          type: string
+        receipt_seq:
+          type: integer
+      required:
+        - operation_id
+        - receipt_seq
+      additionalProperties: false
+      example:
+        operation_id: ffffffffffffffffffffffffffffffff
+        receipt_seq: 7
+        note: 已核对原任务
+    Reconciled:
+      type: object
+      properties:
+        run_id:
+          type: string
+        operation_id:
+          type: string
+        reconcile_id:
+          type: string
+        state:
+          type: string
+        deadline:
+          type: string
+        gap:
+          type: string
+    Reevaluate:
+      type: object
+      properties:
+        rule_version:
+          type: string
+        minimum_flows:
+          type: integer
+        required:
+          type: array
+          items:
+            type: string
+      required:
+        - rule_version
+      additionalProperties: false
+      example:
+        rule_version: http-recording-min-v1
+        minimum_flows: 5
+    RetainArtifact:
+      type: object
+      additionalProperties: false
+      required: [ref]
+      properties:
+        ref:
+          $ref: "#/components/schemas/Ref"
+        project_id:
+          type: string
+          minLength: 1
+        run_id:
+          type: string
+          minLength: 1
+        evidence_id:
+          type: string
+          minLength: 1
+        report:
+          $ref: "#/components/schemas/Ref"
+      oneOf:
+        - required: [project_id]
+          not:
+            anyOf:
+              - required: [run_id]
+              - required: [evidence_id]
+              - required: [report]
+        - required: [run_id, evidence_id]
+          not:
+            required: [project_id]
+      example:
+        project_id: example-project
+        ref: {id: sample-file, version: "1"}
+    Baseline:
+      type: object
+      properties:
+        run_id:
+          type: string
+        report_id:
+          type: string
+        evaluation_id:
+          type: string
+        version:
+          type: string
+        rule_version:
+          type: string
+        metric:
+          type: string
+        window:
+          type: string
+      required:
+        - run_id
+        - report_id
+        - evaluation_id
+        - version
+        - rule_version
+        - metric
+      example:
+        run_id: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+        report_id: cccccccccccccccccccccccccccccccc
+        version: v1
+        evaluation_id: "11111111111111111111111111111111"
+        rule_version: http-traffic-v1
+        metric: replay_match_v1
+    Draft:
+      type: object
+      properties:
+        retrospective_id:
+          type: string
+        base_version:
+          type: string
+        source:
+          type: string
+        notes:
+          type: object
+          properties:
+            title:
+              type: string
+            facts:
+              type: string
+            hypothesis:
+              type: string
+            counterexamples:
+              type: string
+            improvements:
+              type: string
+            follow_up:
+              type: string
+          additionalProperties: false
+        reports:
+          type: array
+          items:
+            type: object
+            properties:
+              run_id:
+                type: string
+              report_id:
+                type: string
+              report_version:
+                type: string
+            required:
+              - run_id
+              - report_id
+              - report_version
+            additionalProperties: false
+      required:
+        - source
+        - notes
+        - reports
+      additionalProperties: false
+      example:
+        source: human
+        notes:
+          title: 回放结果
+          facts: 回放报告已发布
+        reports:
+          - run_id: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+            report_id: cccccccccccccccccccccccccccccccc
+            report_version: v1
+    Revision:
+      type: object
+      properties:
+        retrospective_id:
+          type: string
+        version:
+          type: string
+        source:
+          type: string
+        created_at:
+          type: string
+        notes:
+          type: object
+        reports:
+          type: array
+          items:
+            type: object
+    Asset:
+      type: object
+      properties:
+        retained:
+          type: boolean
+        can_retain:
+          type: boolean
+        name:
+          type: string
+        sha256:
+          type: string
+        availability:
+          type: string
+        expires_at:
+          type: string
+        ref:
+          $ref: "#/components/schemas/Ref"
+        kind:
+          $ref: "#/components/schemas/Ref"
+        size_bytes:
+          type: integer
+      required:
+        - ref
+        - kind
+        - sha256
+        - size_bytes
+        - availability
+        - retained
+        - can_retain
+    Assets:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Asset"
+        has_more:
+          type: boolean
+        upload_enabled:
+          type: boolean
+    Page:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+        has_more:
+          type: boolean
+    Capabilities:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Capability"
+        has_more:
+          type: boolean
+        next_offset:
+          type: integer
+        preview_enabled:
+          type: boolean
+    Capability:
+      type: object
+      properties:
+        model_targets:
+          type: array
+          description: HTTP model task bindings available for paired evaluation.
+          items:
+            type: object
+            required: [project_id, target, model_calls, context_field, input_fields]
+            properties:
+              project_id: {type: string}
+              target: {type: string}
+              model_calls: {type: integer, minimum: 1, maximum: 1000000}
+              context_field: {type: string}
+              score_input:
+                type: boolean
+                default: false
+                description: The target accepts an explicitly bound redacted scoring input.
+              input_fields:
+                type: object
+                additionalProperties:
+                  type: string
+                  enum: [string, integer, boolean, date]
+        preview_only:
+          type: boolean
+          description: The capability can be previewed but cannot be submitted for execution.
+        unavailable_reason:
+          type: string
+        metadata:
+          type: object
+          properties:
+            recommended:
+              type: boolean
+              description: Preferred for a new step only, never for replacing an existing reference.
+        spec:
+          type: object
+        unavailable:
+          type: boolean
+        providers:
+          type: array
+          description: Exact provider references for this capability revision, including disabled providers. Execution eligibility is checked at preview.
+          items:
+            $ref: "#/components/schemas/Ref"
+        disabled_providers:
+          type: array
+          items:
+            type: object
+    History:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+        next:
+          $ref: "#/components/schemas/Ref"
+    Comparison:
+      type: object
+      properties:
+        left:
+          $ref: "#/components/schemas/ScenarioVersion"
+        right:
+          $ref: "#/components/schemas/ScenarioVersion"
+    Steps:
+      type: object
+      properties:
+        steps:
+          type: array
+          items:
+            $ref: "#/components/schemas/Step"
+    Run:
+      type: object
+      properties:
+        run_id:
+          type: string
+        status:
+          type: string
+        event_stream_version:
+          type: string
+        run_deadline_at:
+          type: string
+        finished_at:
+          type: string
+        started_at:
+          type: string
+        retry_of:
+          type: string
+        slot_released_at:
+          type: string
+        plan_id:
+          type: string
+        scenario_id:
+          type: string
+        scenario_version:
+          type: string
+        outcome_reason:
+          type: string
+        accepted_at:
+          type: string
+        open_recovery_case:
+          type: boolean
+        stop_requested:
+          type: boolean
+        last_event_seq:
+          type: integer
+        attempts:
+          type: array
+          items:
+            type: object
+        steps:
+          type: array
+          items:
+            $ref: "#/components/schemas/RunStep"
+    Events:
+      type: object
+      properties:
+        event_stream_version:
+          type: string
+        events:
+          type: array
+          items:
+            $ref: "#/components/schemas/RunEvent"
+        next_after_seq:
+          type: integer
+        has_more:
+          type: boolean
+    EvidenceList:
+      type: object
+      properties:
+        next_after_id:
+          type: string
+        evidence_ids:
+          type: array
+          items:
+            type: string
+        has_more:
+          type: boolean
+    Evidence:
+      type: object
+      properties:
+        evidence_id:
+          type: string
+        run_id:
+          type: string
+        step_key:
+          type: string
+        attempt_id:
+          type: string
+        observed_at:
+          type: string
+        gap_reason:
+          type: string
+        artifact:
+          $ref: "#/components/schemas/Asset"
+    Report:
+      type: object
+      properties:
+        event_stream_version:
+          type: string
+        code:
+          type: string
+        rule_version:
+          type: string
+        report_id:
+          type: string
+        version:
+          type: string
+        run_id:
+          type: string
+        evaluation_id:
+          type: string
+        state:
+          type: string
+        failure_code:
+          type: string
+        published_at:
+          type: string
+        result:
+          type: object
+    Evaluation:
+      type: object
+      properties:
+        evaluation_id:
+          type: string
+        run_id:
+          type: string
+        rule_version:
+          type: string
+        state:
+          type: string
+        version:
+          type: string
+        failure_code:
+          type: string
+    Evaluations:
+      type: array
+      items:
+        $ref: "#/components/schemas/Evaluation"
+    Cancelled:
+      type: object
+      properties:
+        run_id:
+          type: string
+        request_id:
+          type: string
+        stop_intent_id:
+          type: string
+        status:
+          type: string
+        stop_requested:
+          type: boolean
+        open_recovery_case:
+          type: boolean
+    Measurement:
+      type: object
+      description: "固定报告的指标。比例指标保留原始计数，ratio 为分子除以分母，percent 为该比值乘 100。模型调用数使用 calls，分母为 1。"
+      required:
+        - run_id
+        - report_id
+        - version
+        - evaluation_id
+        - rule_version
+        - metric
+        - baseline_id
+        - execution_digest
+        - phase
+        - start
+        - end
+        - unit
+        - numerator
+        - denominator
+      properties:
+        window:
+          type: string
+        run_id:
+          type: string
+        report_id:
+          type: string
+        version:
+          type: string
+        evaluation_id:
+          type: string
+        rule_version:
+          type: string
+        metric:
+          type: string
+        baseline_id:
+          type: string
+        execution_digest:
+          type: string
+        phase:
+          type: string
+        start:
+          type: string
+        end:
+          type: string
+        unit:
+          type: string
+          enum: [percent, ratio, calls]
+        numerator:
+          type: integer
+          minimum: 0
+        denominator:
+          type: integer
+          minimum: 1
+    LoadPolicy:
+      type: object
+      description: 步骤冻结时的只读判据。缺失时不补零，不根据显示的曲线重新计算止损。
+      required:
+        - window_ms
+        - max_age_ms
+        - missing_tolerance_ms
+        - stop_error_bps
+      properties:
+        window_ms:
+          type: integer
+          minimum: 1
+        max_age_ms:
+          type: integer
+          minimum: 1
+        missing_tolerance_ms:
+          type: integer
+          minimum: 0
+        stop_error_bps:
+          type: integer
+          minimum: 1
+          maximum: 10000
+    RunStep:
+      type: object
+      properties:
+        step_key:
+          type: string
+        status:
+          type: string
+        target:
+          type: string
+        execution_location:
+          type: string
+        schedulable_at:
+          type: string
+          format: date-time
+        step_deadline_at:
+          type: string
+          format: date-time
+        ready_at:
+          type: string
+          format: date-time
+        effective_at:
+          type: string
+          format: date-time
+        ended_at:
+          type: string
+          format: date-time
+        error_code:
+          type: string
+          description: load_error_limit 表示错误率止损，load_observation_failed 表示观测失败。
+        load_policy:
+          $ref: "#/components/schemas/LoadPolicy"
+    LoadWindow:
+      type: object
+      description: 未覆盖的窗口不返回计数。responses 为 0 时错误率未知。
+      properties:
+        window_start:
+          type: string
+          format: date-time
+        window_end:
+          type: string
+          format: date-time
+        covered:
+          type: boolean
+        starts:
+          type: integer
+        responses:
+          type: integer
+        failed:
+          type: integer
+        dropped_iterations:
+          type: integer
+    RunEvent:
+      type: object
+      properties:
+        seq:
+          type: integer
+        step_key:
+          type: string
+        attempt_id:
+          type: string
+        kind:
+          type: string
+        occurred_at:
+          type: string
+          format: date-time
+        observed_at:
+          type: string
+          format: date-time
+        load_window:
+          $ref: "#/components/schemas/LoadWindow"
+        load_observation_seq:
+          type: integer
+        receipt_seq:
+          type: integer
+        error_code:
+          type: string
+        independent:
+          type: object
+          additionalProperties: false
+          required:
+            - source_id
+            - source_version
+            - window_start
+            - window_end
+            - request_count
+          properties:
+            source_id:
+              type: string
+            source_version:
+              type: string
+            window_start:
+              type: string
+              format: date-time
+            window_end:
+              type: string
+              format: date-time
+            request_count:
+              type: integer
+              minimum: 0
+              maximum: 9007199254740991
+        internal_request_id:
+          type: string
+        result_id:
+          type: string
+        action:
+          type: string
+        delivery:
+          type: string
+        middleware_evidence:
+          type: string
+        cleanup_deadline:
+          type: string
+          format: date-time
+          description: Absolute deadline for automatic cleanup of this attempt.
+        launch_timing:
+          type: object
+          additionalProperties: false
+          required: [waiting_at]
+          description: Reached launch stages only. The receipt observed_at marks completion.
+          properties:
+            waiting_at:
+              type: string
+              format: date-time
+            acquired_at:
+              type: string
+              format: date-time
+            claimed_at:
+              type: string
+              format: date-time
+        software:
+          type: object
+          description: Verified per-attempt evidence, independent of the tool contract. Missing observed means unknown.
+          properties:
+            expected:
+              type: string
+            observed:
+              type: string
+            source:
+              type: string
+              enum: [go_build_info, version_endpoint]
+            artifact_sha256:
+              type: string
+              pattern: '^[0-9a-f]{64}$'
+        tool:
+          $ref: '#/components/schemas/Ref'
+        remote_status:
+          type: string
+        wait_failure:
+          type: string
+          description: Local HTTP task wait decision, independent of remote status and release.
+          enum: [task_wait_timeout, run_cancelled, dependency_lost, storage_outage, recovery_interrupted]
+        remote_exited:
+          type: boolean
+        remote_reclaimed:
+          type: boolean
+        cleanup_pending:
+          type: boolean
+        blocked_by:
+          $ref: "#/components/schemas/StepBasis"
+        prerequisites:
+          type: array
+          items:
+            $ref: "#/components/schemas/StepBasis"
+        missing_window:
+          $ref: "#/components/schemas/CounterWindow"
+    StepBasis:
+      type: object
+      properties:
+        step_key:
+          type: string
+        condition:
+          type: string
+        status:
+          type: string
+        attempt_id:
+          type: string
+        error_code:
+          type: string
+        evidence_id:
+          type: string
+        input:
+          type: string
+        output:
+          type: string
+        event_seq:
+          type: integer
+          format: int64
+        file:
+          $ref: "#/components/schemas/Ref"
+        coverage:
+          type: object
+          properties:
+            requested:
+              type: integer
+            reported:
+              type: integer
+            verified:
+              type: integer
+            keys:
+              type: array
+              items:
+                type: string
+    CounterWindow:
+      type: object
+      additionalProperties: false
+      required:
+        - source_id
+        - source_version
+        - window_start
+        - window_end
+      properties:
+        source_id:
+          type: string
+        source_version:
+          type: string
+        window_start:
+          type: string
+          format: date-time
+        window_end:
+          type: string
+          format: date-time

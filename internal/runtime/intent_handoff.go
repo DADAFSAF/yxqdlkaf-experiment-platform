@@ -49,6 +49,11 @@ func PrepareIntent(ctx context.Context, lifecycle *artifact.Lifecycle, store Int
 	}
 	intent.Binding = append(intent.Binding[:0:0], intent.Binding...)
 	intent.Payload = append(intent.Payload[:0:0], intent.Payload...)
+	// Keep the original per-side budget stable across an uncertain commit.
+	if intent.ModelReservation != nil {
+		reservation := *intent.ModelReservation
+		intent.ModelReservation = &reservation
+	}
 	if intent.SlotGroup != nil {
 		group := *intent.SlotGroup
 		group.Members = maps.Clone(group.Members)
@@ -99,6 +104,8 @@ func (h *IntentHandoff) Discard() error {
 // seen in committed storage during the original live handoff.
 type ConfirmedIntent struct {
 	operation contract.OperationIntent
+	// Optional live dependency captured before the intent went to storage.
+	dependencyLost <-chan struct{}
 }
 
 // OperationID returns the persisted operation identity.

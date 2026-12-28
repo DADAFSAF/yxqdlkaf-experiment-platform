@@ -21,6 +21,7 @@ type Capability struct {
 
 // CapabilityMetadata is used to find a capability and retain its exact identity.
 type CapabilityMetadata struct {
+	Recommended bool     `json:"recommended,omitempty" yaml:"recommended,omitempty"`
 	ID          string   `json:"id" yaml:"id"`
 	Version     string   `json:"version" yaml:"version"`
 	Name        string   `json:"name" yaml:"name"`
@@ -42,19 +43,21 @@ type CapabilitySpec struct {
 
 // Parameter declares supported values in the capability's own units.
 type Parameter struct {
-	Type     string   `json:"type" yaml:"type"`
-	Unit     string   `json:"unit,omitempty" yaml:"unit"`
-	Required bool     `json:"required" yaml:"required"`
-	Minimum  *float64 `json:"minimum,omitempty" yaml:"minimum"`
-	Maximum  *float64 `json:"maximum,omitempty" yaml:"maximum"`
-	Default  any      `json:"default,omitempty" yaml:"default"`
+	AllowOverride bool     `json:"allowOverride" yaml:"allowOverride"`
+	Type          string   `json:"type" yaml:"type"`
+	Unit          string   `json:"unit,omitempty" yaml:"unit"`
+	Required      bool     `json:"required" yaml:"required"`
+	Minimum       *float64 `json:"minimum,omitempty" yaml:"minimum"`
+	Maximum       *float64 `json:"maximum,omitempty" yaml:"maximum"`
+	Default       any      `json:"default,omitempty" yaml:"default"`
 }
 
 // Slot identifies a typed input or output.
 type Slot struct {
-	Name    string `json:"name" yaml:"name"`
-	Type    string `json:"type" yaml:"type"`
-	Version string `json:"version" yaml:"version"`
+	Optional bool   `json:"optional,omitempty" yaml:"optional,omitempty"`
+	Name     string `json:"name" yaml:"name"`
+	Type     string `json:"type" yaml:"type"`
+	Version  string `json:"version" yaml:"version"`
 }
 
 // Provider declares a registered tool binding.

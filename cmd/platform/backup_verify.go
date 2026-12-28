@@ -10,11 +10,29 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/artifact"
 )
 
 const manifestName = "manifest.json"
+
+// Only external readers require publication. The writer verifies its own
+// staging directory before renaming it to publish the point.
+func publishedBackupRoot(dir string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", err
+	}
+	root, err := filepath.Abs(resolved)
+	if err != nil {
+		return "", err
+	}
+	if strings.HasPrefix(filepath.Base(root), ".partial-") {
+		return "", errors.New("cannot use an unpublished backup directory")
+	}
+	return root, nil
+}
 
 func writeManifest(dir string, m backupManifest) (string, error) {
 	f, err := os.OpenFile(filepath.Join(dir, manifestName), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
@@ -37,7 +55,7 @@ func openBackupFile(path string) (*os.File, error) {
 	if !info.Mode().IsRegular() {
 		return nil, errors.New("invalid backup file type")
 	}
-	f, err := os.Open(path)
+	f, err := openDeploymentInput(path)
 	if err != nil {
 		return nil, err
 	}
@@ -49,7 +67,7 @@ func openBackupFile(path string) (*os.File, error) {
 }
 
 func readManifest(ctx context.Context, dir, digest string) (m backupManifest, err error) {
-	if len(digest) != sha256.Size*2 {
+	if !validBackupDigest(digest) {
 		return m, errors.New("expected a SHA-256 manifest digest")
 	}
 	f, err := openBackupFile(filepath.Join(dir, manifestName))
@@ -57,19 +75,32 @@ func readManifest(ctx context.Context, dir, digest string) (m backupManifest, er
 		return m, err
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
+	// Scan the structure without retaining an extra copy of a large manifest.
+	// Authenticate both reads against the same independently recorded digest.
 	hash := sha256.New()
-	dec := json.NewDecoder(io.TeeReader(backupReader{ctx, f}, hash))
+	reader := io.TeeReader(backupReader{ctx, f}, hash)
+	if !uniqueDeploymentObject(reader, validBackupFields) {
+		return m, errors.Join(errors.New("invalid or ambiguous backup manifest"), ctx.Err())
+	}
+	if digest != hex.EncodeToString(hash.Sum(nil)) {
+		return m, errors.New("backup manifest checksum mismatch")
+	}
+	if _, err = f.Seek(0, io.SeekStart); err != nil {
+		return m, err
+	}
+	hash.Reset()
+	dec := json.NewDecoder(reader)
 	dec.DisallowUnknownFields()
 	if err = dec.Decode(&m); err != nil {
 		return m, err
 	}
-	if dec.Decode(new(any)) != io.EOF || m.Platform != backupFormat || m.Point == "" || m.Generation == "" || m.Versions == nil || m.At.IsZero() || m.Completed.IsZero() || m.Schema == "" || m.Database == "" {
+	if dec.Decode(new(any)) != io.EOF {
 		return m, errors.New("invalid backup manifest")
 	}
 	if digest != hex.EncodeToString(hash.Sum(nil)) {
 		return m, errors.New("backup manifest checksum mismatch")
 	}
-	return m, nil
+	return m, m.validate(ctx)
 }
 
 type backupReader struct {

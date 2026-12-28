@@ -59,6 +59,10 @@ func (s sampleRoutes) download(open OpenEvidenceBody) http.HandlerFunc {
 			return
 		}
 		body, err := open(r.Context(), item)
+		if errors.Is(err, artifact.ErrBodyMissing) || errors.Is(err, artifact.ErrIntegrity) || errors.Is(err, artifact.ErrUnavailable) || errors.Is(err, artifact.ErrPastRetention) {
+			writeError(w, http.StatusConflict, "sample_unavailable")
+			return
+		}
 		if err != nil {
 			writeError(w, 503, "sample_storage_unavailable")
 			return

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"net/url"
 	"strconv"
 
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/integrations/python/mitmdump"
@@ -84,9 +83,7 @@ func decodeReplay(op contract.OperationIntent) (capability.HTTPReplayIntent, err
 	if err := decoder.Decode(&intent); err != nil {
 		return intent, fmt.Errorf("decode frozen replay intent: %w", err)
 	}
-	endpoint, err := url.Parse(intent.Endpoint)
-	if err != nil || endpoint.Hostname() == "" || (endpoint.Scheme != "http" && endpoint.Scheme != "https") ||
-		endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" || intent.Sample == nil || !intent.Sample.Valid() ||
+	if contract.ParseHTTPEndpoint(intent.Endpoint) == nil || intent.Sample == nil || !intent.Sample.Valid() ||
 		intent.MaxEntries <= 0 || intent.MaxEntries > 1000 || intent.TimeoutSeconds <= 0 || intent.TimeoutSeconds > 30 ||
 		intent.MaxSampleBytes <= 0 || intent.MaxSampleBytes > capability.HTTPRecordMaxBytes {
 		return intent, errors.New("invalid frozen replay target, input or limits")
@@ -116,7 +113,9 @@ type ReplayCollector struct {
 
 // Collect validates a completed output before recording the artifact.
 func (c ReplayCollector) Collect(ctx context.Context, op contract.OperationIntent, ref executor.ProcessRef) (artifact.Record, ReplaySummary, error) {
-	if c.Executor == nil || c.Artifacts == nil || ref.Handle == "" || ref.RunID != op.RunID || ref.AttemptID != op.AttemptID || ref.OperationID != op.OperationID {
+	if c.Executor == nil || c.Artifacts == nil || ref.Handle == "" ||
+		op.RunID == "" || op.AttemptID == "" || op.OperationID == "" ||
+		ref.RunID != op.RunID || ref.AttemptID != op.AttemptID || ref.OperationID != op.OperationID {
 		return artifact.Record{}, ReplaySummary{}, errors.New("replay collection requires original operation and output channel")
 	}
 	intent, err := decodeReplay(op)
@@ -136,10 +135,11 @@ func (c ReplayCollector) Collect(ctx context.Context, op contract.OperationInten
 	if err != nil {
 		return artifact.Record{}, ReplaySummary{}, err
 	}
-	var summary ReplaySummary
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.DisallowUnknownFields()
-	if len(body) > int(maximum) || !json.Valid(body) || decoder.Decode(&summary) != nil || !summary.valid(intent.MaxEntries) {
+	if len(body) > int(maximum) {
+		return artifact.Record{}, ReplaySummary{}, ErrInvalidReplayResult
+	}
+	summary, ok := decodeReplaySummary(body, intent.MaxEntries)
+	if !ok {
 		return artifact.Record{}, ReplaySummary{}, ErrInvalidReplayResult
 	}
 	record, err := c.Artifacts.Publish(ctx, artifact.PublicationSpec{
@@ -150,6 +150,33 @@ func (c ReplayCollector) Collect(ctx context.Context, op contract.OperationInten
 		return artifact.Record{}, ReplaySummary{}, err
 	}
 	return record, summary, nil
+}
+
+// Decode exact wire keys before publication. A duplicate status or position
+// must never overwrite a different delivery outcome in the same record.
+func decodeReplaySummary(body []byte, maximum int) (ReplaySummary, bool) {
+	fields := UniqueObjectFields(body)
+	var rows []json.RawMessage
+	if len(fields) != 2 || json.Unmarshal(fields["entries"], &rows) != nil || rows == nil || len(rows) > maximum {
+		return ReplaySummary{}, false
+	}
+	s := ReplaySummary{Reason: FieldText(fields["reason"]), Entries: make([]ReplayEntry, len(rows))}
+	for i, row := range rows {
+		f := UniqueObjectFields(row)
+		e := &s.Entries[i]
+		e.State = FieldText(f["state"])
+		if json.Unmarshal(f["position"], &e.Position) != nil || json.Unmarshal(f["expected_status"], &e.ExpectedStatus) != nil {
+			return ReplaySummary{}, false
+		}
+		if e.State == "responded" {
+			if len(f) != 4 || json.Unmarshal(f["status"], &e.Status) != nil {
+				return ReplaySummary{}, false
+			}
+		} else if len(f) != 3 {
+			return ReplaySummary{}, false
+		}
+	}
+	return s, s.valid(maximum)
 }
 
 func (s ReplaySummary) valid(maximum int) bool {

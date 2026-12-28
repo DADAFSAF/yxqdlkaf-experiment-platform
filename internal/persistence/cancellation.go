@@ -70,17 +70,19 @@ func findCancellation(ctx context.Context, db queryRower, runID, key, digest str
 const interruptibleStepsSQL = `EXISTS (
  SELECT 1 FROM step_runs s WHERE s.run_id=$1 AND s.ended_at IS NULL AND NOT EXISTS (
   SELECT 1 FROM run_events e WHERE e.run_id=s.run_id AND e.step_key=s.step_key AND (
-    (e.kind='execution_receipt_recorded' AND (
-      e.payload #>> '{fact,snapshot,Reclaimed}'='true' OR
-      e.payload #>> '{fact,snapshot,Exited}'='true' AND e.payload #>> '{fact,snapshot,RemoteStatus}' IS NOT NULL
-    )) OR
-    (e.kind='execution_call_recorded' AND e.payload #>> '{call,action}'='stop'
+    (e.kind='execution_receipt_recorded' AND CASE WHEN e.payload #>> '{fact,call,executor,id}'='task-http'
+      THEN ` + taskExitSQL + `
+      ELSE ` + reclaimedSnapshotSQL + ` OR
+        e.payload #> '{fact,snapshot,Exited}'='true'::jsonb AND e.payload #>> '{fact,snapshot,RemoteStatus}' IS NOT NULL
+    END) OR
+    (e.kind='execution_call_recorded' AND (e.payload #>> '{call,action}'='stop'
+      OR (e.payload #>> '{call,action}'='inspect' AND e.payload #>> '{call,executor,id}'='task-http'))
       AND COALESCE(e.payload #>> '{call,wait_failure}','') <> '')
   )
  ))`
 
-// The Run is locked by recordCall. Keep the cause with the original stop
-// event, before dispatch, without committing a terminal state or a release.
+// Record the cause with the first cleanup call under the Run lock. An
+// inspect-only task may never produce a stop. This does not prove release.
 func recordWaitDecision(ctx context.Context, tx *sql.Tx, call contract.ExecutionCall) error {
 	_, err := tx.ExecContext(ctx, `UPDATE runs SET outcome_reason=$2
  WHERE run_id=$1 AND outcome_reason IS NULL AND NOT stop_requested AND finished_at IS NULL

@@ -32,6 +32,17 @@ func (r *TrafficRuntime) qualifySteps(ctx context.Context, run persistence.Accep
 		if decision.waiting || decision.blockedBy != nil {
 			continue
 		}
+		// Only this Run's committed producer can supply a dynamic input.
+		// The ledger independently resolves its evidence before storing the window.
+		for _, b := range decision.basis {
+			if b.Condition != "output" {
+				continue
+			}
+			producer := finished[b.Step]
+			if producer.RunID != run.RunID || producer.StepKey != b.Step || producer.AttemptID == "" || producer.AttemptID != b.AttemptID {
+				return persistence.ErrReceiptConflict
+			}
+		}
 		end := minTime(run.Deadline, now.Add(time.Duration(step.BudgetMS)*time.Millisecond)).Truncate(time.Microsecond)
 		if !end.After(now) {
 			continue

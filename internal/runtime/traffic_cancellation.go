@@ -21,7 +21,6 @@ var (
 )
 
 type trafficRunControl struct {
-	middleware  *middlewareHandoff
 	overlap     *captureOverlap
 	latencyStep string
 	readyEvents chan<- stepResult
@@ -59,6 +58,9 @@ func (r *TrafficRuntime) Cancel(ctx context.Context, runID, key string, body per
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return persistence.CancelResult{}, err
+	}
 	if pending := r.pending; pending != nil && pending.slot.RunID() == runID {
 		// Discard a concurrent lookup that may have read the old stop flag.
 		pending.revision++
@@ -71,6 +73,9 @@ func (r *TrafficRuntime) Cancel(ctx context.Context, runID, key string, body per
 
 	active.mu.Lock()
 	defer active.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return persistence.CancelResult{}, err
+	}
 	if active.outage != nil && !active.outage.reconciled {
 		return persistence.CancelResult{}, active.rememberOutageCancellation(key, body, "")
 	}
@@ -78,6 +83,11 @@ func (r *TrafficRuntime) Cancel(ctx context.Context, runID, key string, body per
 	if err == nil {
 		active.applyCancellation(result)
 		return result, nil
+	}
+	// The pre-write lookup cannot make a new cancellation durable. A
+	// caller timeout here must not close the active Run's launch gate.
+	if callerErr := ctx.Err(); callerErr != nil {
+		return result, callerErr
 	}
 	if persistence.StorageInterrupted(err) {
 		active.enterStorageOutage(time.Time{})
