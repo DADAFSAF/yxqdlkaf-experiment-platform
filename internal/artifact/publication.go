@@ -42,6 +42,7 @@ func (i PublicationIdentity) valid() bool {
 // may describe the original upload when a trusted caller has transformed its bytes.
 type PublicationSpec struct {
 	ProjectID       string
+	SourceRef       contract.Ref
 	Identity        PublicationIdentity
 	Kind            contract.Ref
 	FileID          string
@@ -54,6 +55,7 @@ type PublicationSpec struct {
 // An unavailable record still reserves its publication identity.
 type Record struct {
 	ReportedRows     *int
+	SourceRef        contract.Ref
 	ProjectID        string
 	Ref              contract.Ref
 	Identity         PublicationIdentity
@@ -136,7 +138,7 @@ func (p *Publisher) publishStaged(ctx context.Context, spec PublicationSpec, sta
 	if err != nil {
 		return Record{}, err
 	}
-	candidate := Record{ProjectID: spec.ProjectID, Identity: spec.Identity, Kind: spec.Kind,
+	candidate := Record{ProjectID: spec.ProjectID, Identity: spec.Identity, Kind: spec.Kind, SourceRef: spec.SourceRef,
 		RequestedFileID: spec.FileID, OriginalName: spec.OriginalName, RequestDigest: digest, Body: body, Available: true}
 	if spec.ReportedRows != nil {
 		rows := *spec.ReportedRows
@@ -196,9 +198,10 @@ func publicationDigest(spec PublicationSpec, bytes Integrity) (string, error) {
 		Kind         contract.Ref
 		FileID       string
 		Integrity    Integrity
-		ProjectID    string `json:",omitempty"`
-		ReportedRows *int   `json:",omitempty"`
-	}{spec.Kind, spec.FileID, bytes, spec.ProjectID, spec.ReportedRows})
+		ProjectID    string       `json:",omitempty"`
+		ReportedRows *int         `json:",omitempty"`
+		SourceRef    contract.Ref `json:",omitzero"`
+	}{spec.Kind, spec.FileID, bytes, spec.ProjectID, spec.ReportedRows, spec.SourceRef})
 	if err != nil {
 		return "", fmt.Errorf("encode publication identity: %w", err)
 	}

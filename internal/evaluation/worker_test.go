@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -129,6 +130,60 @@ func (r testBodyReader) Open(context.Context, contract.Ref) (io.ReadCloser, erro
 		return nil, r.err
 	}
 	return io.NopCloser(strings.NewReader("verified body")), nil
+}
+
+func TestSampleReportRetainsStepFacts(t *testing.T) {
+	worker := Worker{}
+	chain := []SampleStep{
+		{Step: "seed", Role: "generation", Status: "failed", FailureCode: "generated_partial", EvidenceID: "seed-dataset"},
+		{Step: "send", Role: "replay", Status: "skipped", FailureCode: "prerequisite_unavailable",
+			BlockedBy: &SampleBlocker{Step: "seed", Input: "scope", Shortfall: &contract.DatasetShortfall{MinRows: 8, Verified: 7}}},
+		{Step: "read", Role: "export", Status: "skipped", FailureCode: "prerequisite_unavailable"},
+		{Step: "diff", Role: "comparison", Status: "skipped", FailureCode: "prerequisite_unavailable"},
+	}
+	for _, facts := range [][]SampleStep{nil, chain} {
+		input := Result{RunStatus: "failed", SampleChain: facts, ThroughSeq: 10, Pinned: []EvidenceResult{
+			{Evidence: Evidence{ID: "seed-dataset", StepKey: "seed", File: contract.Ref{ID: "seed", Version: "1"}}, Status: "expired"},
+		}}
+		body, err := json.Marshal(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := worker.compute(t.Context(), Job{Rule: ComparisonRule, FixedInputs: body, EvidenceIDs: []string{"seed-dataset"}})
+		if err != nil || !reflect.DeepEqual(result.SampleChain, facts) || result.DataComparison != nil || result.Dimensions[1].Status != "unverified" {
+			t.Fatalf("missing comparison must preserve original facts: %+v %v", result, err)
+		}
+	}
+}
+
+func TestDatasetChainEvaluation(t *testing.T) {
+	worker := Worker{Artifacts: testBodyReader{}}
+	for _, tc := range []struct {
+		rule             string
+		steps            []string
+		verified         int
+		effect, evidence string
+	}{
+		{GenerationRule, []string{"copy", "original"}, 2, "passed", "passed"},
+		{GenerationRule, []string{"original", "copy"}, 1, "failed", "passed"},
+		{GenerationRule, []string{"original", "original"}, 2, "unverified", "unverified"},
+		{LoadRule, []string{"original", "copy"}, 2, "unverified", "unverified"},
+		{LoadRule, []string{"load", "original", "copy"}, 2, "unverified", "passed"},
+	} {
+		input := Result{RunStatus: "completed", ThroughSeq: 19, Generation: []GenerationSummary{
+			{Step: "original", Requested: 2, Reported: 2, Verified: tc.verified}, {Step: "copy", Requested: 2, Reported: 2, Verified: 2}}}
+		for _, step := range tc.steps {
+			input.Pinned = append(input.Pinned, EvidenceResult{Evidence: Evidence{ID: step, StepKey: step, File: contract.Ref{ID: step, Version: "7"}}, Status: "available"})
+		}
+		body, err := json.Marshal(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := worker.compute(t.Context(), Job{Rule: tc.rule, FixedInputs: body, EvidenceIDs: tc.steps})
+		if err != nil || r.Dimensions[1].Status != tc.effect || r.Dimensions[2].Status != tc.evidence {
+			t.Fatalf("%+v: %+v %v", tc, r.Dimensions, err)
+		}
+	}
 }
 
 func TestReassessmentUsesPinnedFileAndThreshold(t *testing.T) {

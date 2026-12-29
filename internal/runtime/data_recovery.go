@@ -108,7 +108,7 @@ func (p publicationRecovery) recover(r TrafficRecovery, ctx context.Context, a c
 	}
 	c.Output, c.Slot, c.FailureCode = rec.Ref, slot, ""
 	err = p.verify(ctx, reader, step, reported, c)
-	if err := errors.Join(err, reader.Close()); err != nil {
+	if err := errors.Join(err, reader.Close(), ctx.Err()); err != nil {
 		return err
 	}
 	return r.releaseOriginal(a)

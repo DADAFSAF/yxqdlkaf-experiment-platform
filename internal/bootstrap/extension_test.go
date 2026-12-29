@@ -3,8 +3,11 @@ package bootstrap
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io/fs"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -223,6 +226,26 @@ func TestSampleChainReplayDeclaration(t *testing.T) {
 				t.Fatal(err)
 			}
 			play := &store.plan.Execution.Steps[1]
+			t.Run("changed input version", func(t *testing.T) {
+				const path = "capabilities/data-compare-v1.yaml"
+				changed := maps.Clone(files)
+				changed[path] = &fstest.MapFile{Data: []byte(strings.Replace(string(files[path].Data),
+					"name: left, type: comparison-jsonl, version: v1", "name: left, type: comparison-jsonl, version: v2", 1))}
+				registry := executionRegistry()
+				registry.DataTypes = append(registry.DataTypes, contract.Ref{ID: "comparison-jsonl", Version: "v2"})
+				current, err := catalog.Load(changed, registry)
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = ValidateTrafficPlan(t.Context(), current, settings, capture, store.plan)
+				var field *planner.RelationshipError
+				if !errors.Is(err, runtime.ErrUnsupportedPlan) || !errors.As(err, &field) || field.Step != "diff" || field.Field != "inputs.left" {
+					t.Fatalf("expected incompatible input version on diff.inputs.left, got %v", err)
+				}
+			})
+			t.Run("diagnostics", func(t *testing.T) {
+				checkSampleDiagnostics(t, service, scene, settings, capture, store.plan)
+			})
 			if play.Capability != ref || play.Inputs["scope"].Step != "generate" || play.Inputs["sample"].Artifact == nil || *play.Inputs["sample"].Artifact != capture.ref {
 				t.Fatalf("changed frozen replay: %+v", play)
 			}
@@ -262,6 +285,95 @@ func TestSampleChainReplayDeclaration(t *testing.T) {
 			play.Capability.Version = "v2"
 			if AllowsExecution(dir, settings, store.plan.Execution) {
 				t.Fatal("unregistered replay version passed admission")
+			}
+		})
+	}
+}
+
+func checkSampleDiagnostics(t *testing.T, service planner.PreviewService, scene scenario.Definition, settings config.PreviewSettings, capture chainCapture, frozen planner.Snapshot) {
+	t.Helper()
+	for _, tc := range []struct {
+		name, step, field string
+		change            func([]scenario.Step)
+	}{
+		{"contract undeclared", "play", "inputs.extra", func(s []scenario.Step) {
+			s[1].Inputs["extra"] = s[1].Inputs["sample"]
+		}},
+		{"contract extra comparison input", "diff", "inputs.extra", func(s []scenario.Step) {
+			s[3].Inputs["extra"] = s[1].Inputs["sample"]
+		}},
+		{"contract missing", "play", "inputs.sample", func(s []scenario.Step) {
+			delete(s[1].Inputs, "sample")
+		}},
+		{"contract ambiguous", "play", "inputs.sample", func(s []scenario.Step) {
+			sample := s[1].Inputs["sample"]
+			sample.Output = "capture"
+			s[1].Inputs["sample"] = sample
+		}},
+		{"contract wrong type", "play", "inputs.sample", func(s []scenario.Step) {
+			s[1].Inputs["sample"] = scenario.Source{Step: "generate", Output: "dataset"}
+		}},
+		{"coverage dependency", "play", "inputs.scope", func(s []scenario.Step) {
+			s[1].Dependencies = []scenario.Dependency{{Step: "generate", Gate: scenario.AfterSuccess}}
+		}},
+		{"coverage keys", "diff", "inputs.left", func(s []scenario.Step) {
+			left := s[3].Inputs["left"]
+			left.Coverage = &contract.DatasetRequirement{MinRows: 1, RequiredKeys: []string{"a", "a"}}
+			s[3].Inputs["left"] = left
+		}},
+		{"coverage file", "play", "inputs.sample", func(s []scenario.Step) {
+			sample := s[1].Inputs["sample"]
+			sample.Coverage = &contract.DatasetRequirement{MinRows: 1}
+			s[1].Inputs["sample"] = sample
+		}},
+		{"unscoped", "play", "inputs.scope", func(s []scenario.Step) {
+			delete(s[1].Inputs, "scope")
+		}},
+		{"partial export", "diff", "inputs.right.coverage", func(s []scenario.Step) {
+			right := s[3].Inputs["right"]
+			right.Coverage = &contract.DatasetRequirement{MinRows: 1}
+			s[3].Inputs["right"] = right
+			s[3].Dependencies = append(slices.Clone(s[3].Dependencies), scenario.Dependency{Step: "query", Gate: scenario.AfterTerminal})
+		}},
+		{"missing success", "query", "dependencies", func(s []scenario.Step) {
+			s[2].Dependencies = []scenario.Dependency{{Step: "play", Gate: scenario.AfterTerminal}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := scene
+			bad.Steps = slices.Clone(scene.Steps)
+			bad.Steps[1].Inputs = maps.Clone(bad.Steps[1].Inputs)
+			bad.Steps[3].Inputs = maps.Clone(bad.Steps[3].Inputs)
+			tc.change(bad.Steps)
+			svc := service
+			svc.Scenarios = extensionScene{bad}
+			store := &extensionStore{}
+			svc.Freezer.Store = store
+			check := func(err error) {
+				t.Helper()
+				var rel *planner.RelationshipError
+				if !errors.As(err, &rel) || rel.Step != tc.step || rel.Field != tc.field {
+					t.Errorf("want %s.%s, got %v", tc.step, tc.field, err)
+				}
+			}
+			_, err := svc.Preview(t.Context(), planner.PreviewRequest{Scenario: scene.Ref}, 900000, nil)
+			check(err)
+			if store.plan.ID != "" {
+				t.Error("invalid sample plan was frozen")
+			}
+			plan := frozen
+			plan.Execution.Steps = slices.Clone(frozen.Execution.Steps)
+			for i, s := range bad.Steps {
+				plan.Execution.Steps[i].Inputs = s.Inputs
+				plan.Execution.Steps[i].Dependencies = s.Dependencies
+			}
+			if AllowsExecution(svc.Catalog, settings, plan.Execution) {
+				t.Error("invalid sample plan passed admission")
+			}
+			err = ValidateTrafficPlan(t.Context(), svc.Catalog, settings, capture, plan)
+			check(err)
+			if !errors.Is(err, runtime.ErrUnsupportedPlan) {
+				t.Errorf("admission error lost its category: %v", err)
 			}
 		})
 	}

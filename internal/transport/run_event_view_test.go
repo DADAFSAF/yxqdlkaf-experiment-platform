@@ -71,6 +71,16 @@ func TestPublicEventExposesOnlyDecisionReferences(t *testing.T) {
 	}
 }
 
+func TestPublicEventShowsDatasetShortfall(t *testing.T) {
+	event := persistence.RunEvent{Kind: "step_finished", Payload: []byte(`{"blocked_by":{"step_key":"seed","input":"scope",
+		"coverage_gap":{"verified":7,"min_rows":8,"missing_keys":1}}}`)}
+	b := publicEvent(event).BlockedBy
+	if b == nil || b.Input != "scope" || b.Shortfall == nil ||
+		b.Shortfall.Verified != 7 || b.Shortfall.MinRows != 8 || b.Shortfall.MissingKeys != 1 {
+		t.Fatalf("lost dataset shortfall: %+v", b)
+	}
+}
+
 func TestPublicLoadWindow(t *testing.T) {
 	e := persistence.RunEvent{Kind: "load_observation", StepKey: "load", AttemptID: "a", OccurredAt: time.Unix(1, 0)}
 	const prefix = `{"window_start":"1970-01-01T00:00:00Z","window_end":"1970-01-01T00:00:01Z","endpoint":"private",`

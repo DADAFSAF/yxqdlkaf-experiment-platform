@@ -77,6 +77,69 @@ func TestPartialDatasetWaitsForTerminalEvidence(t *testing.T) {
 	}
 }
 
+func TestBlockedDatasetExplainsOnlyVerifiedGaps(t *testing.T) {
+	coverage := &contract.DatasetCoverage{Requested: 3, Verified: 2, Keys: []string{"A", "B"}}
+	origin := persistence.TrafficCompletion{Slot: "dataset", Output: contract.Ref{ID: "file", Version: "2"},
+		FailureCode: "generated_partial", Coverage: coverage}
+	for _, tc := range []struct {
+		name         string
+		min          int
+		key, failure string
+		missing      int
+	}{
+		{"rows", 3, "A", "generated_partial", 0},
+		{"keys", 2, "C", "generated_partial", 1},
+		{"both", 3, "C", "generated_partial", 1},
+		{"timeout", 3, "C", "deadline_exceeded", -1},
+		{"interruption", 3, "C", "generation_interrupted", -1},
+		{"invalid range", 0, "A", "generated_partial", -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prev := origin
+			prev.FailureCode = tc.failure
+			requirement := &contract.DatasetRequirement{MinRows: tc.min, RequiredKeys: []string{tc.key}}
+			step := planner.ExecutionStep{Dependencies: []scenario.Dependency{{Step: "seed", Gate: scenario.AfterTerminal}},
+				Inputs: map[string]scenario.Source{"scope": {Step: "seed", Output: "dataset", Coverage: requirement}}}
+			d := decideDependencies(step, map[string]persistence.TrafficCompletion{"seed": prev}, nil)
+			b := d.blockedBy
+			if d.waiting || b == nil || b.Input != "scope" || b.Coverage != nil || len(d.inputs) != 0 {
+				t.Fatalf("expected a blocked input: %+v", d)
+			}
+			if tc.missing < 0 {
+				if b.Shortfall != nil {
+					t.Fatal("upstream failure or invalid requirement reported as a coverage gap")
+				}
+			} else if b.Shortfall == nil || *b.Shortfall != (contract.DatasetShortfall{MinRows: tc.min, Verified: 2, MissingKeys: tc.missing}) {
+				t.Fatalf("incorrect gap: %+v", b.Shortfall)
+			}
+		})
+	}
+}
+
+func TestDatasetFanoutIndependentCoverage(t *testing.T) {
+	file := contract.Ref{ID: "batch", Version: "7"}
+	generated := persistence.TrafficCompletion{RunID: "run", StepKey: "source", AttemptID: "a", Slot: "dataset",
+		Output: file, FailureCode: "generated_partial", Coverage: &contract.DatasetCoverage{
+			Requested: 10, Reported: 10, Verified: 7, Keys: []string{"a", "b", "c", "d", "e", "f", "g"}}}
+	finished := map[string]persistence.TrafficCompletion{"source": generated}
+	for _, tc := range []struct {
+		id    string
+		min   int
+		key   string
+		allow bool
+	}{{"convert", 7, "g", true}, {"strict", 10, "a", false}, {"missing", 1, "h", false}, {"load", 3, "c", true}} {
+		step := planner.ExecutionStep{ID: tc.id, Dependencies: []scenario.Dependency{{Step: "source", Gate: scenario.AfterTerminal}},
+			Inputs: map[string]scenario.Source{"dataset": {Step: "source", Output: "dataset", Coverage: &contract.DatasetRequirement{MinRows: tc.min, RequiredKeys: []string{tc.key}}}}}
+		d := decideDependencies(step, finished, nil)
+		if d.waiting || (d.blockedBy == nil) != tc.allow || (d.inputs["dataset"] == file) != tc.allow {
+			t.Fatalf("consumer %s: %+v", tc.id, d)
+		}
+		if tc.allow && (len(d.basis) != 2 || d.basis[1].Coverage.Verified != 7 || d.basis[1].AttemptID != "a" || *d.basis[1].File != file) {
+			t.Fatalf("lost original output: %+v", d.basis)
+		}
+	}
+}
+
 func TestOutputFanoutIsRunScoped(t *testing.T) {
 	run := persistence.AcceptedRun{RunID: "new", Deadline: time.Now().Add(time.Minute)}
 	file := contract.Ref{ID: "immutable", Version: "7"}

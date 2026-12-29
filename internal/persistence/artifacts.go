@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -28,9 +29,17 @@ type ArtifactIndex struct {
 
 var _ artifact.Index = ArtifactIndex{}
 
+// ScriptSource describes the exact version used as a starting point for edits.
+type ScriptSource struct {
+	Ref       contract.Ref `json:"ref"`
+	Name      string       `json:"name"`
+	SizeBytes int64        `json:"size_bytes"`
+}
+
 // IndexedArtifact includes historical metadata even when the body cannot be used.
 type IndexedArtifact struct {
 	artifact.Record
+	CopiedFrom   *ScriptSource
 	PublishedAt  time.Time
 	ExpiresAt    *time.Time
 	Retained     bool
@@ -44,7 +53,8 @@ const artifactSelect = "SELECT COALESCE(a.upload_project_id,'')," + artifactBody
 const artifactBodyColumns = `a.file_id, a.version, a.kind, a.schema_version, COALESCE(a.requested_file_id,''),
 		a.original_name, a.body_key, a.sha256, a.size_bytes, a.request_digest,
 		COALESCE(a.upload_key,''), COALESCE(a.producer_attempt,''), COALESCE(a.producer_output,''), a.fact_id,
-		a.published_at, a.expires_at, a.retained, a.availability, r.finished_at, r.artifact_retention_ms
+		a.published_at, a.expires_at, a.retained, a.availability, r.finished_at, r.artifact_retention_ms,
+		CASE WHEN a.kind='project-script' THEN a.source_ref->'copied_from' END
 	FROM artifacts a LEFT JOIN runs r ON a.producer_run = r.run_id`
 
 // Lookup resolves an original upload or runtime publication identity.
@@ -80,6 +90,10 @@ func (s ArtifactIndex) find(ctx context.Context, db queryRower, ref contract.Ref
 // Create allocates and registers one immutable file version. The shared Go
 // publisher serializes allocation; PostgreSQL keys prevent duplicate identities.
 func (s ArtifactIndex) Create(ctx context.Context, candidate artifact.Record) (artifact.Record, error) {
+	if candidate.SourceRef != (contract.Ref{}) && (candidate.Identity.UploadKey == "" || candidate.RequestedFileID != "" ||
+		candidate.ProjectID == "" || candidate.Kind.ID != "project-script" || !candidate.SourceRef.Valid()) {
+		return artifact.Record{}, artifact.ErrNotIndexed
+	}
 	if err := checkPublicationIdentity(candidate.Identity); err != nil {
 		return artifact.Record{}, err
 	}
@@ -152,16 +166,48 @@ func nextArtifactVersion(ctx context.Context, tx *sql.Tx, candidate artifact.Rec
 	return fileID, last + 1, nil
 }
 
+// Keep the source available until commit. Never trust a client-supplied display name.
+func scriptSource(ctx context.Context, tx *sql.Tx, c artifact.Record, now time.Time) ([]byte, error) {
+	if c.SourceRef.ID == "" {
+		return nil, nil
+	}
+	version, err := strconv.ParseInt(c.SourceRef.Version, 10, 64)
+	if err != nil || version <= 0 || strconv.FormatInt(version, 10) != c.SourceRef.Version {
+		return nil, artifact.ErrNotIndexed
+	}
+	src := ScriptSource{Ref: c.SourceRef}
+	var available bool
+	err = tx.QueryRowContext(ctx, `
+		SELECT original_name,size_bytes,availability='available' AND (retained OR expires_at > $5)
+		FROM artifacts WHERE file_id=$1 AND version=$2 AND upload_project_id=$3
+		AND upload_key IS NOT NULL AND kind='project-script' AND schema_version=$4 FOR SHARE`,
+		src.Ref.ID, version, c.ProjectID, c.Kind.Version, now).Scan(&src.Name, &src.SizeBytes, &available)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, artifact.ErrNotIndexed
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lock script source: %w", err)
+	}
+	if !available {
+		return nil, artifact.ErrUnavailable
+	}
+	return json.Marshal(map[string]ScriptSource{"copied_from": src})
+}
+
 func insertUpload(ctx context.Context, tx *sql.Tx, c artifact.Record, fileID string, version int64, published, expires time.Time) error {
+	source, err := scriptSource(ctx, tx, c, published)
+	if err != nil {
+		return err
+	}
 	var id string
-	err := tx.QueryRowContext(ctx, `
+	err = tx.QueryRowContext(ctx, `
 		INSERT INTO artifacts (
 			artifact_id,file_id,version,kind,schema_version,original_name,requested_file_id,body_key,sha256,
-			size_bytes,published_at,expires_at,availability,upload_key,request_digest,upload_project_id,retained
-		) VALUES ($1,$2,$3,$4,$5,$6,NULLIF($7,''),$8,$9,$10,$11,$12,'available',$13,$14,NULLIF($15,''),$16)
+			size_bytes,published_at,expires_at,availability,upload_key,request_digest,upload_project_id,retained,source_ref
+		) VALUES ($1,$2,$3,$4,$5,$6,NULLIF($7,''),$8,$9,$10,$11,$12,'available',$13,$14,NULLIF($15,''),$16,$17)
 		ON CONFLICT (upload_key) DO NOTHING RETURNING artifact_id`,
 		newRecordID(), fileID, version, c.Kind.ID, c.Kind.Version, c.OriginalName, c.RequestedFileID, c.Body.Key,
-		c.Body.SHA256, c.Body.SizeBytes, published, expires, c.Identity.UploadKey, c.RequestDigest, c.ProjectID, c.Kind.ID == "project-script" || c.Kind.ID == "parameter-template").Scan(&id)
+		c.Body.SHA256, c.Body.SizeBytes, published, expires, c.Identity.UploadKey, c.RequestDigest, c.ProjectID, c.Kind.ID == "project-script" || c.Kind.ID == "parameter-template", source).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return artifact.ErrPublicationConflict
 	}
@@ -212,15 +258,24 @@ func scanArtifact(row interface{ Scan(...any) error }, now time.Time) (IndexedAr
 	var version int64
 	var uploadExpiry, finished sql.NullTime
 	var retention sql.NullInt64
+	var source []byte
 	err := row.Scan(&result.ProjectID, &result.Ref.ID, &version, &result.Kind.ID, &result.Kind.Version, &result.RequestedFileID,
 		&result.OriginalName, &result.Body.Key, &result.Body.SHA256, &result.Body.SizeBytes, &result.RequestDigest,
 		&result.Identity.UploadKey, &result.Identity.AttemptID, &result.Identity.OutputSlot, &result.Identity.FactID,
-		&result.PublishedAt, &uploadExpiry, &result.Retained, &result.Availability, &finished, &retention)
+		&result.PublishedAt, &uploadExpiry, &result.Retained, &result.Availability, &finished, &retention, &source)
 	if errors.Is(err, sql.ErrNoRows) {
 		return IndexedArtifact{}, artifact.ErrNotIndexed
 	}
 	if err != nil {
 		return IndexedArtifact{}, fmt.Errorf("read artifact index: %w", err)
+	}
+	if len(source) > 0 {
+		var src ScriptSource
+		if err := json.Unmarshal(source, &src); err != nil || !src.Ref.Valid() || src.Ref.ID == result.Ref.ID || src.SizeBytes <= 0 {
+			return IndexedArtifact{}, errors.New("invalid indexed script source")
+		}
+		result.CopiedFrom = &src
+		result.SourceRef = src.Ref
 	}
 	result.Ref.Version = strconv.FormatInt(version, 10)
 	result.PublishedAt = result.PublishedAt.UTC()

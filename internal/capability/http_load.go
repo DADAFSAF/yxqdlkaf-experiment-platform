@@ -23,6 +23,7 @@ var HTTPLoadRef = contract.Ref{ID: "load.http", Version: "v1"}
 // HTTPLoadIntent distinguishes scheduled iterations from actual request starts.
 // The endpoint is private. Script and sample contents are pinned by digest.
 type HTTPLoadIntent struct {
+	DatasetStep  string                      `json:"dataset_step,omitempty"`
 	Reader       contract.ObservationBinding `json:"observation_reader,omitzero"`
 	Script       contract.Ref                `json:"script,omitzero"`
 	Template     contract.Ref                `json:"template,omitzero"`
@@ -73,7 +74,7 @@ func BuildHTTPLoad(step scenario.Step, sample contract.Ref, digest, method, endp
 	if c.WindowMS <= 0 || c.StableMS < c.WindowMS || c.StableMS%c.WindowMS != 0 || c.StableMS > c.DurationSeconds*1000 {
 		return HTTPLoadIntent{}, &scenario.FieldError{Field: "parameters.stableMs", Detail: "stability requires whole sampling windows within the load duration"}
 	}
-	return HTTPLoadIntent{Script: script, Template: template, Sample: sample, Method: method, Endpoint: endpoint, SampleSHA256: digest,
+	return HTTPLoadIntent{Script: script, Template: template, DatasetStep: step.Inputs["dataset"].Step, Sample: sample, Method: method, Endpoint: endpoint, SampleSHA256: digest,
 		Curve: "constant-arrival-rate", Metric: "endpoint_request_starts", Controls: c}, nil
 }
 

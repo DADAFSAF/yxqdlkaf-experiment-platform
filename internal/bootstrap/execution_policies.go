@@ -62,7 +62,7 @@ func ExecutionPolicies(dir *catalog.Catalog) (runtime.StepPolicies, error) {
 			}
 		}
 		for _, p := range dir.ProvidersFor(ref) {
-			if contract.RetiredProvider(p.Metadata.ID) || contract.RetiredProvider(p.Spec.Implementation) || contract.RetiredExecutor(p.Spec.Executor) || p.Spec.Executor != a.executor || !slices.Contains(a.tools, p.Spec.Implementation) {
+			if !a.supports(p) {
 				return runtime.StepPolicies{}, fmt.Errorf("provider %s@%s cannot execute %s@%s via %s", p.Metadata.ID, p.Metadata.Version, ref.ID, ref.Version, p.Spec.Executor)
 			}
 		}

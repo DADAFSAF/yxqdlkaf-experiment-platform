@@ -12,17 +12,18 @@ import (
 
 // StepBasis links a Runtime decision to its immutable source event in this Run.
 type StepBasis struct {
-	Coverage    *contract.DatasetCoverage `json:"coverage,omitempty"`
-	Step        string                    `json:"step_key"`
-	Condition   string                    `json:"condition"`
-	Status      string                    `json:"status"`
-	EventSeq    int64                     `json:"event_seq"`
-	AttemptID   string                    `json:"attempt_id,omitempty"`
-	FailureCode string                    `json:"error_code,omitempty"`
-	EvidenceID  string                    `json:"evidence_id,omitempty"`
-	Input       string                    `json:"input,omitempty"`
-	Output      string                    `json:"output,omitempty"`
-	File        *contract.Ref             `json:"file,omitempty"`
+	Shortfall   *contract.DatasetShortfall `json:"coverage_gap,omitempty"`
+	Coverage    *contract.DatasetCoverage  `json:"coverage,omitempty"`
+	Step        string                     `json:"step_key"`
+	Condition   string                     `json:"condition"`
+	Status      string                     `json:"status"`
+	EventSeq    int64                      `json:"event_seq"`
+	AttemptID   string                     `json:"attempt_id,omitempty"`
+	FailureCode string                     `json:"error_code,omitempty"`
+	EvidenceID  string                     `json:"evidence_id,omitempty"`
+	Input       string                     `json:"input,omitempty"`
+	Output      string                     `json:"output,omitempty"`
+	File        *contract.Ref              `json:"file,omitempty"`
 }
 
 // resolveBasis never substitutes the latest state for an earlier ready event.

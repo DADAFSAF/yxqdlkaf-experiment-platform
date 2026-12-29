@@ -104,15 +104,16 @@ func (e evidenceQueries) association(w http.ResponseWriter, r *http.Request) (pe
 }
 
 type artifactEvidenceView struct {
-	Retained     bool         `json:"retained"`
-	CanRetain    bool         `json:"can_retain"`
-	Ref          contract.Ref `json:"ref"`
-	Kind         contract.Ref `json:"kind"`
-	Name         string       `json:"name"`
-	SizeBytes    int64        `json:"size_bytes"`
-	SHA256       string       `json:"sha256"`
-	Availability string       `json:"availability"`
-	ExpiresAt    *time.Time   `json:"expires_at,omitempty"`
+	CopiedFrom   *persistence.ScriptSource `json:"copied_from,omitempty"`
+	Retained     bool                      `json:"retained"`
+	CanRetain    bool                      `json:"can_retain"`
+	Ref          contract.Ref              `json:"ref"`
+	Kind         contract.Ref              `json:"kind"`
+	Name         string                    `json:"name"`
+	SizeBytes    int64                     `json:"size_bytes"`
+	SHA256       string                    `json:"sha256"`
+	Availability string                    `json:"availability"`
+	ExpiresAt    *time.Time                `json:"expires_at,omitempty"`
 }
 
 func (e evidenceQueries) metadata(w http.ResponseWriter, r *http.Request) {

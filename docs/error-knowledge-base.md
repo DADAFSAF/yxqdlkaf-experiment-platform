@@ -1,5 +1,61 @@
 # 练兵场错误记录
 
+## PG-08.5 · 对账步骤接受目录外输入
+
+- **背景与复现**　在已绑定左右数据集的对账步骤加一个目录未声明的 `extra`，运行 `go test ./internal/bootstrap -run '^TestSampleChainReplayDeclaration$//^diagnostics$/^contract'`。同时检查回放缺少样本、输入同时指定文件和输出等情况。
+- **结果与原因**　对账出现 `invalid sample plan was frozen` 和 `invalid sample plan passed admission`。原校验只检查具名输出是否存在，各工具分别读取自己需要的输入，未统一检查消费方目录。回放漏绑时错误还可能落到 provider 或 binding。
+- **修复与复验**　Planner 在选择工具前、收单在复查原绑定时按声明校验输入。缺少必填项、额外输入、来源不唯一、类型或版本不符均返回原步骤与输入字段。原声明和兼容声明定向通过，另用 `changed_input_version` 验证冻结后目录输入版本变化会阻止收单。
+
+## PG-08.5 · 冻结计划复查漏验消费条件
+
+- **背景与复现**　用已通过预检的组合构造异常快照，分别改成成功依赖、重复必需键、给固定录制文件添加行数条件。运行 `go test ./internal/bootstrap -run '^TestSampleChainReplayDeclaration$//^diagnostics$/^coverage'`。
+- **结果与原因**　两个回放声明各有三例报 `invalid sample plan passed admission`。Planner 检查了条件，但收单复查未复用该规则。另有独立录制输出可配置行数条件，实际没有行数证据。
+- **修复与复验**　预检与收单共用条件及终结依赖检查，组合校验只允许对数据集输出设置门槛。上述六例通过，另用 `TestReplaySampleSourceDependsOnComposition`、`TestComparisonBatchConsumesBothOutputs`、`TestScriptDatasetFreezeAndAdmission` 核对录制、双来源和脚本输入。异常快照来自测试构造，未在真实环境提交。
+
+## PG-08.5 · 原文件补回后，恢复入口仍拒绝复读
+
+- **背景与复现**　在隔离 PostgreSQL 运行 `go test ./internal/runtime -run '^TestDatasetSummaryProcessRestart$'`。独立进程确认压测汇总后退出。移走文件、放回损坏内容，再还原原始字节。
+- **结果与原因**　首次读取记录了 `missing`。第二次应识别 `corrupt`，却返回 `conflicting execution receipt`。原操作查回沿用了终态提交的可用性限制，导致 `OpenPublished` 无法重验正文。造数和对账产物的恢复查询也有此限制。
+- **修复与复验**　原操作可按固定身份重新核对缺失或损坏的正文。复读通过才恢复可用状态，普通消费和终态提交仍要求可用。跨进程用例与 `TestDataRestartPreservesPublicationIdentity`、`TestLoadSummaryRecoveryIdentity` 均通过。
+
+## PG-08.5 · 对账输出核验后取消仍释放原资源
+
+- **背景与复现**　运行 `go test ./internal/runtime -run '^TestComparisonRestartCleansAfterCommit$'`，在原对账输出解析完成时取消恢复。
+- **结果与原因**　修复前返回 `release=true cleanup=false err=<nil>`。恢复逻辑关闭读句柄后直接释放，未检查刚收到的取消信号。
+- **修复与复验**　释放前同时检查核验错误、关闭错误与上下文状态。取消后保留原资源，再次核对并完成提交后才清理。定向用例通过。
+
+## PG-08.5 · 多消费者准备文件及压测汇总查回
+
+- **现象**　共享同一文件时，传错输入槽或串用启动意图，读取仍返回版本 7。即使尝试过期、Run 已请求停止或转入待核对，查询仍可解析引用。压测汇总凭据已确认版本 7，替换索引后恢复查询却能返回版本 8。
+- **复现**　在隔离 PostgreSQL 运行 `go test ./internal/persistence -run '^(TestDatasetInputUsesCommittedProducer|TestDatasetConsumerIsolation|TestLoadSummaryRecoveryIdentity)$'`。修复前两个新增用例分别复现五种文件准备误判和三种汇总查回误判。测试只验证持久化入口，没有启动真实压测。
+- **原因**　准备文件时只核对使用记录和上游版本，没有复查当前消费者的启动状态及意图身份。恢复查回只判断是否写过确认事件，具体内容留到后续步骤核对。
+- **处理**　准备时核对消费者、原操作、时限和运行状态。已确认的汇总在查回时复用终态提交的凭据校验，原事务内保留二次核对。三项定向测试通过。
+
+## PG-08.5 · 重启后造数清单仍在，文件索引缺失
+
+- **现象**　隔离库模拟重新连接后，改变原启动参数或文件所属步骤仍能取回数据集。删除文件索引但保留发布清单，恢复路径还允许重新采集。
+- **复现**　运行 `go test ./internal/persistence -run '^(TestDataRestartPreservesPublicationIdentity|TestComparisonRestartChecksResolvedSlots)$'`，使用隔离 PostgreSQL。修复前原文件核对及孤立清单断言失败。
+- **原因**　已发布文件与首次补采的查询核对项不同。索引查不到时，补采路径未再确认是否有发布记录。
+- **修复与验证**　两条路径共用原操作、冻结意图和绑定校验。对账输入按左右槽位核实引用。清单与索引不一致时保留待核对，首次正常退出且未发布时仍允许补采。上述两项定向测试通过。
+
+## PG-08.5 · 带范围回放的输入错误与未放行原因
+
+- **现象**　将回放样本改成本轮录制输出，预检可能先报录制步骤不支持。最低 8 条只核实 7 条与必需键缺失时，报告都只能显示前置条件不满足。
+- **原因与修复**　组合校验先定位消费者的 `inputs.sample`。Runtime 在核对消费者门槛时保留缺口计数，报告从原终态事件读取直接阻断原因，避免从总失败码或后来文件推断。
+- **复验**　定向执行 `go test` 的 `TestReplaySampleSourceDependsOnComposition`、`TestBlockedDatasetExplainsOnlyVerifiedGaps`、`TestSampleReportUsesOriginalBlocker`、`TestSampleReportRetainsStepFacts` 与 `TestPublicEventShowsDatasetShortfall` 均通过。报告投影使用隔离 PostgreSQL，未向真实目标发请求。
+
+## PG-08.5 · 步骤已放行但工具没有读取本轮数据
+
+- **原因**　原有回放范围只决定能否启动。Python 生成器此前只接收四个参数，k6 只读取登记样本。评测还假设只有一个生成步骤，且未区分造数文件和压测汇总。
+- **修复**　按[步骤间数据传递](planning/proving-ground-v3-implementation.md#step-dataset-handoff)单独绑定可选数据集，冻结来源，准备文件时核对本次操作的使用记录。空版本、错源和已释放引用均拒绝。对多步造数逐项检查，压测另验汇总。
+- **复验**　`TestProjectScriptDataset` 使用 `PG_V3_TEST_PYTHON` 指定本地 Python，`TestK6DatasetArguments` 使用 Node 替代 k6 内置模块。两项均验证未绑定与绑定两种调用。隔离 PostgreSQL 的 `TestDatasetInputUsesCommittedProducer`、`TestDatasetLoadRestart` 恢复夹具和 `TestDatasetChainEvaluation` 均通过。未向真实目标发压。
+
+## PG-08.5 · 组合全部漏绑范围时仍能冻结
+
+- **背景与复现**　在含造数、回放、只读导出和对账的场景中，去掉回放的 `scope`，或改成导出只等待回放终结、对账允许部分导出。运行 `go test ./internal/bootstrap -count=1 -run '^TestSampleChainReplayDeclaration$/^traffic.*/^diagnostics$' -v`。
+- **结果与原因**　首个反例返回 `invalid sample plan was frozen`，其余两个反例都指向 `play.inputs.scope`。旧预检只在已填写范围时校验组合，只记住最后一个带范围的回放。收单又把关系错误压缩成布尔值。
+- **修复与复验**　根据实际步骤组合识别需要校验的样本链，预检与收单共用关系检查，保留步骤、字段和收单错误类别。`go test ./internal/bootstrap -count=1 -run '^(TestSampleChain.*|TestComparisonBatchConsumesBothOutputs)$'` 所列用例在定向回归中通过，含兼容声明、串并行、独立回放和重启查回。
+
 ## 阶段 07、08 · 能力可用性、事件字段和独立监控
 
 - **背景和原因**　状态仅看登记，已登记的延迟注入会在正式提交时才被拒绝。OpenAPI 缺 11 个事件字段。独立采集未覆盖重启缺口及干预就绪前的核对。

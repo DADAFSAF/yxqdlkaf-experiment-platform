@@ -155,6 +155,21 @@ func TestComparisonRestartCleansAfterCommit(t *testing.T) {
 			return nil
 		},
 	}
+	// Interrupt immediately after the original bytes pass verification.
+	// The next sweep must still be able to recover and release the same output.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	interrupted := comparisonRecovery
+	interrupted.verify = func(ctx context.Context, reader io.Reader, s planner.ExecutionStep, rows int, result *persistence.TrafficCompletion) error {
+		err := comparisonRecovery.verify(ctx, reader, s, rows, result)
+		cancel()
+		return err
+	}
+	result := persistence.TrafficCompletion{RunID: a.RunID, StepKey: step.ID, AttemptID: a.AttemptID}
+	err = interrupted.recover(recovery, ctx, a, step, &result, false)
+	if !errors.Is(err, context.Canceled) || released || cleaned || len(ledger.steps) != 0 {
+		t.Fatalf("cancelled verification: release=%v cleanup=%v err=%v", released, cleaned, err)
+	}
 	err = recovery.Sweep(t.Context(), []contract.RecoveryRun{{RunID: "run", PlanID: "plan", Status: "running", TerminalIncomplete: true, Attempts: []contract.RecoveryAttempt{a}}})
 	if err != nil || !cleaned || !ledger.finished {
 		t.Fatalf("comparison cleanup=%v finished=%v: %v", cleaned, ledger.finished, err)

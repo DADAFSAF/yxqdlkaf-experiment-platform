@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
+	"slices"
 
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/config"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/capability"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/catalog"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/common"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/planner"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/scenario"
@@ -17,7 +19,7 @@ import (
 // frozen intent. Preview-only adapters have no admission or matching hook.
 type previewAdapter struct {
 	restoreLimits    func(*recordingDeployment, planner.ExecutionStep)
-	tools            []string // Registered implementation keys, independent of tool declaration IDs.
+	tools            map[string]common.Tool // Implementation key to tool, independent of declaration aliases.
 	executor         string
 	resolve          func(recordingDeployment, context.Context, scenario.Step, contract.Provider) (planner.StepMaterial, error)
 	check            func(recordingDeployment, context.Context, planner.Execution, planner.ExecutionStep) error
@@ -25,6 +27,24 @@ type previewAdapter struct {
 	matches          func(planner.ExecutionStep, planner.StepMaterial) bool
 	ownsDependencies bool
 	previewOnly      bool
+}
+
+func (a previewAdapter) supports(p contract.Provider) bool {
+	return p.Spec.Executor == a.executor && a.tools[p.Spec.Implementation].Kind() != common.UnsupportedTool &&
+		!contract.RetiredProvider(p.Metadata.ID) && !contract.RetiredProvider(p.Spec.Implementation) && !contract.RetiredExecutor(p.Spec.Executor)
+}
+
+// The catalog and plan checks must use the same implementation allowlist.
+func registeredImplementations() []string {
+	keys := make(map[string]struct{})
+	for _, adapter := range previewAdapters {
+		for implementation, tool := range adapter.tools {
+			if tool.Kind() != common.UnsupportedTool {
+				keys[implementation] = struct{}{}
+			}
+		}
+	}
+	return slices.Sorted(maps.Keys(keys))
 }
 
 func (a previewAdapter) complete() bool {
@@ -38,13 +58,48 @@ func (a previewAdapter) complete() bool {
 }
 
 var previewAdapters = map[contract.Ref]previewAdapter{
-	capability.HTTPTaskRef:       {tools: []string{capability.HTTPTaskAdapter}, executor: capability.HTTPTaskExecutor, resolve: taskMaterial, check: taskTarget, admit: httpAdmission, matches: taskMatches},
-	recordingRef:                 {tools: []string{capability.MitmdumpImplementation}, executor: capability.NativeExecutor, restoreLimits: restoreRecordingLimits, resolve: recordMaterial, check: httpTarget, admit: httpAdmission, matches: recordMatches},
-	replayRef:                    {tools: []string{capability.MitmdumpReplayImplementation}, executor: capability.NativeExecutor, resolve: replayMaterial, check: replayTarget, admit: httpAdmission, matches: replayMatches},
-	capability.HTTPLoadRef:       {tools: []string{capability.K6Implementation}, executor: capability.NativeExecutor, resolve: loadMaterial, check: loadTarget, admit: loadAdmission, matches: loadMatches},
-	capability.NetworkLatencyRef: {tools: []string{capability.ToxiproxyImplementation}, executor: capability.ProxyExecutor, resolve: latencyMaterial, check: latencyTarget, ownsDependencies: true, admit: latencyAdmission, matches: latencyMatches},
-	capability.GeneratorRef:      {tools: []string{capability.GeneratorImplementation}, executor: capability.NativeExecutor, resolve: generatorMaterial, check: dataTarget, admit: dataAdmission, matches: generatorMatches},
-	capability.ComparisonRef:     {tools: []string{capability.ComparisonImplementation}, executor: capability.NativeExecutor, resolve: comparisonMaterial, check: comparisonTarget, admit: dataAdmission, matches: comparisonMatches},
+	capability.HTTPTaskRef: {
+		tools:    map[string]common.Tool{capability.HTTPTaskAdapter: common.ToolHTTPTask},
+		executor: capability.HTTPTaskExecutor,
+		resolve:  taskMaterial, check: taskTarget,
+		admit: httpAdmission, matches: taskMatches,
+	},
+	recordingRef: {
+		tools:    map[string]common.Tool{capability.MitmdumpImplementation: common.ToolMitmdump},
+		executor: capability.NativeExecutor, restoreLimits: restoreRecordingLimits,
+		resolve: recordMaterial, check: httpTarget,
+		admit: httpAdmission, matches: recordMatches,
+	},
+	replayRef: {
+		tools:    map[string]common.Tool{capability.MitmdumpReplayImplementation: common.ToolMitmdump},
+		executor: capability.NativeExecutor,
+		resolve:  replayMaterial, check: replayTarget,
+		admit: httpAdmission, matches: replayMatches,
+	},
+	capability.HTTPLoadRef: {
+		tools:    map[string]common.Tool{capability.K6Implementation: common.ToolK6},
+		executor: capability.NativeExecutor,
+		resolve:  loadMaterial, check: loadTarget,
+		admit: loadAdmission, matches: loadMatches,
+	},
+	capability.NetworkLatencyRef: {
+		tools:    map[string]common.Tool{capability.ToxiproxyImplementation: common.ToolToxiproxy},
+		executor: capability.ProxyExecutor,
+		resolve:  latencyMaterial, check: latencyTarget, ownsDependencies: true,
+		admit: latencyAdmission, matches: latencyMatches,
+	},
+	capability.GeneratorRef: {
+		tools:    map[string]common.Tool{capability.GeneratorImplementation: common.ToolPython},
+		executor: capability.NativeExecutor,
+		resolve:  generatorMaterial, check: dataTarget,
+		admit: dataAdmission, matches: generatorMatches,
+	},
+	capability.ComparisonRef: {
+		tools:    map[string]common.Tool{capability.ComparisonImplementation: common.ToolDuckDB},
+		executor: capability.NativeExecutor,
+		resolve:  comparisonMaterial, check: comparisonTarget,
+		admit: dataAdmission, matches: comparisonMatches,
+	},
 }
 
 func (d recordingDeployment) adapterFor(ref contract.Ref) (previewAdapter, bool) {
@@ -71,6 +126,10 @@ func loadAdmission(_ *catalog.Catalog, settings config.PreviewSettings, e planne
 	if len(e.Steps) == 1 {
 		return len(s.Dependencies) == 0
 	}
+	if _, ok := s.Inputs["dataset"]; ok {
+		// checkSampleChain has already validated the connected producers.
+		return true
+	}
 	// The latency adapter verifies the exact route, source and active window.
 	load := capability.InterventionLoad(e.Steps)
 	return load != nil && load.ID == s.ID
@@ -96,8 +155,8 @@ func latencyMatches(step planner.ExecutionStep, current planner.StepMaterial) bo
 		json.Unmarshal(step.Cleanup, &cleanup) == nil && cleanup == live.Route
 }
 
-func dataAdmission(directory *catalog.Catalog, settings config.PreviewSettings, e planner.Execution, _ planner.ExecutionStep) bool {
-	return settings.Comparison != nil && settings.Comparison.Execution != nil && supportedComparisonBatch(directory, e)
+func dataAdmission(_ *catalog.Catalog, settings config.PreviewSettings, _ planner.Execution, _ planner.ExecutionStep) bool {
+	return settings.Comparison != nil && settings.Comparison.Execution != nil
 }
 
 func targetError(s planner.ExecutionStep, msg string) error {
@@ -127,9 +186,12 @@ func latencyTarget(d recordingDeployment, _ context.Context, e planner.Execution
 	return d.latency.checkLatencyPair(e, s)
 }
 
-func dataTarget(d recordingDeployment, _ context.Context, e planner.Execution, s planner.ExecutionStep) error {
+func dataTarget(d recordingDeployment, ctx context.Context, e planner.Execution, s planner.ExecutionStep) error {
 	if d.comparison == nil || d.comparison.targets[s.Target.ResourceID].ProjectID != e.ProjectID {
 		return targetError(s, "comparison workspace is not registered for this project")
+	}
+	if _, ok := s.Inputs["dataset"]; ok {
+		return d.checkDatasetInputs(ctx, e, s, "dataset")
 	}
 	return nil
 }

@@ -58,6 +58,10 @@ func (s GeneratorStrategy) Prepare(ctx context.Context, op contract.OperationInt
 		SupportFiles: map[string][]byte{"generate.py": s.Script},
 		OutputFiles:  []string{generatedDataset, generatorManifest},
 	}
+	if intent.DatasetStep != "" {
+		spec.InputFiles = append(spec.InputFiles, scriptDataset(op, intent.DatasetStep, s.Python.Artifacts, s.Python.Uses))
+		spec.Arguments = append(spec.Arguments, scriptDatasetName)
+	}
 	return specWithProjectFiles(spec, op, s.Python.Artifacts, s.Python.Uses, intent.Script, intent.Template, "generate.py", s.Script, intent.MatchesTemplate)
 }
 func specWithProjectFiles(spec executor.ProcessSpec, op contract.OperationIntent, store *artifact.Lifecycle, uses artifact.BoundUseReader, script, template contract.Ref, name string, approved []byte, matches func([]byte) bool) (executor.ProcessSpec, error) {

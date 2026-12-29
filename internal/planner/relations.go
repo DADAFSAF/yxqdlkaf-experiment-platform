@@ -119,6 +119,21 @@ func (g waitGraph) addStages(step string, outputs map[string]Output) error {
 	return nil
 }
 
+// ValidateInputCoverage applies the same partial consumption rules to drafts and frozen inputs.
+func ValidateInputCoverage(step, name string, input scenario.Source, deps []scenario.Dependency) error {
+	if input.Coverage == nil {
+		return nil
+	}
+	field := "inputs." + name
+	if input.Artifact != nil || input.Step == "" || input.Output == "" || !input.Coverage.Valid() {
+		return &RelationshipError{step, field, "partial coverage requires a named output and a valid range"}
+	}
+	if !slices.Contains(deps, scenario.Dependency{Step: input.Step, Gate: scenario.AfterTerminal}) {
+		return &RelationshipError{step, field, "partial coverage requires an after_terminal dependency"}
+	}
+	return nil
+}
+
 func (g waitGraph) addConnections(step scenario.Step, known map[string]bool, outputs map[string]map[string]Output) error {
 	for i, dep := range step.Dependencies {
 		predecessor, err := dependencyStage(dep, step.ID, fmt.Sprintf("dependencies[%d]", i), known)
@@ -134,13 +149,8 @@ func (g waitGraph) addConnections(step scenario.Step, known map[string]bool, out
 	for _, name := range sortedKeys(step.Inputs) {
 		input := step.Inputs[name]
 		field := "inputs." + name
-		if input.Coverage != nil {
-			if input.Artifact != nil || !input.Coverage.Valid() {
-				return &RelationshipError{step.ID, field, "partial coverage requires a named output and a valid range"}
-			}
-			if !slices.Contains(step.Dependencies, scenario.Dependency{Step: input.Step, Gate: scenario.AfterTerminal}) {
-				return &RelationshipError{step.ID, field, "partial coverage requires an after_terminal dependency"}
-			}
+		if err := ValidateInputCoverage(step.ID, name, input, step.Dependencies); err != nil {
+			return err
 		}
 		if input.Artifact != nil {
 			if !input.Artifact.Valid() || input.Step != "" || input.Output != "" {

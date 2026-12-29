@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -146,11 +147,51 @@ func matchesComparisonIntent(frozen, current json.RawMessage) bool {
 	return e1 == nil && e2 == nil && slices.Equal(want.Keys, got.Keys) && slices.Equal(want.Fields, got.Fields)
 }
 
+// A replay without a scope can run independently. Once a dataset participates,
+// even a missing scope on every replay must be diagnosed before freezing.
+func checkSampleChain(directory *catalog.Catalog, plan planner.Execution) error {
+	for _, step := range plan.Steps {
+		for _, slot := range slices.Sorted(maps.Keys(step.Inputs)) {
+			src := step.Inputs[slot]
+			if err := planner.ValidateInputCoverage(step.ID, slot, src, step.Dependencies); err != nil {
+				return err
+			}
+			if src.Coverage != nil && src.Output != "dataset" {
+				return &planner.RelationshipError{Step: step.ID, Field: "inputs." + slot, Detail: "partial coverage requires a generated dataset"}
+			}
+		}
+	}
+	if slices.ContainsFunc(plan.Steps, func(step planner.ExecutionStep) bool {
+		_, consumes := step.Inputs["dataset"]
+		return consumes && (step.Capability == capability.GeneratorRef || step.Capability == capability.HTTPLoadRef)
+	}) {
+		return checkScriptDatasets(plan)
+	}
+	for _, step := range plan.Steps {
+		_, scoped := step.Inputs["scope"]
+		if step.Capability == capability.GeneratorRef || step.Capability == capability.ComparisonRef ||
+			(scoped && replayContract(directory, step.Capability)) {
+			return validateComparisonBatch(directory, plan)
+		}
+	}
+	return nil
+}
+
 // A report has one comparison result. Its named inputs may come from
 // independent producers, each with its own immutable output and coverage.
-func supportedComparisonBatch(directory *catalog.Catalog, plan planner.Execution) bool {
-	if plan.ModelBudget != nil || len(plan.Steps) == 0 {
-		return false
+func validateComparisonBatch(directory *catalog.Catalog, plan planner.Execution) error {
+	if len(plan.Steps) == 0 {
+		return errors.New("empty data batch")
+	}
+	if plan.ModelBudget != nil {
+		return &planner.RelationshipError{Field: "model_budget", Detail: "data batch cannot use a model budget"}
+	}
+	// Diagnose the consumer even when its recorder precedes it in the plan.
+	// Standalone recording and replay do not enter this sample-chain check.
+	for _, step := range plan.Steps {
+		if step.Inputs["sample"].Step != "" && replayContract(directory, step.Capability) {
+			return &planner.RelationshipError{Step: step.ID, Field: "inputs.sample", Detail: "scoped replay requires a pre-recorded capture file version"}
+		}
 	}
 	generated := map[string]bool{}
 	var comparison *planner.ExecutionStep
@@ -158,35 +199,38 @@ func supportedComparisonBatch(directory *catalog.Catalog, plan planner.Execution
 	for i := range plan.Steps {
 		step := &plan.Steps[i]
 		if step.StopAfter != nil {
-			return false
+			return &planner.RelationshipError{Step: step.ID, Field: "stop_after", Detail: "data batch cannot use a stop condition"}
 		}
 		switch {
 		case step.Capability == capability.GeneratorRef:
 			if generated[step.ID] {
-				return false
+				return &planner.RelationshipError{Step: step.ID, Field: "id", Detail: "duplicate dataset producer"}
 			}
 			generated[step.ID] = true
 		case replayContract(directory, step.Capability):
 			replays = append(replays, step)
 		case step.Capability == capability.ComparisonRef:
 			if comparison != nil {
-				return false
+				return &planner.RelationshipError{Step: step.ID, Field: "capability", Detail: "only one comparison per report"}
 			}
 			comparison = step
 		default:
-			return false
+			return &planner.RelationshipError{Step: step.ID, Field: "capability", Detail: "unsupported step in data batch"}
 		}
 	}
-	if len(replays) != 0 {
-		if len(generated) != 2 || comparison == nil || !orderedSampleChain(plan, replays, *comparison) {
-			return false
+	if len(replays) > 0 {
+		if comparison == nil {
+			return &planner.RelationshipError{Step: replays[0].ID, Field: "inputs.scope", Detail: "a sample chain requires a comparison after replay"}
+		}
+		if err := checkReplayInputs(plan, replays, *comparison, generated); err != nil {
+			return err
 		}
 	}
 	if len(generated) <= 1 {
-		return true
+		return nil
 	}
 	if comparison == nil {
-		return false
+		return errors.New("multiple dataset producers require a comparison")
 	}
 	for _, slot := range []string{"left", "right"} {
 		src := comparison.Inputs[slot]
@@ -194,24 +238,46 @@ func supportedComparisonBatch(directory *catalog.Catalog, plan planner.Execution
 			delete(generated, src.Step)
 		}
 	}
-	return len(generated) == 0
+	for _, step := range plan.Steps {
+		if generated[step.ID] {
+			return &planner.RelationshipError{Step: step.ID, Field: "outputs.dataset", Detail: "dataset must be connected to the comparison"}
+		}
+	}
+	return nil
 }
 
-// A project supplies the compatible capture and exports its confirmed target
-// snapshot with a registered script. Never compare a partial query result.
-func orderedSampleChain(plan planner.Execution, replays []*planner.ExecutionStep, comparison planner.ExecutionStep) bool {
+func checkReplayInputs(plan planner.Execution, replays []*planner.ExecutionStep, comparison planner.ExecutionStep, generated map[string]bool) error {
 	expected, actual := comparison.Inputs["left"], comparison.Inputs["right"]
-	if expected.Step == "" || actual.Step == "" || actual.Coverage != nil {
-		return false
+	if !generated[expected.Step] || expected.Output != "dataset" || expected.Artifact != nil {
+		return &planner.RelationshipError{Step: comparison.ID, Field: "inputs.left", Detail: "expected the generated replay dataset"}
 	}
-	// Follow success edges backwards from the query. This covers serial and
-	// parallel replays, independent of the order used to declare the steps.
+	if !generated[actual.Step] || actual.Step == expected.Step || actual.Output != "dataset" || actual.Artifact != nil {
+		return &planner.RelationshipError{Step: comparison.ID, Field: "inputs.right", Detail: "expected a separate query dataset from this run"}
+	}
+	if actual.Coverage != nil {
+		return &planner.RelationshipError{Step: comparison.ID, Field: "inputs.right.coverage", Detail: "query dataset must be complete"}
+	}
+	required := successPredecessors(plan, actual.Step)
+	for _, s := range replays {
+		src := s.Inputs["scope"]
+		if src.Step != expected.Step || src.Output != expected.Output || src.Artifact != nil {
+			return &planner.RelationshipError{Step: s.ID, Field: "inputs.scope", Detail: "use the same generated dataset as comparison left"}
+		}
+		if !required[s.ID] {
+			return &planner.RelationshipError{Step: actual.Step, Field: "dependencies", Detail: "query must wait for successful replay: " + s.ID}
+		}
+	}
+	return nil
+}
+
+// Follow success edges backwards from the query, including serial and parallel replays.
+func successPredecessors(plan planner.Execution, query string) map[string]bool {
 	steps := make(map[string][]scenario.Dependency, len(plan.Steps))
 	for _, s := range plan.Steps {
 		steps[s.ID] = s.Dependencies
 	}
 	required := map[string]bool{}
-	queue := []string{actual.Step}
+	queue := []string{query}
 	for len(queue) > 0 {
 		id := queue[0]
 		queue = queue[1:]
@@ -225,13 +291,7 @@ func orderedSampleChain(plan planner.Execution, replays []*planner.ExecutionStep
 			}
 		}
 	}
-	for _, s := range replays {
-		src := s.Inputs["scope"]
-		if !required[s.ID] || src.Step != expected.Step || src.Output != "dataset" || src.Artifact != nil {
-			return false
-		}
-	}
-	return true
+	return required
 }
 
 func (d *comparisonDeployment) resolveGenerator(step scenario.Step, declared contract.Provider) (planner.StepMaterial, error) {
@@ -245,6 +305,7 @@ func (d *comparisonDeployment) resolveGenerator(step scenario.Step, declared con
 		return planner.StepMaterial{}, errors.New("invalid project generator binding")
 	}
 	var intent capability.GeneratorIntent
+	intent.DatasetStep = step.Inputs["dataset"].Step
 	var err error
 	intent.Script, intent.Template, err = capability.ProjectInputs(step)
 	if err != nil {
@@ -285,6 +346,9 @@ type projectFiles interface {
 }
 
 func (d recordingDeployment) checkProjectFiles(ctx context.Context, project, suffix string, m planner.StepMaterial, script, template contract.Ref, matches func([]byte) bool) error {
+	if !script.Valid() && !template.Valid() {
+		return nil
+	}
 	files, ok := d.samples.(projectFiles)
 	if !ok {
 		return &scenario.FieldError{Field: "inputs", Detail: "project files unavailable"}

@@ -15,6 +15,7 @@ import (
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/persistence"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/planner"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/provider"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/scenario"
 )
 
 type loadSummaryLedger struct {
@@ -165,10 +166,11 @@ func TestLoadSummaryPreservation(t *testing.T) {
 
 type loadRestartLedger struct {
 	trafficRecoveryFixture
-	record      artifact.Record
-	lookupErr   error
-	writes      int
-	afterRecord func()
+	expectedPayload string
+	record          artifact.Record
+	lookupErr       error
+	writes          int
+	afterRecord     func()
 }
 
 func (s *loadRestartLedger) UnfinishedTrafficSteps(context.Context, string) (map[string]bool, error) {
@@ -180,6 +182,9 @@ func (s *loadRestartLedger) OriginalLoadSummary(context.Context, contract.Recove
 }
 
 func (s *loadRestartLedger) RecordLoadPublication(_ context.Context, op contract.OperationIntent, rec artifact.Record) error {
+	if s.expectedPayload != "" && string(op.Payload) != s.expectedPayload {
+		return artifact.ErrIntegrity
+	}
 	if op.OperationID != "op" || op.AttemptID != "a" || rec.Identity.AttemptID != op.AttemptID || rec.Identity.OutputSlot != "summary" {
 		return artifact.ErrIntegrity
 	}
@@ -188,6 +193,68 @@ func (s *loadRestartLedger) RecordLoadPublication(_ context.Context, op contract
 		s.afterRecord()
 	}
 	return nil
+}
+
+func TestDatasetLoadRestart(t *testing.T) {
+	store, err := artifact.OpenLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	index := &loadPublication{}
+	publisher, err := artifact.NewPublisher(store, index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	life, err := artifact.NewLifecycle(publisher, index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := publisher.Publish(t.Context(), artifact.PublicationSpec{
+		Identity: artifact.PublicationIdentity{AttemptID: "a", OutputSlot: "summary"},
+		Kind:     contract.Ref{ID: "load-summary", Version: "v1"}, OriginalName: "summary.json",
+	}, strings.NewReader(`{"operation_id":"op","iterations":6,"starts":4,"include_timeouts":false}`), 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var intent capability.HTTPLoadIntent
+	if err := json.Unmarshal(loadSummaryIntent(t), &intent); err != nil {
+		t.Fatal(err)
+	}
+	intent.DatasetStep = "generate"
+	intent.Sample = contract.Ref{ID: "sample", Version: "2"}
+	payload, err := json.Marshal(intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	generate := planner.ExecutionStep{ID: "generate", Capability: capability.GeneratorRef, AdapterContract: originalSteps.adapters[capability.GeneratorRef], Binding: recoveryTestBinding()}
+	generate.Binding.ProviderImplementation = contract.Ref{ID: capability.GeneratorImplementation, Version: "v1"}
+	load := planner.ExecutionStep{ID: "load", Capability: capability.HTTPLoadRef, AdapterContract: originalSteps.adapters[capability.HTTPLoadRef], Binding: recoveryTestBinding(), Intent: payload,
+		Inputs: map[string]scenario.Source{"sample": {Artifact: &intent.Sample}, "dataset": {Step: generate.ID, Output: "dataset"}}}
+	load.Binding.ProviderImplementation = contract.Ref{ID: capability.K6Implementation, Version: "v1"}
+	attempt := func(step planner.ExecutionStep, id, op string) contract.RecoveryAttempt {
+		return contract.RecoveryAttempt{RunID: "run", StepKey: step.ID, AttemptID: id, OperationID: op, OperationType: "start",
+			StartRecorded: true, Handle: "local-" + id, Reclaimed: true, BindingDigest: step.Binding.ContractDigest,
+			Provider: step.Binding.ProviderImplementation, Executor: step.Binding.ExecutorImplementation}
+	}
+	run := contract.RecoveryRun{RunID: "run", PlanID: "plan", Status: "running", TerminalIncomplete: true,
+		Attempts: []contract.RecoveryAttempt{attempt(generate, "previous", "done"), attempt(load, "a", "op")}}
+	ledger := &loadRestartLedger{record: rec, expectedPayload: string(payload)}
+	recovery := TrafficRecovery{Plans: frozenPolicyPlan{generate, load}, Store: ledger, Lifecycle: life,
+		ReleaseOriginal: func(a contract.RecoveryAttempt) error {
+			if a.OperationID != "op" || ledger.writes != 1 {
+				t.Fatalf("unexpected release: %s", a.OperationID)
+			}
+			return nil
+		}}
+	if err := recovery.Sweep(t.Context(), []contract.RecoveryRun{run}); err != nil {
+		t.Fatal(err)
+	}
+	if !ledger.finished || ledger.writes != 1 || len(ledger.steps) != 1 || ledger.steps[0].Output != rec.Ref ||
+		ledger.steps[0].StepKey != "load" || ledger.steps[0].FailureCode != "recovery_result_unconfirmed" {
+		t.Fatalf("recovered more than the pending load summary: %+v", ledger.steps)
+	}
 }
 
 func TestLoadSummaryRestart(t *testing.T) {

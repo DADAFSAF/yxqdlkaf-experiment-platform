@@ -425,6 +425,7 @@ func trafficEvaluationInputs(ctx context.Context, tx *sql.Tx, runID string, hasR
 	}
 	evidence := []string{}
 	steps := make(map[string]planner.ExecutionStep, len(plan.Steps))
+	roles := sampleRoles(plan, hasReplay)
 	for _, step := range plan.Steps {
 		steps[step.ID] = step
 		if report.Replay != nil && replayOutputStep(step) {
@@ -435,7 +436,7 @@ func trafficEvaluationInputs(ctx context.Context, tx *sql.Tx, runID string, hasR
 	var intervention trafficStepFact
 	attempts := make(map[string]string)
 	rows, err := tx.QueryContext(ctx, `SELECT e.payload->'result',e.step_key,COALESCE(e.attempt_id,''),COALESCE(e.payload->>'status',''),
-           COALESCE(a.file_id,''),COALESCE(a.version::text,''),j.request_spec#>'{body,score_evidence}',COALESCE(j.status,'')
+           COALESCE(a.file_id,''),COALESCE(a.version::text,''),j.request_spec#>'{body,score_evidence}',COALESCE(j.status,''),e.payload->'blocked_by'
         FROM run_events e LEFT JOIN attempts j ON j.run_id=e.run_id AND j.step_key=e.step_key AND j.attempt_id=e.attempt_id
         LEFT JOIN evidence v ON v.run_id=e.run_id AND v.step_key=e.step_key
           AND v.attempt_id=e.attempt_id AND v.evidence_id=e.payload#>>'{result,evidence_id}'
@@ -449,8 +450,8 @@ func trafficEvaluationInputs(ctx context.Context, tx *sql.Tx, runID string, hasR
 		var raw []byte
 		var step, attempt, localStatus, attemptStatus string
 		var indexed contract.Ref
-		var scoreRaw []byte
-		if err := rows.Scan(&raw, &step, &attempt, &localStatus, &indexed.ID, &indexed.Version, &scoreRaw, &attemptStatus); err != nil {
+		var scoreRaw, blocker []byte
+		if err := rows.Scan(&raw, &step, &attempt, &localStatus, &indexed.ID, &indexed.Version, &scoreRaw, &attemptStatus, &blocker); err != nil {
 			return report, nil, err
 		}
 		attempts[step] = attempt
@@ -458,6 +459,18 @@ func trafficEvaluationInputs(ctx context.Context, tx *sql.Tx, runID string, hasR
 		var result trafficStepFact
 		if err := json.Unmarshal(raw, &result); err != nil {
 			return report, nil, err
+		}
+		if role := roles[step]; role != "" {
+			var blockedBy *evaluation.SampleBlocker
+			if result.Skipped && result.FailureCode == "prerequisite_unavailable" && len(blocker) > 0 {
+				if err := json.Unmarshal(blocker, &blockedBy); err != nil {
+					return report, nil, err
+				}
+			}
+			report.SampleChain = append(report.SampleChain, evaluation.SampleStep{
+				Step: step, Role: role, Status: localStatus, FailureCode: result.FailureCode, EvidenceID: result.EvidenceID,
+				BlockedBy: blockedBy,
+			})
 		}
 		if matchesReportAdapter(steps[step], capability.LatencyAdapter, capability.NetworkLatencyRef) {
 			fault, intervention = steps[step], result
@@ -549,6 +562,31 @@ func trafficEvaluationInputs(ctx context.Context, tx *sql.Tx, runID string, hasR
 		report.Intervention, err = freezeIntervention(ctx, tx, runID, steps, attempts, fault, intervention)
 	}
 	return report, evidence, err
+}
+
+// Only the frozen comparison links identify which generator is the export.
+// Both sides can run the same tool, and completion order is not significant.
+func sampleRoles(plan planner.Execution, hasReplay bool) map[string]string {
+	if !hasReplay {
+		return nil
+	}
+	roles := make(map[string]string)
+	var scoped bool
+	for _, step := range plan.Steps {
+		switch {
+		case replayOutputStep(step) && step.Inputs["scope"].Step != "":
+			roles[step.ID] = "replay"
+			scoped = true
+		case matchesReportAdapter(step, capability.ComparisonAdapter, capability.ComparisonRef):
+			roles[step.ID] = "comparison"
+			roles[step.Inputs["left"].Step] = "generation"
+			roles[step.Inputs["right"].Step] = "export"
+		}
+	}
+	if !scoped {
+		return nil
+	}
+	return roles
 }
 
 // MarkTrafficStepStarted projects a committed handle or verified original task observation.

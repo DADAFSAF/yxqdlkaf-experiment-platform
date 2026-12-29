@@ -1093,10 +1093,18 @@ paths:
                 $ref: "#/components/schemas/Error"
     post:
       operationId: uploadScripts
-      summary: 上传或追加项目脚本
+      summary: 上传、追加或从同项目脚本的指定版本另存
       parameters:
         - $ref: "#/components/parameters/query_project_id_required"
         - $ref: "#/components/parameters/query_file_id"
+        - in: query
+          name: source_file_id
+          description: 另存时与 source_version 同时提供，不能与 file_id 混用。来源参与幂等校验。
+          schema: {type: string, pattern: '^[a-f0-9]{32}$'}
+        - in: query
+          name: source_version
+          description: 原脚本版本，必须是同一项目中可用的上传脚本。
+          schema: {type: string, pattern: '^[1-9][0-9]*$'}
         - $ref: "#/components/parameters/header_Idempotency_Key_required"
         - $ref: "#/components/parameters/header_X_Sample_Name"
       requestBody:
@@ -1989,6 +1997,15 @@ components:
     Asset:
       type: object
       properties:
+        copied_from:
+          description: 仅另存的项目脚本记录直接来源，下载原文仍需核对项目和可用性。
+          type: object
+          required: [ref, name, size_bytes]
+          properties:
+            ref:
+              $ref: "#/components/schemas/Ref"
+            name: {type: string}
+            size_bytes: {type: integer, minimum: 1}
         retained:
           type: boolean
         can_retain:
@@ -2018,6 +2035,9 @@ components:
     Assets:
       type: object
       properties:
+        script_copy_source_enabled:
+          type: boolean
+          description: 项目脚本列表声明是否支持另存时记录来源。上传是否开放由 upload_enabled 决定。
         items:
           type: array
           items:
@@ -2227,6 +2247,21 @@ components:
           type: string
         result:
           type: object
+          properties:
+            sample_chain:
+              type: array
+              description: 带放行范围的回放链。按原步骤终态记录，步骤角色由冻结计划确定。历史报告可缺省。
+              items:
+                type: object
+                required: [step_key, role, status]
+                properties:
+                  step_key: {type: string}
+                  role: {type: string, enum: [generation, replay, export, comparison]}
+                  status: {type: string, enum: [succeeded, failed, skipped]}
+                  failure_code: {type: string}
+                  evidence_id: {type: string}
+                  blocked_by:
+                    $ref: "#/components/schemas/SampleBlocker"
     Evaluation:
       type: object
       properties:
@@ -2500,9 +2535,28 @@ components:
             $ref: "#/components/schemas/StepBasis"
         missing_window:
           $ref: "#/components/schemas/CounterWindow"
+    DatasetShortfall:
+      type: object
+      description: 当前消费者未满足的覆盖条件。只记录核实条数、门槛和缺少的必需键个数。
+      required: [min_rows, verified, missing_keys]
+      properties:
+        min_rows: {type: integer, minimum: 1}
+        verified: {type: integer, minimum: 0}
+        missing_keys: {type: integer, minimum: 0}
+    SampleBlocker:
+      type: object
+      required: [step_key]
+      properties:
+        step_key: {type: string}
+        input: {type: string}
+        error_code: {type: string}
+        coverage_gap:
+          $ref: "#/components/schemas/DatasetShortfall"
     StepBasis:
       type: object
       properties:
+        coverage_gap:
+          $ref: "#/components/schemas/DatasetShortfall"
         step_key:
           type: string
         condition:

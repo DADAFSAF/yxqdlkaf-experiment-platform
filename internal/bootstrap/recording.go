@@ -60,7 +60,7 @@ func LoadExecutionCatalog() (*catalog.Catalog, runtime.StepPolicies, error) {
 func executionRegistry() catalog.Registry {
 	return catalog.Registry{
 		Adapters:  []string{capability.HTTPTaskAdapter, capability.HTTPRecordAdapter, capability.HTTPReplayAdapter, capability.HTTPLoadAdapter, capability.LatencyAdapter, capability.ComparisonAdapter, capability.GeneratorImplementation},
-		Providers: []string{capability.HTTPTaskAdapter, capability.MitmdumpImplementation, capability.MitmdumpReplayImplementation, capability.K6Implementation, capability.ToxiproxyImplementation, capability.ComparisonImplementation, capability.GeneratorImplementation},
+		Providers: registeredImplementations(),
 		Executors: []string{capability.HTTPTaskExecutor, capability.NativeExecutor, capability.ProxyExecutor},
 		DataTypes: []contract.Ref{capability.ProjectScriptRef, capability.ParameterTemplateRef, capability.ComparisonInputRef, capability.ComparisonResultRef, {ID: "http-capture", Version: "v1"}, {ID: "http-replay-result", Version: "v1"},
 			{ID: "load-dataset", Version: "v1"}, {ID: "load-summary", Version: "v1"}, {ID: "load-window", Version: "v1"}},
@@ -172,6 +172,9 @@ func (d recordingDeployment) resolve(ctx context.Context, step scenario.Step, pr
 	if !ok {
 		return planner.StepMaterial{}, errors.New("unregistered capability contract")
 	}
+	if !adapter.supports(provider) {
+		return planner.StepMaterial{}, &scenario.FieldError{Field: "provider", Detail: "unsupported tool or execution engine for this capability"}
+	}
 	return adapter.resolve(d, ctx, step, provider)
 }
 func replayMaterial(d recordingDeployment, _ context.Context, step scenario.Step, provider contract.Provider) (planner.StepMaterial, error) {
@@ -234,17 +237,19 @@ func (d recordingDeployment) checkExecution(ctx context.Context, execution plann
 	}
 	liveSources := make(map[string]bool)
 	readySources := make(map[string]bool)
-	var scopedReplay string
+	checkChain := false
 	for _, s := range execution.Steps {
-		if _, scoped := s.Inputs["scope"]; scoped && s.AdapterContract.ID == capability.HTTPReplayAdapter {
-			scopedReplay = s.ID
-		}
+		_, consumes := s.Inputs["dataset"]
+		checkChain = checkChain || consumes || s.AdapterContract.ID == capability.HTTPReplayAdapter
 		task := s.AdapterContract.ID == capability.HTTPTaskAdapter
 		liveSources[s.ID] = (recordingContract(d.directory, s.Capability) && s.Binding.Readiness == contract.CaptureOpenV1) || (task && s.Binding.Readiness == contract.TaskLiveV1)
 		readySources[s.ID] = liveSources[s.ID] || (task && s.Binding.Readiness == contract.TaskRunningV1)
 	}
-	if scopedReplay != "" && !supportedComparisonBatch(d.directory, execution) {
-		return &planner.RelationshipError{Step: scopedReplay, Field: "inputs.scope", Detail: "use the generated scope as comparison left and a complete query dataset after all successful replays as right"}
+	// Other data-only compositions may still be previewed without being executable.
+	if checkChain {
+		if err := checkSampleChain(d.directory, execution); err != nil {
+			return err
+		}
 	}
 	for _, step := range execution.Steps {
 		if step.BudgetMS > execution.BudgetMS {
@@ -367,23 +372,33 @@ func processBinding(declaration contract.Provider, tool, script string) (dispatc
 
 // AllowsExecution checks the shape supported by the installed adapters without running a tool.
 func AllowsExecution(directory *catalog.Catalog, settings config.PreviewSettings, e planner.Execution) bool {
-	if len(e.Steps) == 0 || e.Reset != nil && !matchesReset(settings, e) {
-		return false
+	return checkAdmission(directory, settings, e) == nil
+}
+
+func checkAdmission(directory *catalog.Catalog, settings config.PreviewSettings, e planner.Execution) error {
+	if directory == nil || len(e.Steps) == 0 || e.Reset != nil && !matchesReset(settings, e) {
+		return runtime.ErrUnsupportedPlan
+	}
+	if err := e.CheckFrozenInputs(directory); err != nil {
+		return errors.Join(runtime.ErrUnsupportedPlan, err)
+	}
+	if err := checkSampleChain(directory, e); err != nil {
+		return errors.Join(runtime.ErrUnsupportedPlan, err)
 	}
 	d := recordingDeployment{directory: directory}
 	for _, step := range e.Steps {
 		a, ok := d.adapterFor(step.Capability)
 		if !ok || a.previewOnly || !a.complete() || !a.admit(directory, settings, e, step) {
-			return false
+			return runtime.ErrUnsupportedPlan
 		}
 	}
-	return true
+	return nil
 }
 
 // ValidateTrafficPlan checks the frozen steps and their target and input scope.
 func ValidateTrafficPlan(ctx context.Context, directory *catalog.Catalog, settings config.PreviewSettings, samples ReplaySampleCatalog, plan planner.Snapshot) error {
-	if !AllowsExecution(directory, settings, plan.Execution) {
-		return runtime.ErrUnsupportedPlan
+	if err := checkAdmission(directory, settings, plan.Execution); err != nil {
+		return err
 	}
 	deployed, err := validateRecordingDeployment(settings)
 	if err != nil {

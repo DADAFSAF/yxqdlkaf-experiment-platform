@@ -225,7 +225,7 @@ func checkStructures(ctx context.Context, db *sql.DB, batches int) error {
 			"step_runs": {"ordinal", "status", "schedulable_at", "step_deadline_at", "ready_at"}, "attempts": {"intent", "intent_digest", "external_handle"},
 			"run_events": {"seq", "internal_request_id", "result_id"}, "resource_leases": {"release_state", "released_at"},
 			"run_recovery_cases": {"fact_key", "closed_at"}},
-		{"artifacts": {"body_key", "producer_attempt", "availability", "expires_at"}, "artifact_uses": {"attempt_id", "released_at"},
+		{"artifacts": {"body_key", "producer_attempt", "availability", "expires_at", "source_ref"}, "artifact_uses": {"attempt_id", "released_at"},
 			"dataset_versions": {"manifest_artifact_id"}, "evidence": {"operation_id", "source_ref"}},
 	}
 	required = append(required, map[string][]string{

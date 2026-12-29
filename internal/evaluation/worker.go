@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"time"
 
@@ -120,7 +121,6 @@ type ModelCallUsage struct {
 	Unmeasured int   `json:"unmeasured_tasks"`
 }
 
-// Result is the pinned report body computed under one saved rule.
 // GenerationSummary reports requested, self-reported and verified row counts.
 type GenerationSummary struct {
 	Step      string `json:"step_key"`
@@ -129,7 +129,27 @@ type GenerationSummary struct {
 	Verified  int    `json:"verified"`
 }
 
+// SampleBlocker is the public part of a decision, excluding artifact and key data.
+type SampleBlocker struct {
+	Step      string                     `json:"step_key"`
+	Input     string                     `json:"input,omitempty"`
+	ErrorCode string                     `json:"error_code,omitempty"`
+	Shortfall *contract.DatasetShortfall `json:"coverage_gap,omitempty"`
+}
+
+// SampleStep records the terminal facts for a scoped replay and its comparison.
+type SampleStep struct {
+	BlockedBy   *SampleBlocker `json:"blocked_by,omitempty"`
+	Step        string         `json:"step_key"`
+	Role        string         `json:"role"`
+	Status      string         `json:"status"`
+	FailureCode string         `json:"failure_code,omitempty"`
+	EvidenceID  string         `json:"evidence_id,omitempty"`
+}
+
+// Result is the pinned report body computed under one saved rule.
 type Result struct {
+	SampleChain    []SampleStep               `json:"sample_chain,omitempty"`
 	Generation     []GenerationSummary        `json:"data_generation,omitempty"`
 	DataComparison *contract.ComparisonCounts `json:"data_comparison,omitempty"`
 	Intervention   *LoadIntervention          `json:"load_intervention,omitempty"`
@@ -355,7 +375,7 @@ func (w *Worker) compute(ctx context.Context, job Job) (Result, error) {
 		cleanupReason = "load_terminal_cleanup_confirmed"
 		effect.Status, effect.Reason = "unverified", "load_target_not_assessed"
 		evidence.Status, evidence.Reason = "unverified", "load_summary_unavailable"
-		if allVerified {
+		if allVerified && (len(result.Generation) == 0 || result.hasDatasetEvidence(true)) {
 			evidence.Status, evidence.Reason = "passed", "load_summary_verified"
 		}
 	}
@@ -382,9 +402,9 @@ func (w *Worker) compute(ctx context.Context, job Job) (Result, error) {
 		cleanupReason = "generation_terminal_cleanup_confirmed"
 		evidence.Status, evidence.Reason = "unverified", "generation_evidence_unavailable"
 		effect.Status, effect.Reason = "unverified", "generation_evidence_unavailable"
-		if allVerified && len(result.Generation) == 1 {
+		if allVerified && result.hasDatasetEvidence(false) {
 			evidence.Status, evidence.Reason = "passed", "generated_dataset_verified"
-			if result.Generation[0].Verified < result.Generation[0].Requested {
+			if slices.ContainsFunc(result.Generation, func(g GenerationSummary) bool { return g.Verified < g.Requested }) {
 				effect.Status, effect.Reason = "failed", "generation_count_incomplete"
 			} else if result.RunStatus == "completed" {
 				effect.Status, effect.Reason = "passed", "generation_count_met"
@@ -455,4 +475,29 @@ func (w *Worker) compute(ctx context.Context, job Job) (Result, error) {
 	}
 	result.Dimensions = append(result.Dimensions, additional...)
 	return result, nil
+}
+
+// A script batch produces one file per generator and, for a load, one
+// separate summary. A generator file alone cannot verify the load.
+func (r Result) hasDatasetEvidence(withLoad bool) bool {
+	if len(r.Generation) == 0 {
+		return false
+	}
+	if !withLoad && len(r.Generation) == 1 && len(r.Evidence) == 1 && r.Evidence[0].StepKey == "" {
+		return true // Legacy single-file reports did not pin the step.
+	}
+	unmatched := make(map[string]bool, len(r.Evidence))
+	for _, e := range r.Evidence {
+		if e.StepKey == "" || unmatched[e.StepKey] {
+			return false
+		}
+		unmatched[e.StepKey] = true
+	}
+	for _, g := range r.Generation {
+		if !unmatched[g.Step] {
+			return false
+		}
+		delete(unmatched, g.Step)
+	}
+	return withLoad && len(unmatched) == 1 || !withLoad && len(unmatched) == 0
 }

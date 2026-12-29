@@ -20,6 +20,11 @@ func loadTarget(d recordingDeployment, ctx context.Context, e planner.Execution,
 	if d.load == nil || d.load.targets[step.Target.ResourceID].ProjectID != e.ProjectID {
 		return targetError(step, "load target is not registered for this project")
 	}
+	if _, ok := step.Inputs["dataset"]; ok {
+		if err := d.checkDatasetInputs(ctx, e, step, "dataset"); err != nil {
+			return err
+		}
+	}
 	index, ok := d.samples.(interface {
 		FindLifecycle(context.Context, contract.Ref) (artifact.LifecycleRecord, error)
 	})

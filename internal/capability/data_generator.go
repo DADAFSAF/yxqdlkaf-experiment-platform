@@ -3,8 +3,9 @@ package capability
 import (
 	"encoding/json"
 	"errors"
-	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
 	"strings"
+
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
 )
 
 const GeneratorImplementation = "project-jsonl-generator"
@@ -13,10 +14,11 @@ var GeneratorRef = contract.Ref{ID: "data.generate", Version: "v1"}
 
 // GeneratorIntent describes one project script invocation and expected batch.
 type GeneratorIntent struct {
-	Script   contract.Ref `json:"script,omitzero"`
-	Template contract.Ref `json:"template,omitzero"`
-	Rows     int          `json:"rows"`
-	KeyField string       `json:"key_field"`
+	DatasetStep string       `json:"dataset_step,omitempty"`
+	Script      contract.Ref `json:"script,omitzero"`
+	Template    contract.Ref `json:"template,omitzero"`
+	Rows        int          `json:"rows"`
+	KeyField    string       `json:"key_field"`
 }
 
 func ReadGeneratorIntent(payload []byte) (GeneratorIntent, error) {

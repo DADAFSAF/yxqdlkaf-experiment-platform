@@ -44,6 +44,9 @@ func PrepareBindings(
 		return nil, errors.New("prepare bindings: at least one step is required")
 	}
 
+	if err := checkInputContracts(directory, definition.Steps); err != nil {
+		return nil, err
+	}
 	requirements := outputRequirements(definition.Steps)
 	steps := make([]BoundStep, 0, len(definition.Steps))
 	outputs := make(map[string]map[string]Output, len(definition.Steps))

@@ -13,6 +13,7 @@ spec:
     rows: {type: integer, minimum: 1, maximum: 10000}
     keyField: {type: string}
   inputs:
+    - {name: dataset, type: comparison-jsonl, version: v1, optional: true}
     - {name: script, type: project-script, version: v1, optional: true}
     - {name: template, type: parameter-template, version: v1, optional: true}
   outputs:

@@ -24,6 +24,14 @@ import (
 const defaultMaintenanceTimeout = 30 * time.Minute
 
 func main() {
+	var checkInstall common.Tool
+	flag.Func("check-tool-install", "offline check: NAME DIRECTORY VERSION_OR_SHA256", func(name string) error {
+		if name == "" || checkInstall != "" {
+			return errors.New("specify exactly one tool")
+		}
+		checkInstall = common.Tool(name)
+		return nil
+	})
 	port := flag.Int("port", 8095, "IPv4 loopback API port")
 	dataDir := flag.String("data-dir", "./platform-data", "data directory for this service instance")
 	intake := flag.String("intake", "", "deployment intake action: init, status, pause, open, begin-restore, review-restore, finish-restore")
@@ -41,6 +49,9 @@ func main() {
 	flag.Parse()
 	var invalidFlag string
 	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "check-tool-install" {
+			return // flag.Func validates its argument during parsing.
+		}
 		if f.Value.String() == "" || f.Name == "backup-timeout" && (*backupTimeout <= 0 || *backup == "" && *verify == "" && !*online && !*cleanup) {
 			invalidFlag = f.Name
 		}
@@ -48,6 +59,19 @@ func main() {
 	if invalidFlag != "" {
 		slog.Error("invalid command option", "flag", invalidFlag)
 		os.Exit(2)
+	}
+	if checkInstall != "" {
+		if flag.NFlag() != 1 || flag.NArg() != 2 {
+			slog.Error("use -check-tool-install NAME DIRECTORY VERSION_OR_SHA256 without other options")
+			os.Exit(2)
+		}
+		result, err := checkToolInstall(checkInstall, flag.Arg(0), flag.Arg(1))
+		if err != nil {
+			slog.Error("tool installation blocked", "error", err)
+			os.Exit(1)
+		}
+		fmt.Println(result)
+		return
 	}
 	offline := *backup != "" || *verify != "" || *digest != ""
 	if *releaseManifestPath != "" || *acceptedRelease != "" {

@@ -26,6 +26,7 @@ spec:
     includeTimeouts: {type: boolean, required: true}
   inputs:
     - {name: sample, type: load-dataset, version: v1}
+    - {name: dataset, type: comparison-jsonl, version: v1, optional: true}
     - {name: script, type: project-script, version: v1, optional: true}
     - {name: template, type: parameter-template, version: v1, optional: true}
   outputs:

@@ -80,6 +80,10 @@ func NewK6Strategy(op contract.OperationIntent, assets K6Assets) (*K6Strategy, *
 			Open: func(ctx context.Context) (io.ReadCloser, error) { return assets.Artifacts.OpenBound(ctx, ledger, use) }}},
 		OutputFiles: []string{"summary.json"}, Metrics: k6Pipe{stream},
 	}
+	if i.DatasetStep != "" {
+		spec.InputFiles = append(spec.InputFiles, scriptDataset(op, i.DatasetStep, assets.Artifacts, assets.Uses))
+		spec.Environment = append(spec.Environment, "PG_HAS_DATASET=1")
+	}
 	spec, err = specWithProjectFiles(spec, op, assets.Artifacts, assets.Uses, i.Script, i.Template, "workload.js", assets.Script, i.MatchesTemplate)
 	if err != nil {
 		return nil, nil, err
@@ -127,6 +131,7 @@ const failed = new Counter('pg_http_failed');
 const latency = new Trend('pg_elapsed_ms', true);
 const includeTimeouts = __ENV.PG_INCLUDE_TIMEOUTS === 'true';
 const sample = open('./sample.dat');
+const dataset = __ENV.PG_HAS_DATASET === '1' ? open('./input.jsonl') : undefined;
 const method = __ENV.PG_METHOD;
 const endpoint = __ENV.PG_ENDPOINT;
 export const options = {
@@ -146,7 +151,8 @@ function send(body, params) {
 }
 export default function () {
  ticks.add(1);
- exercise(sample, send);
+ if (dataset === undefined) exercise(sample, send);
+ else exercise(sample, send, dataset);
 }
 export function handleSummary(data) {
  const metrics = data.metrics;

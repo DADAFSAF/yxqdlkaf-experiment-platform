@@ -28,21 +28,38 @@ func (r DatasetRequirement) Valid() bool {
 	return true
 }
 
+// DatasetShortfall describes a failed consumer gate without copying business keys.
+type DatasetShortfall struct {
+	MinRows     int `json:"min_rows"`
+	Verified    int `json:"verified"`
+	MissingKeys int `json:"missing_keys"`
+}
+
 func (r DatasetRequirement) SatisfiedBy(c *DatasetCoverage) bool {
-	if c == nil || c.Verified < r.MinRows || c.Verified != len(c.Keys) || c.Requested < c.Verified {
-		return false
+	ok, _ := r.CheckCoverage(c)
+	return ok
+}
+
+// CheckCoverage only attributes a rejection to thresholds for valid evidence.
+func (r DatasetRequirement) CheckCoverage(c *DatasetCoverage) (bool, *DatasetShortfall) {
+	if c == nil || c.Verified < 0 || c.Verified != len(c.Keys) || c.Requested < c.Verified || !r.Valid() {
+		return false, nil
 	}
 	seen := make(map[string]bool, len(c.Keys))
 	for _, key := range c.Keys {
 		if key == "" || seen[key] {
-			return false
+			return false, nil
 		}
 		seen[key] = true
 	}
+	missing := 0
 	for _, key := range r.RequiredKeys {
 		if !seen[key] {
-			return false
+			missing++
 		}
 	}
-	return true
+	if c.Verified < r.MinRows || missing > 0 {
+		return false, &DatasetShortfall{MinRows: r.MinRows, Verified: c.Verified, MissingKeys: missing}
+	}
+	return true, nil
 }

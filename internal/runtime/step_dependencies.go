@@ -61,15 +61,21 @@ func decideDependencies(step planner.ExecutionStep, finished map[string]persiste
 		}
 		b := terminalBasis(source.Step, "output", prev)
 		b.Input, b.Output = slot, source.Output
+		if prev.Slot != source.Output || !prev.Output.Valid() {
+			return dependencyDecision{blockedBy: &b}
+		}
 		allowed := b.Status == "succeeded"
 		if source.Coverage != nil {
-			allowed = slices.Contains(step.Dependencies, scenario.Dependency{Step: source.Step, Gate: scenario.AfterTerminal}) &&
-				(allowed || prev.FailureCode == "generated_partial") && source.Coverage.SatisfiedBy(prev.Coverage)
+			if (!allowed && (prev.Skipped || prev.FailureCode != "generated_partial")) ||
+				!slices.Contains(step.Dependencies, scenario.Dependency{Step: source.Step, Gate: scenario.AfterTerminal}) {
+				return dependencyDecision{blockedBy: &b}
+			}
+			allowed, b.Shortfall = source.Coverage.CheckCoverage(prev.Coverage)
 			if allowed {
 				b.Coverage = prev.Coverage
 			}
 		}
-		if !allowed || prev.Slot != source.Output || !prev.Output.Valid() {
+		if !allowed {
 			return dependencyDecision{blockedBy: &b}
 		}
 		b.File = &prev.Output
