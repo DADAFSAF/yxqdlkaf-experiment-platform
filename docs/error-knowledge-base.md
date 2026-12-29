@@ -4120,3 +4120,9 @@ LAB_CHECK_ORIGIN=http://127.0.0.1:4287 PG_V3_REAL_INFRA_PREVIEW=1 corepack yarn 
 - **结果**　WSL 上并发空组探测、进程启停和子进程回收通过。普通目录伪标记被拒，已有同级目录保留。
 - **原因**　原来直到实际执行才创建子组。
 - **解决方案**　装配时探测空组和必要控制文件，清理失败阻止装配。正式机器的服务授权仍需独立核对。
+
+## 共享控制台练兵场入口
+
+- 背景与原因　按浏览器主机名替换页面使共享站点无法打开八个菜单，Go 也只接受回环来源。
+- 解决方案　直接挂载正式组件，受信控制台同源代理转到回环服务，Go 精确核对登记来源。
+- 复验命令与预期结果　Console 的 `corepack yarn test:browser browser-tests/experiment/local-entry.spec.mjs` 验证后端不可用时页面仍可打开，服务端 `go test ./cmd/platform -run TestLocalAccess` 验证错误来源被拒绝。

@@ -9,13 +9,14 @@ import (
 func TestLocalAccess(t *testing.T) {
 	const host = "127.0.0.1:8095"
 	const console = "http://127.0.0.1:4287"
+	const shared = "https://192.168.10.5:8443"
 	const peer = "127.0.0.1:52345"
-	for _, bad := range []string{"null", "https://example.org:443", console + "/", console + "?x", console + "#", "http://127.0.0.1:0", "http://user@127.0.0.1:4287"} {
+	for _, bad := range []string{"http://192.168.10.5:8443", "https://192.168.10.5:443", "https://203.0.113.10:8443", shared + "/", shared + "?x", "null", "https://example.org:443", console + "/", console + "?x", console + "#", "http://127.0.0.1:0", "http://user@127.0.0.1:4287"} {
 		if checkConsoleOrigin(bad) == nil {
 			t.Errorf("unexpected allowed origin %q", bad)
 		}
 	}
-	if checkConsoleOrigin(console) != nil || checkConsoleOrigin("") != nil {
+	if checkConsoleOrigin(shared) != nil || checkConsoleOrigin(console) != nil || checkConsoleOrigin("") != nil {
 		t.Fatal("invalid local configuration")
 	}
 	for _, tc := range []struct {
@@ -23,6 +24,9 @@ func TestLocalAccess(t *testing.T) {
 		origins                                   []string
 		allow                                     bool
 	}{
+		{"shared", peer, host, shared, "same-origin", []string{shared}, true},
+		{"other site", peer, host, shared, "same-origin", []string{shared + "1"}, false},
+		{"direct peer", "192.168.10.5:1234", host, shared, "same-origin", []string{shared}, false},
 		{"cli", peer, host, "", "", nil, true},
 		{"console", peer, host, console, "same-origin", []string{console}, true},
 		{"unregistered", peer, host, "", "", []string{console}, false},
