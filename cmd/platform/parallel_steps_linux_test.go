@@ -21,6 +21,7 @@ type pausedCompletions struct {
 	waits   map[string]chan struct{}
 }
 
+// CompleteTrafficStep waits for the test to release the selected completion.
 func (s pausedCompletions) CompleteTrafficStep(ctx context.Context, c persistence.TrafficCompletion) error {
 	select {
 	case s.arrived <- c.StepKey:
@@ -72,53 +73,16 @@ func TestIndependentStepsCommitBeforeDependents(t *testing.T) {
 	if err := transport.RegisterScenarios(mux, persistence.Scenarios{DB: db}, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := installPreviewWithDeployment(mux, db, settings, recovery.preview, nil, directory, true); err != nil {
+	if err := recovery.installPreview(mux, db, settings, nil, true); err != nil {
 		t.Fatal(err)
 	}
 	transport.RegisterRunSubmission(mux, service, false)
-	step := func(key string) map[string]any {
-		return map[string]any{"id": key, "target": "fixture", "capability": capability.HTTPTaskRef, "parameters": map[string]int{"timeoutSeconds": 10}}
-	}
-	fast := step("fast")
-	alt := contract.Ref{ID: "alternative", Version: "v2"}
-	fast["provider"] = alt
-	child := step("child")
-	child["dependencies"] = []map[string]string{{"step": "fast", "gate": "after_success"}}
-	var scene struct{ Configuration struct{ Ref contract.Ref } }
-	replayCall(t, mux, "scenarios", "", map[string]any{"project_id": "shop", "name": "parallel", "steps": []any{step("slow"), child, fast}}, 201, &scene)
-	var plan struct {
-		planner.PlanRef
-		Bindings []stepTool
-	}
-	replayCall(t, mux, "plans", "", map[string]string{"scenario_id": scene.Configuration.Ref.ID, "scenario_version": scene.Configuration.Ref.Version}, 201, &plan)
-	checkStepTools(t, plan.Bindings, alt)
+	plan, alt := previewParallelSteps(t, mux)
 	if calls.total.Load() != 0 {
 		t.Fatal("preview started a task")
 	}
-	runID := concurrentTaskSubmission(t, mux, plan.PlanRef)
-	next := func() string {
-		t.Helper()
-		select {
-		case step := <-paused.arrived:
-			return step
-		case <-time.After(3 * time.Second):
-			t.Fatalf("step blocked, starts=%d", calls.starts.Load())
-			return ""
-		}
-	}
-	first, second := next(), next()
-	if first == second || paused.waits[first] == nil || paused.waits[second] == nil || calls.starts.Load() != 2 {
-		t.Fatalf("unexpected frontier %s %s", first, second)
-	}
-	var count int
-	if err := db.QueryRow("SELECT count(*) FROM step_runs WHERE run_id=$1 AND step_key='child' AND schedulable_at IS NOT NULL", runID).Scan(&count); err != nil || count != 0 {
-		t.Fatalf("child qualified before commit: %d %v", count, err)
-	}
-	releaseFast()
-	if got := next(); got != "child" {
-		t.Fatalf("unexpected dependent %s", got)
-	}
-	releaseSlow()
+	runID := concurrentTaskSubmission(t, mux, plan)
+	checkParallelFrontier(t, paused, &calls, runID, releaseFast, releaseSlow)
 	for end := time.Now().Add(3 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
 		page, err := runs.Timeline(t.Context(), runID, 0, 100)
 		if err != nil {
@@ -130,18 +94,7 @@ func TestIndependentStepsCommitBeforeDependents(t *testing.T) {
 		if page.Snapshot.Status != "completed" || calls.starts.Load() != 3 {
 			t.Fatalf("unexpected run %s starts=%d", page.Snapshot.Status, calls.starts.Load())
 		}
-		var ordered bool
-		if err := db.QueryRow(`SELECT
- max(seq) FILTER(WHERE kind='step_finished' AND step_key='fast') =
- max((payload#>>'{prerequisites,0,event_seq}')::bigint) FILTER(WHERE kind='step_schedulable' AND step_key='child'
- AND payload#>>'{prerequisites,0,condition}'='after_success' AND payload#>>'{prerequisites,0,status}'='succeeded')
- AND max(seq) FILTER(WHERE kind='step_finished' AND step_key='fast') <
- min(seq) FILTER(WHERE kind='step_schedulable' AND step_key='child')
- AND max(seq) FILTER(WHERE kind='start_intent_recorded' AND step_key='child') <
- min(seq) FILTER(WHERE kind='step_finished' AND step_key='slow')
- FROM run_events WHERE run_id=$1`, runID).Scan(&ordered); err != nil || !ordered {
-			t.Fatalf("incorrect commit ordering %v", err)
-		}
+		checkParallelCommitOrder(t, runs, runID)
 		stop()
 		reopened, rd, err := configureWithCatalog(t.Context(), settings, false, taskCatalog(t, "tools-replaced"))
 		proxyOK(t, err)
@@ -214,4 +167,70 @@ func checkToolHistory(t *testing.T, h http.Handler, planID, runID string, alt co
 	var plan struct{ Steps []stepTool }
 	replayCall(t, h, "plans/"+planID, "", nil, 200, &plan)
 	checkStepTools(t, plan.Steps, alt)
+}
+
+func previewParallelSteps(t *testing.T, mux http.Handler) (planner.PlanRef, contract.Ref) {
+	t.Helper()
+	step := func(key string) map[string]any {
+		return map[string]any{"id": key, "target": "fixture", "capability": capability.HTTPTaskRef, "parameters": map[string]int{"timeoutSeconds": 10}}
+	}
+	fast := step("fast")
+	alt := contract.Ref{ID: "alternative", Version: "v2"}
+	fast["provider"] = alt
+	child := step("child")
+	child["dependencies"] = []map[string]string{{"step": "fast", "gate": "after_success"}}
+	var scene struct{ Configuration struct{ Ref contract.Ref } }
+	replayCall(t, mux, "scenarios", "", map[string]any{"project_id": "shop", "name": "parallel", "steps": []any{step("slow"), child, fast}}, 201, &scene)
+	var plan struct {
+		planner.PlanRef
+		Bindings []stepTool
+	}
+	replayCall(t, mux, "plans", "", map[string]string{"scenario_id": scene.Configuration.Ref.ID, "scenario_version": scene.Configuration.Ref.Version}, 201, &plan)
+	checkStepTools(t, plan.Bindings, alt)
+	return plan.PlanRef, alt
+}
+
+func checkParallelFrontier(t *testing.T, paused pausedCompletions, calls *admissionCalls, runID string, releaseFast, releaseSlow func()) {
+	t.Helper()
+	db := paused.DB
+	next := func() string {
+		t.Helper()
+		select {
+		case step := <-paused.arrived:
+			return step
+		case <-time.After(3 * time.Second):
+			t.Fatalf("step blocked, starts=%d", calls.starts.Load())
+			return ""
+		}
+	}
+	first, second := next(), next()
+	if first == second || paused.waits[first] == nil || paused.waits[second] == nil || calls.starts.Load() != 2 {
+		t.Fatalf("unexpected frontier %s %s", first, second)
+	}
+	var count int
+	if err := db.QueryRow("SELECT count(*) FROM step_runs WHERE run_id=$1 AND step_key='child' AND schedulable_at IS NOT NULL", runID).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("child qualified before commit: %d %v", count, err)
+	}
+	releaseFast()
+	if got := next(); got != "child" {
+		t.Fatalf("unexpected dependent %s", got)
+	}
+	releaseSlow()
+}
+
+func checkParallelCommitOrder(t *testing.T, runs persistence.Runs, runID string) {
+	t.Helper()
+	db := runs.DB
+	var ordered bool
+	if err := db.QueryRow(`SELECT
+ max(seq) FILTER(WHERE kind='step_finished' AND step_key='fast') =
+ max((payload#>>'{prerequisites,0,event_seq}')::bigint) FILTER(WHERE kind='step_schedulable' AND step_key='child'
+ AND payload#>>'{prerequisites,0,condition}'='after_success' AND payload#>>'{prerequisites,0,status}'='succeeded')
+ AND max(seq) FILTER(WHERE kind='step_finished' AND step_key='fast') <
+ min(seq) FILTER(WHERE kind='step_schedulable' AND step_key='child')
+ AND max(seq) FILTER(WHERE kind='start_intent_recorded' AND step_key='child') <
+ min(seq) FILTER(WHERE kind='step_finished' AND step_key='slow')
+ FROM run_events WHERE run_id=$1`, runID).Scan(&ordered); err != nil || !ordered {
+		t.Fatalf("incorrect commit ordering %v", err)
+	}
 }

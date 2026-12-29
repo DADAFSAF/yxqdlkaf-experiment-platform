@@ -41,6 +41,11 @@ func dumpEnvironment(dsn string, cfg *pgx.ConnConfig) ([]string, error) {
 			return nil, errors.New("ambiguous PostgreSQL backup option")
 		}
 		switch k {
+		case "gssencmode":
+			if values[0] != "disable" {
+				return nil, errUnsupportedGSSMode
+			}
+			env = append(env, "PGGSSENCMODE=disable")
 		case "host", "port", "user", "password", "dbname", "search_path":
 		case "sslmode", "sslrootcert", "sslcert", "sslkey", "sslpassword", "connect_timeout", "application_name", "passfile":
 			env = append(env, "PG"+strings.ToUpper(k)+"="+values[0])

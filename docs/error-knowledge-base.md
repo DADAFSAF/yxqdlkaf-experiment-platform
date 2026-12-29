@@ -4072,3 +4072,51 @@ LAB_CHECK_ORIGIN=http://127.0.0.1:4287 PG_V3_REAL_INFRA_PREVIEW=1 corepack yarn 
 - **结果**　同进程重试保持同一正文路径与摘要，不重新脱敏，不新增第二份正文。同键异内容拒绝登记。已提交但回执丢失的版本重启后按持久化索引复用。
 - **原因**　进程只记录待确认正文键供盘点排除，原上传身份未关联到待确认正文。索引查回为空时走了新的发布路径。
 - **解决方案**　以原发布身份保存待确认的登记内容。验证同键与原摘要后，复用原正文登记。盘点继续排除未确认正文，由持久化索引确认正文归属。
+
+## V3 · 旧 PostgreSQL 参数导致连接失败
+
+- **背景**　对照 Infra 0185，旧 libpq 连接选项可能进入 pgx 服务端启动参数。
+- **命令**　go test ./cmd/platform -run '^TestPostgresConnectionOptions$'
+- **结果**　原解析保留 gssencmode。修复后 disable 从运行参数移除，导出显式传递 PGGSSENCMODE，其他模式拒绝。
+- **原因**　服务、备份、恢复分别解析连接串。
+- **解决方案**　共用 parseDatabaseConfig，保留 TLS 和业务模式配置。
+
+## V3 · 正式就绪探测漏掉只读和权限变化
+
+- **背景**　数据库能响应 Ping 时，运行写入仍可能被拒。
+- **命令**　隔离 PostgreSQL 上执行 go test ./cmd/platform -run '^TestRunStorageReadiness$'，用临时角色分别撤销 runs UPDATE、run_events INSERT。
+- **结果**　暂停收单可就绪，事务只读或缺表返回 503，恢复后返回 200。两次撤权都使访问检查失败。
+- **原因**　原探测只确认连接与收单状态。
+- **解决方案**　检查当前事务和运行核心表权限，不向数据库写探测数据。
+
+## V3 · 启动时无法区分数据库错误
+
+- **背景**　数据库资格校验失败时日志只有统一提示。
+- **命令**　go test ./cmd/platform -run '^TestDatabaseFailureReason$'
+- **结果**　超时、取消、连接、授权、认证、验证副本和结构错误均产生固定分类。
+- **原因**　启动边界丢弃了底层错误类型。
+- **解决方案**　按类型及 SQLSTATE 输出受控原因，响应不含内部错误。
+
+## V3 · 工程检查遗漏两个包
+
+- **背景**　Go CI 已监听 config 和 integrations，测试范围未同步。
+- **命令**　uv run --no-project python scripts/check/project.py go
+- **结果**　config 与 integrations/python 已进入格式、静态检查、构建和测试。五项包测试通过。
+- **原因**　原检查范围只含 cmd、internal、tests。
+- **解决方案**　五个目录共用同一份范围。
+
+## V3 · 恢复测试在 CI 配置下跳过
+
+- **背景**　对照 Infra 0132，恢复库缺少只读账号及单独的场景验证库。
+- **命令**　隔离实例运行 psql -X -v ON_ERROR_STOP=1 -d postgres -f scripts/check/restore_ci.sql，再执行 TestMaintenanceBackup、TestRestoreScenarioWithoutCatalog 和门禁反例。
+- **结果**　PostgreSQL 18 上只读恢复、权限漂移、重启和场景副本通过。跳过、缺失、错误包和进程非零退出均被拒绝。远程 CI 另验。
+- **原因**　原入口只看包退出码。
+- **解决方案**　CI 准备临时账号，按包和用例核对实际通过事件。
+
+## V3 · 本地进程执行前未确认 cgroup 委派权限
+
+- **背景**　仅看控制器标记不能保证服务用户能创建和回收子组。
+- **命令**　在 systemd 用户单元设置 Delegate=yes 和专用 PG_V3_TEST_CGROUP，执行 go test ./internal/executor -run '^Test(Delegation|LocalProcess)'。
+- **结果**　WSL 上并发空组探测、进程启停和子进程回收通过。普通目录伪标记被拒，已有同级目录保留。
+- **原因**　原来直到实际执行才创建子组。
+- **解决方案**　装配时探测空组和必要控制文件，清理失败阻止装配。正式机器的服务授权仍需独立核对。

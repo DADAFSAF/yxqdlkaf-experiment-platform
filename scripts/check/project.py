@@ -1,9 +1,11 @@
 """Repository checks used by local hooks and Go CI."""
 
 import argparse
+import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 if __package__:
     from .architecture import architecture
@@ -33,8 +35,44 @@ def gofmt(files):
     return int(bool(result.returncode or result.stdout))
 
 
-def go_checks():
-    scopes = ("cmd", "internal", "tests")
+RESTORE_CASES = {
+    "TestMaintenanceBackup",
+    "TestMaintenanceBackup/scenario_copy",
+    "TestMaintenanceBackup/privilege_drift",
+    "TestRestoreScenarioWithoutCatalog",
+    "TestRunStorageReadiness",
+}
+
+
+def test_with_restore_checks(command):
+    """Read the Go event stream once without retaining all package logs in memory."""
+    print(subprocess.list2cmdline(command), flush=True)
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as events:
+        result = subprocess.run(
+            command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=events, check=False,
+        )
+        events.seek(0)
+        return require_restore_results(events, result.returncode)
+
+
+def require_restore_results(events, returncode):
+    """A successful package exit alone can hide missing databases or skipped tests."""
+    pending = RESTORE_CASES.copy()
+    for event in map(json.loads, events):
+        if event.get("Package") == "github.com/DADAFSAF/yxqdlkaf-experiment-platform/cmd/platform":
+            if event["Action"] == "pass":
+                pending.discard(event.get("Test"))
+        if event["Action"] in {"output", "build-output"} and (returncode or "Test" not in event):
+            print(event["Output"], end="")
+    if pending:
+        print("Missing required PostgreSQL passes:", ", ".join(sorted(pending)), file=sys.stderr)
+    else:
+        print("Required PostgreSQL tests passed:", ", ".join(sorted(RESTORE_CASES)))
+    return int(bool(returncode or pending))
+
+
+def go_checks(*, require_restore=False):
+    scopes = ("cmd", "config", "integrations", "internal", "tests")
     files_by_scope = {
         name: sorted((ROOT / name).rglob("*.go")) for name in scopes
     }
@@ -53,6 +91,9 @@ def go_checks():
         command = ["go", verb]
         if verb == "test":
             command.append("-count=1")
+            if require_restore:
+                statuses.append(test_with_restore_checks([*command, "-json", *packages]))
+                continue
         statuses.append(run([*command, *packages]).returncode)
     return int(any(statuses))
 
@@ -61,10 +102,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("gofmt", "go"))
     parser.add_argument("files", nargs="*")
+    parser.add_argument("--require-restore", action="store_true")
     args = parser.parse_args()
     if args.mode == "gofmt":
         return gofmt(args.files)
-    return go_checks()
+    return go_checks(require_restore=args.require_restore)
 
 
 if __name__ == "__main__":

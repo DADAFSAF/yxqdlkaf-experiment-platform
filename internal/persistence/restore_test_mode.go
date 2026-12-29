@@ -17,13 +17,16 @@ func CheckDeployment(ctx context.Context, db *sql.DB) error {
 	return checkScenarioOrigin(ctx, db)
 }
 
+// ErrVerificationCopy blocks promotion of a database used to test scenario writes.
+var ErrVerificationCopy = errors.New("scenario verification database cannot be promoted")
+
 func checkScenarioOrigin(ctx context.Context, db *sql.DB) error {
 	var used bool
 	if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM scenario_versions WHERE created_by=$1)`, restoreTestAuthor).Scan(&used); err != nil {
 		return err
 	}
 	if used {
-		return errors.New("scenario verification database cannot be promoted")
+		return ErrVerificationCopy
 	}
 	return nil
 }

@@ -286,6 +286,7 @@ Console 常规浏览器通过 138 项，另 7 项接隔离服务验证。以上�
 ## 开发与质量门禁
 
 - Go 工具链版本由 [仓库基线](../../.go-version) 管理。仓库根目录运行 `uv run --no-project python scripts/check/project.py go`，覆盖 Go 格式、架构检查、vet、构建和测试。CI 使用同一入口，本地提交钩子检查暂存文件的 Go 格式。CI 触发范围含 Go、检查脚本、catalog、contracts、migrations、config 和 integrations。触发工作流不代表 OpenAPI 合同已完整验收。PR 对照目标提交与来源提交，推送对照更新前后的提交。基线缺失时仍运行可独立完成的检查，差异检查按[架构检查的比较基线](#architecture-diff-baseline)标为未验证。 [Go CI 工作流](../../.github/workflows/go.yml) · [本地检查脚本](../../scripts/check/project.py)
+- Go 门禁检查 `cmd、config、integrations、internal、tests` 五个目录。CI 在一次性 PostgreSQL 实例上运行 scripts/check/restore_ci.sql，创建独立的只读恢复账号和场景副本账号，随后运行 scripts/check/project.py go --require-restore。按 cmd/platform 的具名通过事件核对备份恢复、权限漂移、场景复制、目录不可用和正式读写探测。跳过、缺失、其他包同名用例和测试进程失败都不能通过。普通本地检查无需创建角色，不能据此声称已验收数据库恢复。
 - Go 代码修改、评审与提交按 [AGENTS.md](../../AGENTS.md) 执行。
 - 外部任务按[协议边界](#v3-provider-boundary)接入。Runtime 决定查询和收尾时机，分别保存本地批次 ID、原操作键与远端任务 ID。PG-11 用已有任务 API 验证通用绑定。
 - 练兵场服务自身的发布与部署走 Infra。当前声明的项目 ID 为 `yxqdlkaf-experiment-platform`，源键为 `experiment`，架构为 `amd64`。本地从干净提交验证候选包时，执行 `uv run --no-project python scripts/package_release.py --arch amd64`。独立运行默认使用部署声明的项目 ID；Infra 提供 `INFRA_RELEASE_PROJECT_ID` 时须与声明一致。若实际部署 ARM，构建参数、Infra 声明和目标架构一并核对。保存制品及清单，并按[候选制品与部署验收](#v3-release-artifact)验证。 [发布打包脚本](../../scripts/package_release.py) · [Infra 部署声明](../../infra-deploy.yml)
@@ -1050,6 +1051,8 @@ Console 先读当前快照，再按[运行快照与事件续读](#run-event-resu
 
 **PG-07.4 Linux 回放补验。** 在独立 PostgreSQL 18、Python 3.12 和 mitmdump 12.3.2 上，`TestUploadedFlowReplay` 通过竞态检查。实测覆盖冻结目标、Cookie 剔除、204 匹配、200 不匹配、重复提交、延迟请求取消和样本释放。使用临时用户单元取得 cgroup v2 委派，无需改根目录权限。按[回放复验环境](#replay-real-test)准备隔离库、Python 和 mitmdump 后，在仓库根目录运行下列命令。核对输出有该用例的 `PASS`，跳过用例不能计入验收。本轮仅验证隔离服务，正式候选制品和真实商城仍需分别验证。
 
+**本机执行权限。** 注册进程执行器时，由实际服务账号在委派的 cgroup v2 子树创建唯一空组，检查 cgroup.procs、cgroup.events、cgroup.kill 的打开权限，随后删除该空组。任一步失败即报告执行引擎不可用。探测不启动工具、不移动进程、不清理其他任务。生产环境的委派和工具权限仍需按实际服务账号验收。
+
 ```bash
 systemd-run --user --wait --pipe --collect -p Delegate=yes --working-directory="$PWD" \
   --setenv=PATH --setenv=PG_V3_TEST_DATABASE_URL \
@@ -1782,6 +1785,7 @@ nginx -p "$work/" -c "$work/nginx.conf" -g 'daemon off;'
 #### 进程就绪与新收单状态
 
 1. `/healthz` 只检查 Go 进程在服务。正式服务的 `/readyz` 检查 V3 目录、存储结构和启动恢复是否已建立安全的读写边界，不调用被测项目或启动工具。启动扫描还没完成、正式部署状态缺失或无法校验、结构不兼容或存储不可用时返回 503。扫描已完成、待核对任务已进入隔离且查询和必要核对路径可用时，可返回 200，同时在响应中明确新收单仍关闭及原因。部署验收允许在暂停收单期间核对这两条健康接口。隔离副本按[只读验收与正式接管的接口边界](#restore-readonly-query-boundary)检查该模式允许的查询路径；隔离副本就绪只证明相应查询或配置验收可用。隔离就绪返回 HTTP 200 和 `status=isolated_ready`。Infra 的 `systemd_binary` 正式探针要求 HTTP 200 且 `status=ready`，两个隔离模式均不能满足正式发布检查。进程就绪、新收单暂停和执行槽忙碌按[切换时的暂停收单与原 Run 控制](#cutover-intake-ownership)分别处理。
+   正式就绪检查通过一条只读 SQL 检查当前会话、主库状态和运行核心表的必要权限，不插入探测记录。检测到只读、缺少必要权限或查询失败时返回 503 和 persistence_unavailable。暂停收单仍允许正常就绪，隔离副本按原只读或场景验证规则独立检查。启动校验失败仅记录脱敏原因，不输出连接串和数据库原始错误。
 2. 新建 Run 由 Go 独立判断收单状态。正常占槽时 `/readyz` 仍返回 200，新键返回 409 与 `execution_slot_busy`；部署暂停时新键返回 503 与 `run_intake_paused`；因启动或原任务恢复暂不能收单时返回 503 与 `run_recovery_in_progress`。存储不可用且无法查原请求时返回 503 与 `persistence_unavailable`，保留请求键用于核对。存储可读时，已有记录的同键同内容请求仍可查回原 Run。以上拒绝路径均不会新增外部启动。
 3. Console、CLI 和 MCP 用具体错误码提示忙碌、暂停、恢复或存储故障。暂停和恢复期间，已获准的原 Run 查询、取消和补证路径按各自合同继续工作。无法确认停止持久受理时使用取消合同的 503，页面保留上次可信快照并提示核对。`/readyz` 返回 200 也不产生提交、重试或恢复结果。
 
@@ -2490,6 +2494,7 @@ PG-07 配置定时备份并验证恢复。调度由部署侧维护。在线备�
 **PG-07.2 停写维护窗口操作**
 
 1. 使用与源库结构匹配的制品及配套 PostgreSQL 客户端。部署提供 `PROVING_GROUND_DATABASE_URL`（PostgreSQL URL）、`PROVING_GROUND_RECOVERY_GENERATION` 和正式产物目录。配置本机录制时沿用录制执行配置中的产物根目录，其余使用 `PROVING_GROUND_ARTIFACT_ROOT`。预先准备独立于演练机及源文件目录的受控备份目录，限制读取权限。默认 `public` 模式按练兵场独立数据库整库导出。使用单独命名模式时只导出当前应用模式，恢复到空库并保留原模式名。
+   旧连接串可显式指定 gssencmode=disable。启动、导出与恢复校验统一处理该选项，pg_dump 显式禁用 GSS 加密。其他显式模式拒绝，保留原 TLS 配置。
 2. 按[暂停与交接步骤](#deployment-intake-state)确认暂停，停止控制进程。在维护窗口执行 `platform --data-dir <正式状态目录> --backup <备份父目录> --backup-timeout 30m`。命令取得实例锁和部署写锁，核验 `normal` 且 `paused` 后才导出。全程不开启 Runtime 和清理任务。备份及独立校验各自默认限时 30 分钟，均可通过 `--backup-timeout` 设置正时长。结束后保持暂停。
 3. 数据库使用只读可重复读事务，导出快照供 `pg_dump --snapshot` 使用。同一快照读取文件索引及场景、计划、Run、步骤、事件进度、报告和复盘的标识摘要。当前纳入全部在快照时可读的版本，包括手动保留版本。已确认删除、清理中、超过使用期限和索引注明未纳入的版本写明省略原因。应有正文丢失或损坏则整轮失败。数据库导出和所有选中正文写入后逐项读回校验，最后将临时目录原子改名为恢复点 ID。
 4. 仅接收成功退出且输出 `status=complete` 的结果。独立保存 `point_id`、`manifest_sha256`、库名、目录、时间和载荷大小。目录中有 `database.dump`、`manifest.json` 与 `objects/`。恢复点 ID 只能是单个已发布的目录名。在线回执、独立校验和恢复登记均拒绝把 `.partial-*` 或路径当作恢复点 ID。独立校验和隔离恢复须解析实际目录，拒绝经 `.`、`..` 或软链接指向暂存目录的输入。备份写入端仍须在发布前校验暂存内容。失败时保留上一份完整恢复点并告警。命令不负责轮转、异机复制或调度。

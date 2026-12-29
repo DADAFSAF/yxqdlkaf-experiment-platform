@@ -10,11 +10,30 @@ import unittest
 from unittest.mock import Mock, patch
 
 from scripts.check import architecture as guard
+from scripts.check import project
 
 
 class ArchitectureGateTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+
+    def test_restore_gate_requires_actual_platform_passes(self):
+        package = "github.com/DADAFSAF/yxqdlkaf-experiment-platform/cmd/platform"
+        events = [
+            {"Package": package, "Test": case, "Action": "pass"}
+            for case in sorted(project.RESTORE_CASES)
+        ]
+
+        def status(items, code=0):
+            output = "\n".join(json.dumps(event) for event in items)
+            with contextlib.redirect_stderr(io.StringIO()):
+                return project.require_restore_results(io.StringIO(output), code)
+
+        self.assertEqual(status(events), 0)
+        self.assertEqual(status(events, 1), 1)
+        self.assertEqual(status(events[1:]), 1)
+        self.assertEqual(status([dict(events[0], Action="skip"), *events[1:]]), 1)
+        self.assertEqual(status([dict(events[0], Package="other"), *events[1:]]), 1)
 
     def test_shared_sources_are_required_even_when_baseline_has_the_test(self):
         with tempfile.TemporaryDirectory() as tmp:

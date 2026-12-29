@@ -42,15 +42,15 @@ func NewLocalProcesses(pool *StartPool, workspace, cgroups string, inspectCapaci
 	if pool == nil || inspectCapacity <= 0 || stopCapacity <= 0 || !filepath.IsAbs(workspace) || !filepath.IsAbs(cgroups) || filepath.Clean(cgroups) == "/sys/fs/cgroup" {
 		return nil, errors.New("local executor requires an absolute private workspace and a delegated cgroup subtree")
 	}
-	if _, err := os.Stat(filepath.Join(cgroups, "cgroup.controllers")); err != nil {
-		return nil, fmt.Errorf("validate delegated cgroup v2 subtree: %w", err)
-	}
 	workspaceInfo, err := os.Stat(workspace)
 	if err != nil {
 		return nil, fmt.Errorf("inspect executor workspace: %w", err)
 	}
 	if !workspaceInfo.IsDir() || workspaceInfo.Mode().Perm()&0077 != 0 {
 		return nil, errors.New("local executor workspace must be private")
+	}
+	if err := checkDelegation(cgroups); err != nil {
+		return nil, fmt.Errorf("%w: check delegated cgroup v2 subtree: %w", contract.ErrEngineUnavailable, err)
 	}
 	return &LocalProcesses{pool: pool, inspectSlots: make(chan struct{}, inspectCapacity), stopSlots: make(chan struct{}, stopCapacity), workspace: workspace, cgroups: cgroups, items: make(map[string]*localProcess)}, nil
 }
@@ -230,46 +230,15 @@ func (p *LocalProcesses) prepareTarget(ctx context.Context, intent contract.Oper
 			prepared.abandon()
 		}
 	}()
-	prepared.outputs, err = prepareWorkspaceFiles(prepared.work, spec)
-	if err != nil {
+	if err := prepared.stage(ctx, spec, expected); err != nil {
 		return nil, err
 	}
-	if spec.StopFile != "" {
-		if !safeWorkspaceFile(spec.StopFile) || spec.StopFile == processOwnerFile || spec.StopFile == "tool" || spec.StopFile == "outputs" {
-			return nil, errors.New("invalid cooperative stop file")
-		}
-		prepared.stopFile = spec.StopFile
-	}
-	if spec.ReadinessOutput != "" {
-		if !prepared.outputs[spec.ReadinessOutput] {
-			return nil, errors.New("undeclared readiness output")
-		}
-		prepared.readinessOutput = spec.ReadinessOutput
-	}
-	if err := stageProcessInputs(ctx, prepared.work, spec.InputFiles); err != nil {
+	if err := prepared.allocateGroup(intent); err != nil {
 		return nil, err
-	}
-	executable := filepath.Join(prepared.work, "tool")
-	if err := copyExecutable(ctx, spec.Executable, executable, expected, spec.MaxExecutableBytes); err != nil {
-		return nil, err
-	}
-	if err := os.Mkdir(prepared.groupPath, 0700); err != nil {
-		return nil, fmt.Errorf("%w: allocate process cgroup: %w", contract.ErrEngineUnavailable, err)
-	}
-	prepared.ownsGroup = true
-	prepared.group, err = os.OpenRoot(prepared.groupPath)
-	if err != nil {
-		return nil, fmt.Errorf("%w: open private process cgroup: %w", contract.ErrEngineUnavailable, err)
-	}
-	if len(prepared.outputs) != 0 {
-		ref := ProcessRef{RunID: intent.RunID, AttemptID: intent.AttemptID, OperationID: intent.OperationID, Handle: prepared.id}
-		if err := persistProcessOwner(ref, prepared); err != nil {
-			return nil, fmt.Errorf("persist original process ownership: %w", err)
-		}
 	}
 	prepared.stdout = &boundedOutput{limit: spec.MaxLogBytes}
 	prepared.stderr = &boundedOutput{limit: spec.MaxLogBytes}
-	prepared.cmd = exec.Command(executable, spec.Arguments...)
+	prepared.cmd = exec.Command(filepath.Join(prepared.work, "tool"), spec.Arguments...)
 	prepared.cmd.Dir = prepared.work
 	prepared.cmd.Env = append([]string{}, spec.Environment...)
 	prepared.cmd.Stdout, prepared.cmd.Stderr = prepared.stdout, prepared.stderr
@@ -279,6 +248,50 @@ func (p *LocalProcesses) prepareTarget(ctx context.Context, intent contract.Oper
 	}
 	prepared.cmd.WaitDelay = time.Second
 	return prepared, nil
+}
+
+func (prepared *preparedProcess) stage(ctx context.Context, spec ProcessSpec, expected []byte) error {
+	var err error
+	prepared.outputs, err = prepareWorkspaceFiles(prepared.work, spec)
+	if err != nil {
+		return err
+	}
+	if spec.StopFile != "" {
+		if !safeWorkspaceFile(spec.StopFile) || spec.StopFile == processOwnerFile || spec.StopFile == "tool" || spec.StopFile == "outputs" {
+			return errors.New("invalid cooperative stop file")
+		}
+		prepared.stopFile = spec.StopFile
+	}
+	if spec.ReadinessOutput != "" {
+		if !prepared.outputs[spec.ReadinessOutput] {
+			return errors.New("undeclared readiness output")
+		}
+		prepared.readinessOutput = spec.ReadinessOutput
+	}
+	if err := stageProcessInputs(ctx, prepared.work, spec.InputFiles); err != nil {
+		return err
+	}
+	executable := filepath.Join(prepared.work, "tool")
+	return copyExecutable(ctx, spec.Executable, executable, expected, spec.MaxExecutableBytes)
+}
+
+func (prepared *preparedProcess) allocateGroup(intent contract.OperationIntent) error {
+	var err error
+	if err := os.Mkdir(prepared.groupPath, 0700); err != nil {
+		return fmt.Errorf("%w: allocate process cgroup: %w", contract.ErrEngineUnavailable, err)
+	}
+	prepared.ownsGroup = true
+	prepared.group, err = os.OpenRoot(prepared.groupPath)
+	if err != nil {
+		return fmt.Errorf("%w: open private process cgroup: %w", contract.ErrEngineUnavailable, err)
+	}
+	if len(prepared.outputs) != 0 {
+		ref := ProcessRef{RunID: intent.RunID, AttemptID: intent.AttemptID, OperationID: intent.OperationID, Handle: prepared.id}
+		if err := persistProcessOwner(ref, prepared); err != nil {
+			return fmt.Errorf("persist original process ownership: %w", err)
+		}
+	}
+	return nil
 }
 
 func (p *LocalProcesses) launch(ctx context.Context, call contract.StartCall, process *preparedProcess) (LaunchResult, error) {
@@ -381,18 +394,8 @@ func (p *localProcess) finish(code int, waitErr error) {
 }
 
 func (p *localProcess) cleanup() error {
-	// After the tool leader exits, any remaining children belong to the same
-	// private cgroup. Killing and checking that group's population avoids PID reuse.
-	err := killGroup(p.group)
-	if err != nil {
+	if err := terminateGroup(p.group); err != nil {
 		return err
-	}
-	events, err := p.group.ReadFile("cgroup.events")
-	if err != nil {
-		return fmt.Errorf("read process cgroup state: %w", err)
-	}
-	if !bytes.HasPrefix(events, []byte("populated 0\n")) {
-		return errors.New("process cgroup still populated")
 	}
 	if len(p.outputs) == 0 {
 		if err := os.RemoveAll(p.work); err != nil {
@@ -407,6 +410,23 @@ func (p *localProcess) cleanup() error {
 		}
 	}
 	_ = p.group.Close()
+	return nil
+}
+
+func terminateGroup(group *os.Root) error {
+	// After the tool leader exits, any remaining children belong to the same
+	// private cgroup. Killing and checking that group's population avoids PID reuse.
+	err := killGroup(group)
+	if err != nil {
+		return err
+	}
+	events, err := group.ReadFile("cgroup.events")
+	if err != nil {
+		return fmt.Errorf("read process cgroup state: %w", err)
+	}
+	if !bytes.HasPrefix(events, []byte("populated 0\n")) {
+		return errors.New("process cgroup still populated")
+	}
 	return nil
 }
 
@@ -447,40 +467,7 @@ func copyExecutable(ctx context.Context, source, target string, expected []byte,
 	return nil
 }
 
-type executableReader struct {
-	ctx    context.Context
-	reader io.Reader
-}
-
-func (r executableReader) Read(p []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return r.reader.Read(p)
-}
-
-type boundedOutput struct {
-	mu        sync.Mutex
-	bytes     []byte
-	limit     int
-	truncated bool
-}
-
-func (b *boundedOutput) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	n := min(len(p), b.limit-len(b.bytes))
-	b.bytes = append(b.bytes, p[:n]...)
-	b.truncated = b.truncated || n < len(p)
-	return len(p), nil
-}
-
-func (b *boundedOutput) read() ([]byte, bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return bytes.Clone(b.bytes), b.truncated
-}
-
+// WithdrawReservation revokes the matching launch permit before dispatch.
 func (p *LocalProcesses) WithdrawReservation(call contract.StartCall, token string) error {
 	return p.pool.WithdrawReservation(call, token)
 }

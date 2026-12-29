@@ -18,7 +18,6 @@ import (
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/instance"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/persistence"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 )
 
@@ -150,21 +149,8 @@ func createPoint(ctx context.Context, s config.DatabaseSettings, parent string, 
 		}
 	}()
 	m = backupManifest{Platform: backupFormat, Point: rand.Text(), Generation: s.Generation}
-	if err = exportPoint(ctx, s.URL, tmp, &m, source); err != nil {
-		return m, "", err
-	}
-	m.Completed = time.Now().UTC()
-	digest, err = writeManifest(tmp, m)
+	digest, err = stagePoint(ctx, s.URL, tmp, &m, source)
 	if err != nil {
-		return m, "", err
-	}
-	if _, err = verifyPoint(ctx, tmp, digest, m.Point); err != nil {
-		return m, "", err
-	}
-	if err = syncBackupDir(tmp); err != nil {
-		return m, "", err
-	}
-	if err = ctx.Err(); err != nil {
 		return m, "", err
 	}
 	if err = os.Rename(tmp, filepath.Join(parent, m.Point)); err != nil {
@@ -177,10 +163,29 @@ func createPoint(ctx context.Context, s config.DatabaseSettings, parent string, 
 	return m, digest, nil
 }
 
-func exportPoint(ctx context.Context, dsn, dir string, m *backupManifest, source backupSource) (err error) {
-	cfg, err := pgx.ParseConfig(dsn)
+// stagePoint exports, verifies and syncs the staged files before the atomic rename.
+func stagePoint(ctx context.Context, dsn, tmp string, m *backupManifest, source backupSource) (string, error) {
+	if err := exportPoint(ctx, dsn, tmp, m, source); err != nil {
+		return "", err
+	}
+	m.Completed = time.Now().UTC()
+	digest, err := writeManifest(tmp, *m)
 	if err != nil {
-		return errors.New("invalid backup database configuration")
+		return "", err
+	}
+	if _, err = verifyPoint(ctx, tmp, digest, m.Point); err != nil {
+		return "", err
+	}
+	if err = syncBackupDir(tmp); err != nil {
+		return "", err
+	}
+	return digest, ctx.Err()
+}
+
+func exportPoint(ctx context.Context, dsn, dir string, m *backupManifest, source backupSource) (err error) {
+	cfg, err := parseDatabaseConfig(dsn)
+	if err != nil {
+		return err
 	}
 	env, err := dumpEnvironment(dsn, cfg)
 	if err != nil {

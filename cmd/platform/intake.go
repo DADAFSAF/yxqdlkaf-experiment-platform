@@ -13,7 +13,6 @@ import (
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/instance"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/persistence"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/runtime"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 )
 
@@ -39,11 +38,7 @@ func manageIntake(root, action, restoreFile string) error {
 	}
 	var state instance.IntakeState
 	if isRestore {
-		record, errRead := readRestoreFile(restoreFile)
-		if errRead != nil {
-			return errRead
-		}
-		state, err = store.Restore(action, record, func() error { return verifyRestoredRuns(settings.URL) })
+		state, err = restoreIntake(store, action, restoreFile, settings.URL)
 	} else if action == "status" {
 		state, err = store.Read()
 	} else {
@@ -55,13 +50,21 @@ func manageIntake(root, action, restoreFile string) error {
 	return json.NewEncoder(os.Stdout).Encode(state)
 }
 
+func restoreIntake(store instance.IntakeStore, action, path, dsn string) (instance.IntakeState, error) {
+	record, err := readRestoreFile(path)
+	if err != nil {
+		return instance.IntakeState{}, err
+	}
+	return store.Restore(action, record, func() error { return verifyRestoredRuns(dsn) })
+}
+
 func deploymentReadiness(db *sql.DB, read func() (runtime.IntakeStatus, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
 		defer cancel()
-		if err := db.PingContext(ctx); err != nil {
+		if err := persistence.CheckRunAccess(ctx, db); err != nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_ = json.NewEncoder(w).Encode(map[string]string{"status": "not_ready", "code": "persistence_unavailable"})
 			return
@@ -88,9 +91,9 @@ func readRestoreFile(path string) (instance.RestoreRecord, error) {
 func verifyRestoredRuns(dsn string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	cfg, err := pgx.ParseConfig(dsn)
+	cfg, err := parseDatabaseConfig(dsn)
 	if err != nil {
-		return errors.New("invalid restored database settings")
+		return err
 	}
 	db := stdlib.OpenDB(*cfg)
 	defer db.Close()
