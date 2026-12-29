@@ -88,7 +88,7 @@ func (p *counterProof) accept(kind, request, result string, raw []byte) bool {
 // checkLoadWindows re-reads the original sealed observations in the terminal
 // transaction. A query error prevents commit. Missing evidence only rules out
 // claims about coverage and never suppresses the cleanup report.
-func checkLoadWindows(ctx context.Context, tx *sql.Tx, run string, attempts map[string]string, step planner.ExecutionStep, p *evaluation.LoadIntervention) (evaluation.WindowCheck, error) {
+func checkLoadWindows(ctx context.Context, tx *sql.Tx, run string, attempts map[string]string, step planner.ExecutionStep, faultDigest string, removalSeq int64, p *evaluation.LoadIntervention) (evaluation.WindowCheck, error) {
 	attempt := attempts[step.ID]
 	missing := evaluation.WindowCheck{Status: "unverified"}
 	if p.StableStart.IsZero() || !p.StableEnd.After(p.StableStart) || attempt == "" {
@@ -100,9 +100,16 @@ func checkLoadWindows(ctx context.Context, tx *sql.Tx, run string, attempts map[
 	}
 	c := intent.Controls
 	width := time.Duration(c.WindowMS) * time.Millisecond
-	if width <= 0 || c.StableMS <= 0 || p.StableEnd.Sub(p.StableStart) < time.Duration(c.StableMS)*time.Millisecond ||
-		(!p.RecoveryStart.IsZero() && (p.RecoveryStart.Sub(p.StableStart)%width != 0 || p.RecoveryEnd.Sub(p.StableStart)%width != 0)) {
+	if width <= 0 || c.StableMS <= 0 || p.StableEnd.Sub(p.StableStart) < time.Duration(c.StableMS)*time.Millisecond {
 		return missing, nil
+	}
+	if !p.RecoveryStart.IsZero() || !p.RecoveryEnd.IsZero() {
+		if p.FailureCode != "" || removalSeq <= 0 || p.RecoveryStart.Before(p.RemovalConfirmedAt) ||
+			p.RecoveryStart.Before(p.StableStart) || p.RecoveryEnd.After(p.StableEnd) ||
+			p.RecoveryEnd.Sub(p.RecoveryStart) != time.Duration(p.RequiredRecoveryMS)*time.Millisecond ||
+			p.RecoveryStart.Sub(p.StableStart)%width != 0 || p.RecoveryEnd.Sub(p.StableStart)%width != 0 {
+			return missing, nil
+		}
 	}
 	var startSeq int64
 	// The intervention boundary is the original call, not a later receipt
@@ -113,10 +120,10 @@ func checkLoadWindows(ctx context.Context, tx *sql.Tx, run string, attempts map[
  AND e.payload#>>'{call,action}'='start' AND e.payload#>>'{call,request_id}'=e.internal_request_id
  AND e.payload#>>'{call,run_id}'=e.run_id AND e.payload#>>'{call,step_key}'=e.step_key
  AND e.payload#>>'{call,attempt_id}'=e.attempt_id AND e.payload#>>'{call,operation_id}'=a.operation_id
- AND e.payload#>>'{call,binding_digest}'=a.binding_digest`, run, p.FaultStep, attempts[p.FaultStep]).Scan(&startSeq); err != nil {
+ AND e.payload#>>'{call,binding_digest}'=a.binding_digest AND a.binding_digest=$4`, run, p.FaultStep, attempts[p.FaultStep], faultDigest).Scan(&startSeq); err != nil {
 		return missing, err
 	}
-	if startSeq <= 0 {
+	if startSeq <= 0 || removalSeq > 0 && removalSeq <= startSeq {
 		return missing, nil
 	}
 	independent := intent.Reader != (contract.ObservationBinding{})
@@ -175,8 +182,8 @@ func checkLoadWindows(ctx context.Context, tx *sql.Tx, run string, attempts map[
 		if !s.Start.Equal(next) || s.End.After(p.StableEnd) || !s.qualifies(intent, operation, observed) {
 			return missing, rows.Close()
 		}
-		// A window already sealed before the intervention cannot prove recovery.
-		if !p.RecoveryStart.IsZero() && !s.Start.Before(p.RecoveryStart) && seq <= startSeq {
+		// Even a plausible timestamp cannot move a sealed sample past cleanup.
+		if !p.RecoveryStart.IsZero() && !s.Start.Before(p.RecoveryStart) && seq <= removalSeq {
 			return missing, rows.Close()
 		}
 		if independent {

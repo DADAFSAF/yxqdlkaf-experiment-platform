@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
 )
@@ -41,11 +42,7 @@ const attemptFactsSQL = `
         ELSE e.payload#>>'{fact,snapshot,tool_failure}' END ORDER BY e.seq DESC)
         FILTER (WHERE e.kind='execution_receipt_recorded' AND ` + reclaimedSnapshotSQL + ` AND (e.payload#>>'{fact,snapshot,image_unavailable}'='true'
             OR e.payload#>>'{fact,snapshot,tool_failure}' IS NOT NULL)))[1],'') AS tool_failure,
-    CASE WHEN a.binding->>'handle_scope'='proxy-rule' THEN EXISTS(
-       SELECT 1 FROM run_events proof WHERE proof.run_id=a.run_id AND proof.step_key=a.step_key
-        AND proof.attempt_id=a.attempt_id AND proof.kind='proxy_removal_confirmed'
-        AND proof.payload#>>'{absence_check,operation_id}'=a.operation_id
-        AND proof.payload#>>'{absence_check,handle}'=a.external_idem_key)
+    CASE WHEN a.binding->>'handle_scope'='proxy-rule' THEN EXISTS(` + proxyRemovalSQL + `)
     WHEN a.binding->>'handle_scope' IN ('http-task','http-task-lookup')
       THEN COALESCE(bool_or(c.payload#>'{call,recovery_id}' IS NULL AND ` + taskReleaseSQL + `),false)
     ELSE COALESCE(bool_or(e.kind='execution_receipt_recorded' AND ` + reclaimedSnapshotSQL + `),false) END AS reclaimed,
@@ -96,7 +93,11 @@ func listRecoveryAttempts(ctx context.Context, db recoveryQuerier, runID string)
 		SELECT a.run_id,a.step_key,a.attempt_id,a.operation_id,a.operation_type,a.status,a.provider_ref,a.executor_ref,
 			a.binding_digest,a.binding,COALESCE(a.external_handle #>> '{}',''),a.deadline_at,
             (SELECT min(observed_at) FROM run_events WHERE run_id=$1 AND kind='run_stop_requested'), f.release_observed_at,f.cleanup_deadline,
-			f.start_recorded,f.stop_recorded,f.stop_accepted,f.exit_observed,f.not_dispatched,f.start_error_code,f.tool_failure,f.reclaimed,f.wait_failure,f.identity_conflict
+			f.start_recorded,f.stop_recorded,f.stop_accepted,f.exit_observed,f.not_dispatched,f.start_error_code,f.tool_failure,f.reclaimed,f.wait_failure,f.identity_conflict,
+			CASE WHEN f.reclaimed AND a.binding->>'handle_scope'='proxy-rule' THEN
+				(SELECT proof.payload->>'confirmed_at' FROM run_events proof
+				 WHERE proof.run_id=a.run_id AND proof.step_key=a.step_key AND proof.attempt_id=a.attempt_id
+				   AND proof.kind='proxy_removal_confirmed' ORDER BY proof.seq DESC LIMIT 1) END
 		FROM attempts a CROSS JOIN LATERAL (`+attemptFactsSQL+`) f WHERE a.run_id=$1 ORDER BY a.step_key,a.attempt_no,a.operation_type`, runID)
 	if err != nil {
 		return nil, fmt.Errorf("query original attempts: %w", err)
@@ -106,9 +107,10 @@ func listRecoveryAttempts(ctx context.Context, db recoveryQuerier, runID string)
 	for rows.Next() {
 		var attempt contract.RecoveryAttempt
 		var provider, executor []byte
+		var proxyConfirmedAt *string
 		if err := rows.Scan(&attempt.RunID, &attempt.StepKey, &attempt.AttemptID, &attempt.OperationID, &attempt.OperationType, &attempt.Status,
 			&provider, &executor, &attempt.BindingDigest, &attempt.Binding, &attempt.Handle, &attempt.Deadline, &attempt.StopRequestedAt, &attempt.ReleaseObservedAt, &attempt.CleanupDeadline,
-			&attempt.StartRecorded, &attempt.StopRecorded, &attempt.StopAccepted, &attempt.ExitObserved, &attempt.NotDispatched, &attempt.StartErrorCode, &attempt.ToolFailure, &attempt.Reclaimed, &attempt.WaitFailure, &attempt.IdentityConflict); err != nil {
+			&attempt.StartRecorded, &attempt.StopRecorded, &attempt.StopAccepted, &attempt.ExitObserved, &attempt.NotDispatched, &attempt.StartErrorCode, &attempt.ToolFailure, &attempt.Reclaimed, &attempt.WaitFailure, &attempt.IdentityConflict, &proxyConfirmedAt); err != nil {
 			return nil, fmt.Errorf("read original attempt: %w", err)
 		}
 		if err := json.Unmarshal(provider, &attempt.Provider); err != nil {
@@ -116,6 +118,16 @@ func listRecoveryAttempts(ctx context.Context, db recoveryQuerier, runID string)
 		}
 		if err := json.Unmarshal(executor, &attempt.Executor); err != nil {
 			return nil, fmt.Errorf("decode original executor reference: %w", err)
+		}
+		// Only the unique proof verified by attemptFactsSQL can supply this
+		// timestamp. The JSON retains the precision needed by removalSequence.
+		if proxyConfirmedAt != nil {
+			confirmed, err := time.Parse(time.RFC3339Nano, *proxyConfirmedAt)
+			if err != nil || confirmed.IsZero() {
+				attempt.IdentityConflict = true
+			} else {
+				attempt.ReleaseObservedAt = &confirmed
+			}
 		}
 		if attempt.IdentityConflict {
 			attempt.Reclaimed = false

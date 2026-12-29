@@ -36,6 +36,9 @@ type ReviewResult struct {
 // outcome only if every key has its acceptance event and all events agree
 // on the original operation and budget. Both lookup and restart use this
 // projection, with "wanted" restricting the scan to the requested IDs.
+// Before completion all keys are pending (or all already_closed). A key
+// added afterwards must repeat the one recorded outcome, including its gap.
+// Legacy keys inherit the case open at the FIRST acceptance, never a later key.
 const reviewLedgerSQL = `
  FROM (
     SELECT run_id,reconcile_id,min(operation_id) AS operation_id,count(*) AS keys,min(accepted_at) AS first_at
@@ -45,25 +48,35 @@ const reviewLedgerSQL = `
  LEFT JOIN LATERAL (
     SELECT COALESCE(max(e.seq) FILTER (WHERE e.kind='review_finished'),max(e.seq)) AS seq,
            jsonb_agg(DISTINCT e.payload->'deadline') AS deadlines,
-           min(e.payload->>'recovery_id') FILTER (WHERE e.kind='review_accepted') AS recovery_id
+           min(COALESCE(e.payload->>'recovery_id',prior.recovery_id,'')) FILTER (WHERE e.kind='review_accepted') AS recovery_id
     FROM run_events e LEFT JOIN requests k
       ON e.kind='review_accepted' AND k.request_id=e.internal_request_id AND k.operation='reconcile'
       AND k.run_id=req.run_id AND k.reconcile_id=req.reconcile_id AND k.operation_id=req.operation_id
+    LEFT JOIN run_recovery_cases prior
+      ON e.kind='review_accepted' AND NOT (e.payload ? 'recovery_id')
+      AND prior.run_id=req.run_id AND prior.operation_id=req.operation_id
+      AND prior.opened_at<=req.first_at AND (prior.closed_at IS NULL OR prior.closed_at>req.first_at)
+    LEFT JOIN run_events done
+      ON done.run_id=req.run_id AND done.kind='review_finished' AND done.payload->>'reconcile_id'=req.reconcile_id
     WHERE e.run_id=req.run_id AND e.kind IN ('review_accepted','review_finished')
       AND e.payload->>'reconcile_id'=req.reconcile_id
     HAVING count(DISTINCT k.request_id)=req.keys
       AND count(*) FILTER (WHERE e.kind='review_accepted')=req.keys
-      AND count(DISTINCT e.payload->>'recovery_id') FILTER (WHERE e.kind='review_accepted')<=1
+      AND bool_and(NOT (e.payload ? 'recovery_id') OR jsonb_typeof(e.payload->'recovery_id')='string')
+      AND count(DISTINCT COALESCE(e.payload->>'recovery_id',prior.recovery_id,'')) FILTER (WHERE e.kind='review_accepted')=1
       AND bool_and((e.payload->>'operation_id' = req.operation_id) IS TRUE)
+      AND min(e.seq) FILTER (WHERE e.kind='review_accepted')=min(e.seq)
+      AND count(*) FILTER (WHERE e.kind='review_finished')<=1
+      AND (max(done.seq) IS NOT NULL OR count(DISTINCT e.payload->>'state')=1)
+      AND bool_and((CASE
+        WHEN done.seq IS NULL THEN e.payload->>'state' IN ('pending','already_closed')
+        WHEN e.seq<done.seq THEN e.payload->>'state'='pending'
+        ELSE done.payload->>'state' IN ('confirmed','needs_review')
+          AND e.payload->>'state'=done.payload->>'state'
+          AND COALESCE(e.payload->>'gap','')=COALESCE(done.payload->>'gap','')
+      END) IS TRUE)
  ) history ON true
  LEFT JOIN run_events latest ON latest.run_id=req.run_id AND latest.seq=history.seq`
-
-// Legacy acceptances lack a case ID. Only the case open at the FIRST
-// persisted key can own that review. A replay cannot move it to a later case.
-const reviewCaseIDSQL = `COALESCE(history.recovery_id,(
- SELECT k.recovery_id FROM run_recovery_cases k
- WHERE k.run_id=req.run_id AND k.operation_id=req.operation_id AND k.opened_at<=req.first_at
- AND (k.closed_at IS NULL OR k.closed_at>req.first_at)), '')`
 
 // Decode per review so one damaged timestamp cannot stop the entire
 // recovery scan. A change of UTC offset does not change the deadline.
@@ -86,7 +99,7 @@ func lookupReview(ctx context.Context, q queryRower, run, id string) (ReviewResu
 	// unknown Run. Keep it distinguishable from a genuinely absent review.
 	var raw []byte
 	err := q.QueryRowContext(ctx, `WITH wanted AS (SELECT $1::text AS run_id,$2::text AS reconcile_id)
- SELECT req.operation_id,latest.payload->>'state',history.deadlines,COALESCE(latest.payload->>'gap',''),`+reviewCaseIDSQL+reviewLedgerSQL, run, id).Scan(&result.Operation, &result.State, &raw, &result.Gap, &result.RecoveryID)
+ SELECT req.operation_id,latest.payload->>'state',history.deadlines,COALESCE(latest.payload->>'gap',''),history.recovery_id`+reviewLedgerSQL, run, id).Scan(&result.Operation, &result.State, &raw, &result.Gap, &result.RecoveryID)
 	if err != nil {
 		return ReviewResult{}, err
 	}
@@ -123,20 +136,22 @@ func verifiedReceipt(raw []byte, digest string, observed time.Time) (contract.Re
 
 // Preserve the full audit digests, including transport result IDs. For
 // replay only, match identical observations of the same recorded call.
-// A late alias of an expired review cannot displace an active review.
+// Order rounds by their first committed acceptance. A late alias cannot
+// displace the current round, and only the chosen round needs its budget parsed.
 const priorReviewSQL = `WITH equivalent AS (
  SELECT payload->>'digest' AS digest FROM run_events
  WHERE run_id=$1 AND kind='execution_receipt_recorded' AND internal_request_id=$3
  AND (payload->'fact')-'result_id' = $4::jsonb-'result_id'
 ), candidates AS (
- SELECT e.seq,e.payload,EXISTS(SELECT FROM equivalent WHERE digest=e.payload->>'fact') AS same_fact
+ SELECT e.payload, min(e.seq) OVER (PARTITION BY e.payload->>'reconcile_id') AS first_seq,
+        EXISTS(SELECT FROM equivalent WHERE digest=e.payload->>'fact') AS same_fact
  FROM run_events e WHERE e.run_id=$1 AND e.kind='review_accepted' AND e.payload->>'operation_id'=$2
 )
  SELECT payload->>'reconcile_id',same_fact FROM candidates c
  WHERE same_fact OR (payload->>'state'='pending' AND NOT EXISTS(
    SELECT FROM run_events f WHERE f.run_id=$1 AND f.kind='review_finished'
    AND f.payload->>'reconcile_id'=c.payload->>'reconcile_id'))
- ORDER BY same_fact DESC,(payload->>'deadline')::timestamptz DESC,seq DESC LIMIT 1`
+ ORDER BY same_fact DESC,first_seq DESC LIMIT 1`
 
 // AcceptReview serializes evidence admission with receipt writes, including lost-response lookup.
 func (r Runs) AcceptReview(ctx context.Context, run, key string, b ReviewRequest) (ReviewResult, error) {
@@ -181,6 +196,14 @@ func (r Runs) AcceptReview(ctx context.Context, run, key string, b ReviewRequest
 	receipt, ok := verifiedReceipt(raw, fact, observed)
 	if !ok {
 		return result, ErrReviewEvidence
+	}
+	// Decoding into ReceiptFact can drop unknown fields. Verify the complete
+	// stored JSON and the preceding call before associating a new review key.
+	if err := confirmReceiptIn(ctx, tx, receipt); err != nil {
+		if errors.Is(err, ErrReceiptMissing) || errors.Is(err, ErrReceiptConflict) {
+			return result, ErrReviewEvidence
+		}
+		return result, err
 	}
 	// The worker may not have recorded expiry yet. The same fact always
 	// replays its own result. A new fact can only join a live budget.
@@ -228,7 +251,7 @@ func (r Runs) OutstandingReviews(ctx context.Context) ([]ReviewResult, error) {
  FROM run_events e WHERE e.kind='review_accepted' AND e.payload->>'state'='pending'
  AND NOT EXISTS(SELECT FROM run_events f WHERE f.run_id=e.run_id AND f.kind='review_finished' AND f.payload->>'reconcile_id'=e.payload->>'reconcile_id')
  )
- SELECT req.run_id,req.operation_id,req.reconcile_id,history.deadlines,`+reviewCaseIDSQL+reviewLedgerSQL+`
+ SELECT req.run_id,req.operation_id,req.reconcile_id,history.deadlines,history.recovery_id`+reviewLedgerSQL+`
  WHERE latest.payload->>'state'='pending'`)
 	if err != nil {
 		return nil, err
@@ -270,8 +293,15 @@ func (r Runs) FinishReview(ctx context.Context, v ReviewResult) error {
 		}
 		return errors.New("review outcome already recorded")
 	}
-	if v.RecoveryID != "" && v.State == "confirmed" {
-		closed, err := taskCaseClosed(ctx, tx, v)
+	if v.State == "confirmed" {
+		// The worker's snapshot predates this Run lock. Recheck the original
+		// release here. A later incident owns a separate target hold.
+		var closed bool
+		if v.RecoveryID == "" {
+			err = tx.QueryRowContext(ctx, "SELECT COALESCE(("+originalReleaseSQL+"),false) FROM runs r WHERE r.run_id=$1", v.Run).Scan(&closed)
+		} else {
+			closed, err = taskCaseClosed(ctx, tx, v)
+		}
 		if err != nil {
 			return err
 		}

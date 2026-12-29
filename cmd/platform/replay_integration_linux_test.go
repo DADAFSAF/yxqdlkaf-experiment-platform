@@ -178,7 +178,12 @@ NOT EXISTS(SELECT 1 FROM artifact_uses WHERE run_id=$1 AND released_at IS NULL)`
 
 func awaitReplay(t *testing.T, h http.Handler, id string) evaluation.Result {
 	t.Helper()
-	until := time.Now().Add(30 * time.Second)
+	return awaitReplayReport(t, h, id, 30*time.Second)
+}
+
+func awaitReplayReport(t *testing.T, h http.Handler, id string, timeout time.Duration) evaluation.Result {
+	t.Helper()
+	until := time.Now().Add(timeout)
 	for time.Now().Before(until) {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest("GET", "/api/v3/runs/"+id+"/report", nil))

@@ -61,6 +61,14 @@ func TestHTTPTaskCaseReviewIdentity(t *testing.T) {
 	if replay != a {
 		t.Fatalf("old fact lost original binding: %+v", replay)
 	}
+	// A newer alias must never move a legacy acceptance to the next incident.
+	const aliasScope = `UPDATE run_events SET payload=jsonb_set(payload,'{recovery_id}',to_jsonb($1::text))
+	 WHERE kind='review_accepted' AND internal_request_id=(SELECT request_id FROM requests WHERE idem_key='a-replayed')`
+	exec(aliasScope, "case-b")
+	if got, err := store.Review(ctx, "run", a.ID); err == nil {
+		t.Errorf("legacy incident reassigned through an alias: %+v", got)
+	}
+	exec(aliasScope, "case-a")
 	b, err := store.AcceptReview(ctx, "run", "b", second)
 	must(err)
 	if b.ID == a.ID {
@@ -101,6 +109,19 @@ func TestHTTPTaskCaseReviewIdentity(t *testing.T) {
 	}
 	exec(changeBudget, b.Deadline)
 	must(store.ValidateControlDispatch(ctx, control))
+	exec(`UPDATE run_events SET payload=jsonb_set(payload,'{deadline}','"broken"') WHERE kind='review_accepted'
+	 AND internal_request_id=(SELECT request_id FROM requests WHERE idem_key='b')`)
+	if err := store.ValidateControlDispatch(ctx, control); !errors.Is(err, ErrReceiptConflict) {
+		t.Errorf("malformed deadline should deny only this review: %v", err)
+	}
+	exec(changeBudget, b.Deadline)
+	const changeState = `UPDATE run_events SET payload=jsonb_set(payload,'{state}',to_jsonb($1::text))
+	 WHERE kind='review_accepted' AND internal_request_id=(SELECT request_id FROM requests WHERE idem_key='b')`
+	exec(changeState, "already_closed")
+	if err := store.ValidateControlDispatch(ctx, control); !errors.Is(err, ErrReceiptConflict) {
+		t.Errorf("conflicting states authorized dispatch: %v", err)
+	}
+	exec(changeState, "pending")
 	must(store.FinishReview(ctx, confirmed))
 	must(store.FinishReview(ctx, confirmed))
 	b.State = "confirmed"
@@ -109,6 +130,14 @@ func TestHTTPTaskCaseReviewIdentity(t *testing.T) {
 	}
 	b.State, b.Gap = "needs_review", "original_release_unconfirmed"
 	must(store.FinishReview(ctx, b))
+	late, err := store.AcceptReview(ctx, "run", "b-after-finish", second)
+	must(err)
+	if late != b {
+		t.Fatalf("late alias changed review outcome: %+v", late)
+	}
+	if got, err := store.Review(ctx, "run", b.ID); err != nil || got != b {
+		t.Fatalf("failed to read completed review after redelivery: %+v %v", got, err)
+	}
 	if err := store.ValidateControlDispatch(ctx, control); !errors.Is(err, ErrReceiptConflict) {
 		t.Fatalf("completed review still authorized dispatch: %v", err)
 	}

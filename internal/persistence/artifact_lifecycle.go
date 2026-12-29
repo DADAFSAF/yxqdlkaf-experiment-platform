@@ -138,9 +138,10 @@ func (s ArtifactIndex) FindBoundUse(ctx context.Context, use artifact.BoundUse) 
 		SELECT EXISTS (
 			SELECT 1 FROM artifact_uses u JOIN attempts t
 				ON t.run_id=u.run_id AND t.step_key=u.step_key AND t.attempt_id=u.attempt_id
-			JOIN artifacts a ON a.artifact_id=u.artifact_id
+			JOIN artifacts f ON f.artifact_id=u.artifact_id
 			WHERE u.run_id=$1 AND u.step_key=$2 AND u.attempt_id=$3 AND t.operation_id=$4
-				AND u.input_slot=$5 AND a.file_id=$6 AND a.version=$7 AND u.released_at IS NULL
+				AND u.input_slot=$5 AND f.file_id=$6 AND f.version=$7 AND u.released_at IS NULL
+				AND `+inputProjectSQL+`
 		)`, use.RunID, use.StepKey, use.AttemptID, use.OperationID, use.Slot, use.Ref.ID, use.Ref.Version).Scan(&found)
 	if err != nil {
 		return artifact.LifecycleRecord{}, fmt.Errorf("read active artifact use: %w", err)

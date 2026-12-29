@@ -53,7 +53,7 @@ func (r Runs) CompleteTrafficStep(ctx context.Context, c TrafficCompletion) erro
 		c.Latency != nil && !validLatencyEvidence(c) ||
 		c.Coverage != nil && (!c.Output.Valid() || c.Slot != "dataset" || !(contract.DatasetRequirement{MinRows: 1}).SatisfiedBy(c.Coverage)) ||
 		c.Comparison != nil && (!c.Output.Valid() || c.Slot != "result" || c.FailureCode != "") ||
-		c.Remote != nil && (c.AttemptID == "" || c.Remote.Step != c.StepKey || (c.Remote.TaskID == "") == (c.Remote.OperationID == "") || c.Remote.Status == "") {
+		c.Remote != nil && (!c.Remote.MatchesAttempt(c.StepKey, c.AttemptID) || c.Remote.Status == "") {
 		return errors.New("invalid traffic step completion")
 	}
 	c.FinishedAt = c.FinishedAt.UTC().Truncate(time.Microsecond)
@@ -200,12 +200,8 @@ func verifyTrafficBoundary(ctx context.Context, tx *sql.Tx, c TrafficCompletion)
 		}
 	}
 	if c.Latency != nil {
-		var verified bool
-		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM run_events e JOIN attempts a USING(run_id,step_key,attempt_id)
-     WHERE e.run_id=$1 AND e.step_key=$2 AND e.attempt_id=$3 AND e.kind='proxy_removal_confirmed'
-     AND e.observed_at<=$4 AND e.payload#>>'{absence_check,operation_id}'=a.operation_id
-     AND e.payload#>>'{absence_check,handle}'=a.external_idem_key)`, c.RunID, c.StepKey, c.AttemptID, c.Latency.RemovedAt).Scan(&verified)
-		if err != nil || !verified {
+		seq, err := removalSequence(ctx, tx, c.RunID, c.StepKey, c.AttemptID, c.Latency.RemovedAt)
+		if err != nil || seq <= 0 {
 			return errors.Join(ErrReceiptConflict, err)
 		}
 	}
@@ -475,6 +471,9 @@ func trafficEvaluationInputs(ctx context.Context, tx *sql.Tx, runID string, hasR
 		if matchesReportAdapter(steps[step], capability.LatencyAdapter, capability.NetworkLatencyRef) {
 			fault, intervention = steps[step], result
 		}
+		// A pre-existing inconsistent event must not reassign another
+		// attempt's price, verdict or handle to this step.
+		foreignTask := result.Remote != nil && !result.Remote.MatchesAttempt(step, attempt)
 		if rule := steps[step].Binding.RecordAssertion; rule != nil {
 			check := evaluation.RecordCheck{Step: step, AttemptID: attempt, Rule: *rule}
 			if result.Remote == nil {
@@ -488,6 +487,9 @@ func trafficEvaluationInputs(ctx context.Context, tx *sql.Tx, runID string, hasR
 				if !result.Skipped && !bindScoreReceipt(&check, runID, scoreRaw, report.Remote) && check.UnavailableReason == "" {
 					check.UnavailableReason = "scoring_evidence_missing"
 				}
+			}
+			if foreignTask {
+				check.UnavailableReason = "attempt_mismatch"
 			}
 			report.Assertions = append(report.Assertions, check)
 		}
@@ -503,7 +505,9 @@ func trafficEvaluationInputs(ctx context.Context, tx *sql.Tx, runID string, hasR
 				if *role == nil {
 					*role = &evaluation.ModelCallUsage{}
 				}
-				if result.Remote != nil {
+				if foreignTask {
+					recordModelUsage(usage, *role, nil, ceiling)
+				} else if result.Remote != nil {
 					recordModelUsage(usage, *role, result.Remote.Facts, ceiling)
 				}
 			}
@@ -538,7 +542,7 @@ func trafficEvaluationInputs(ctx context.Context, tx *sql.Tx, runID string, hasR
 			}
 			report.Pinned = append(report.Pinned, pin)
 		}
-		if result.Remote != nil {
+		if result.Remote != nil && !foreignTask {
 			remote := *result.Remote
 			remote.AttemptID, remote.LocalStatus, remote.LocalErrorCode = attempt, localStatus, result.FailureCode
 			report.Remote = append(report.Remote, remote)

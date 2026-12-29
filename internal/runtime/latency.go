@@ -88,10 +88,19 @@ func (d RecordedDispatch) removeLatency(ctx context.Context, op contract.Operati
 // create landed. Neither a missing rule before creation nor a late reply to
 // an earlier inspection can serve as the final absence observation.
 func orderedRemoval(events []persistence.ProxyEvent, check contract.ExecutionCall) (string, error) {
+	// The same request ID or handle is insufficient. A late receipt must
+	// repeat its own earlier call, even when another inspection is in flight.
+	issued := make(map[string]contract.ExecutionCall)
+	check = proxyAuditCall(check)
 	var start, creation, inspection string
 	var absent bool
 	for _, event := range events {
 		if call := event.Call; call != nil {
+			_, duplicate := issued[call.RequestID]
+			if event.Fact != nil || duplicate || call.RequestID == "" || !sameProxyOperation(*call, check) {
+				return "", ErrProxyRemovalPending
+			}
+			issued[call.RequestID] = proxyAuditCall(*call)
 			inspection, absent = "", false
 			if call.Action == contract.ActionStart {
 				if start != "" {
@@ -99,14 +108,14 @@ func orderedRemoval(events []persistence.ProxyEvent, check contract.ExecutionCal
 				}
 				start = call.RequestID
 			}
-			if creation != "" && call.RequestID == check.RequestID && call.Action == contract.ActionInspect && call.Handle == check.Handle {
+			if creation != "" && call.Action == contract.ActionInspect && issued[call.RequestID] == check {
 				inspection = call.RequestID
 			}
 			continue
 		}
 		f := event.Fact
-		if f == nil || start == "" {
-			continue
+		if f == nil || start == "" || f.Call.RequestID == "" || issued[f.Call.RequestID] != proxyAuditCall(f.Call) {
+			return "", ErrProxyRemovalPending
 		}
 		if s := f.Snapshot; s != nil && s.ProxyRuleMatchedAt != nil && !s.ProxyRuleMatchedAt.IsZero() && f.Call.Handle == check.Handle &&
 			(f.Call.Action == contract.ActionStop || f.Call.Action == contract.ActionInspect) {
@@ -138,4 +147,19 @@ func orderedRemoval(events []persistence.ProxyEvent, check contract.ExecutionCal
 		return "", ErrProxyRemovalPending
 	}
 	return creation, nil
+}
+
+func sameProxyOperation(call, check contract.ExecutionCall) bool {
+	return call.RunID == check.RunID && call.StepKey == check.StepKey && call.AttemptID == check.AttemptID &&
+		call.OperationID == check.OperationID && call.BindingDigest == check.BindingDigest &&
+		call.Provider == check.Provider && call.Executor == check.Executor && call.Tool == check.Tool &&
+		(call.Action == contract.ActionStart && call.Handle == "" ||
+			(call.Action == contract.ActionInspect || call.Action == contract.ActionStop) && call.Handle == check.Handle)
+}
+
+// JSON round trips preserve instants but drop Go's monotonic clock reading.
+func proxyAuditCall(call contract.ExecutionCall) contract.ExecutionCall {
+	call.Deadline = call.Deadline.UTC()
+	call.CleanupDeadline = call.CleanupDeadline.UTC()
+	return call
 }

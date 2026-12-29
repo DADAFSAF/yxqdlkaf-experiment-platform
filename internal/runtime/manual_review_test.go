@@ -3,11 +3,104 @@ package runtime
 import (
 	"context"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/capability"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/persistence"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/planner"
 )
+
+type taskReviewFixture struct {
+	ReviewStore
+	trafficRecoveryFixture
+	recoveryQueryRouter
+	attempt contract.RecoveryAttempt
+	wait    bool
+	reviews []persistence.ReviewResult
+}
+
+func (f *taskReviewFixture) RecoverySnapshot(context.Context) ([]contract.RecoveryRun, error) {
+	return []contract.RecoveryRun{{
+		RunID: "run", PlanID: "plan", Status: "needs_review", TerminalIncomplete: true,
+		Attempts: []contract.RecoveryAttempt{f.attempt},
+	}}, nil
+}
+
+func (f *taskReviewFixture) Find(context.Context, string) (planner.Snapshot, error) {
+	a := f.attempt
+	return planner.Snapshot{Execution: planner.Execution{Steps: []planner.ExecutionStep{{
+		ID: a.StepKey, Capability: capability.HTTPTaskRef, AdapterContract: a.Provider,
+		Binding: planner.ExecutionBinding{ContractDigest: a.BindingDigest, ProviderImplementation: a.Provider, ExecutorImplementation: a.Executor},
+	}}}}, nil
+}
+
+func (f *taskReviewFixture) Control(ctx context.Context, c contract.ControlCall) (contract.ControlReceipt, error) {
+	if !f.wait {
+		return f.recoveryQueryRouter.Control(ctx, c)
+	}
+	f.calls = append(f.calls, c)
+	<-ctx.Done()
+	return contract.ControlReceipt{Delivery: contract.DispatchUnknown, ObservedAt: time.Now()}, ctx.Err()
+}
+
+func (f *taskReviewFixture) FinishReview(ctx context.Context, result persistence.ReviewResult) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.reviews = append(f.reviews, result)
+	return nil
+}
+
+func TestHTTPTaskManualReviewDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name, gap string
+		reads     int
+	}{
+		{"running", "original_receipt_incomplete", 1},
+		{"expired at restart", "review_deadline_elapsed", 0},
+		{"expired during query", "review_deadline_elapsed", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := &taskReviewFixture{wait: tc.name == "expired during query"}
+				f.attempt = contract.RecoveryAttempt{
+					RunID: "run", StepKey: "record", OperationType: "start", AttemptID: "attempt", OperationID: "op",
+					Provider:      contract.Ref{ID: capability.HTTPTaskAdapter, Version: "v1"},
+					Executor:      contract.Ref{ID: capability.HTTPTaskExecutor, Version: "v1"},
+					BindingDigest: "frozen", StartRecorded: true, StopRecorded: true, StopAccepted: true, Handle: "op",
+				}
+				ledger := new(testExecutionLedger)
+				worker := &ReviewWorker{Store: f, Recovery: TrafficRecovery{
+					Plans: f, Store: f, Dispatch: RecordedDispatch{Router: f, Ledger: ledger},
+				}}
+				rt := TrafficRuntime{Parent: t.Context(), Gate: &AdmissionGate{}}
+				slot := &RunSlot{runID: "run"}
+				rt.Gate.slot.Store(slot)
+				v := persistence.ReviewResult{Run: "run", Operation: "op", ID: "review", Deadline: time.Now()}
+				if tc.reads > 0 {
+					v.Deadline = v.Deadline.Add(time.Second)
+				}
+				if err := rt.reviewOne(worker, v); err != nil {
+					t.Fatal(err)
+				}
+				if len(f.calls) != tc.reads || ledger.receipts != tc.reads || rt.Gate.slot.Load() != slot || f.finished || len(f.steps) != 0 {
+					t.Fatalf("unexpected reads or release: %+v", f.calls)
+				}
+				for _, c := range f.calls {
+					if c.Action != contract.ActionInspect || c.Handle != "op" || !c.Deadline.Equal(v.Deadline) {
+						t.Fatalf("escaped original review: %+v", c)
+					}
+				}
+				v.State, v.Gap = "needs_review", tc.gap
+				if len(f.reviews) != 1 || f.reviews[0] != v {
+					t.Fatalf("got %+v, want %+v", f.reviews, v)
+				}
+			})
+		})
+	}
+}
 
 func TestManualReviewScope(t *testing.T) {
 	original := contract.RecoveryAttempt{

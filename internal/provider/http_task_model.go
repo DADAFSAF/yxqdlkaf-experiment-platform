@@ -2,19 +2,16 @@ package provider
 
 import (
 	"encoding/json"
-	"regexp"
 	"strings"
 
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
 )
 
-var taskTrace = regexp.MustCompile("^[0-9a-f]{32}$")
-
 func taskModelFacts(fields map[string]json.RawMessage, id string, rule contract.RecordAssertion) *contract.RemoteFacts {
 	count := func(name string) *int64 {
 		var n int64
 		raw := fields[name]
-		if string(raw) == "null" || json.Unmarshal(raw, &n) != nil || n < 0 || n > 9007199254740991 {
+		if string(raw) == "null" || json.Unmarshal(raw, &n) != nil || !contract.ValidTaskMetric(n) {
 			return nil
 		}
 		return &n
@@ -45,7 +42,7 @@ func taskTraceID(fields map[string]json.RawMessage) string {
 		}
 	}
 	id := FieldText(fields["trace_id"])
-	if !taskTrace.MatchString(id) || id == "00000000000000000000000000000000" {
+	if !contract.ValidTaskTraceID(id) {
 		return ""
 	}
 	return id

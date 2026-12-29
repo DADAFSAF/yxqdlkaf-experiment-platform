@@ -89,12 +89,24 @@ func insertIntent(ctx context.Context, tx *sql.Tx, intent contract.OperationInte
 	return nil
 }
 
+// $1 is the consuming Run, f the exact artifact version. A historical output
+// inherits its producing Run's project. An upload must have its own owner.
+const inputProjectSQL = `EXISTS (
+	SELECT 1 FROM runs consumer JOIN plans cp ON cp.plan_id=consumer.plan_id
+	WHERE consumer.run_id=$1 AND cp.project_id=CASE
+		WHEN f.upload_key IS NOT NULL THEN f.upload_project_id
+		ELSE (SELECT pp.project_id FROM runs producer JOIN plans pp ON pp.plan_id=producer.plan_id
+		      WHERE producer.run_id=f.producer_run)
+	END
+)`
+
 func insertInputUse(ctx context.Context, tx *sql.Tx, intent contract.OperationIntent, input artifact.ProtectedInput) error {
 	var id string
 	err := tx.QueryRowContext(ctx, `
 		INSERT INTO artifact_uses (run_id,step_key,attempt_id,input_slot,artifact_id,bound_at)
-		SELECT $1,$2,$3,$4,artifact_id,$5 FROM artifacts
+		SELECT $1,$2,$3,$4,artifact_id,$5 FROM artifacts f
 		WHERE file_id=$6 AND version=$7 AND body_key=$8 AND sha256=$9 AND size_bytes=$10 AND availability='available'
+			AND `+inputProjectSQL+`
 		RETURNING artifact_id`, intent.RunID, intent.StepKey, intent.AttemptID, input.Slot, intent.RecordedAt,
 		input.Ref.ID, input.Ref.Version, input.Body.Key, input.Body.SHA256, input.Body.SizeBytes).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -116,8 +128,8 @@ func (r Runs) ConfirmIntent(ctx context.Context, intent contract.OperationIntent
 	rows, err := r.DB.QueryContext(ctx, `
 		SELECT a.intent_digest, COALESCE(u.input_slot,''), COALESCE(f.file_id,''), COALESCE(f.version,0),
 			COALESCE(f.body_key,''), COALESCE(f.sha256,''), COALESCE(f.size_bytes,0), u.released_at IS NOT NULL
-		FROM attempts a LEFT JOIN artifact_uses u ON u.attempt_id=a.attempt_id
-		LEFT JOIN artifacts f ON f.artifact_id=u.artifact_id
+		FROM attempts a LEFT JOIN artifact_uses u ON u.run_id=a.run_id AND u.step_key=a.step_key AND u.attempt_id=a.attempt_id
+		LEFT JOIN artifacts f ON f.artifact_id=u.artifact_id AND `+inputProjectSQL+`
 		WHERE a.run_id=$1 AND a.step_key=$2 AND a.attempt_id=$3 AND a.operation_id=$4 AND a.status='intent_recorded'
 		ORDER BY u.input_slot COLLATE "C"`, intent.RunID, intent.StepKey, intent.AttemptID, intent.OperationID)
 	if err != nil {

@@ -3,7 +3,7 @@ module github.com/DADAFSAF/yxqdlkaf-experiment-platform
 go 1.26.11
 
 require (
-	github.com/DADAFSAF/yxqdlkaf-sdk/harness-sdk/go v0.0.0-20261228124700-3358cabd6506
+	github.com/DADAFSAF/yxqdlkaf-sdk/harness-sdk/go v0.1.0
 	github.com/jackc/pgx/v5 v5.13.0
 	go.yaml.in/yaml/v3 v3.0.5
 )

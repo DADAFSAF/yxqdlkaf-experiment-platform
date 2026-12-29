@@ -7,10 +7,9 @@ import (
 	"errors"
 	"reflect"
 
-	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/planner"
-
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/evaluation"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/planner"
 )
 
 // Match the exact redacted version sent to the scorer against a preceding,
@@ -20,13 +19,22 @@ func bindScoreReceipt(check *evaluation.RecordCheck, run string, raw []byte, pre
 	if json.Unmarshal(raw, &src) != nil || src.Run != run || src.Step != check.ScoreFor || src.Attempt == "" || src.Task == "" || src.Records.Status != "available" || src.Records.Digest == "" {
 		return false
 	}
+	matched := false
 	for _, task := range previous {
-		if task.Step == src.Step && task.AttemptID == src.Attempt && task.RemoteID() == src.Task && task.Status == "succeeded" && task.LocalErrorCode == "" && task.Facts != nil && reflect.DeepEqual(task.Facts.Records, &src.Records) {
-			check.SourceAttempt, check.SourceDigest = src.Attempt, src.Records.Digest
-			return true
+		if task.Step != src.Step || task.AttemptID != src.Attempt {
+			continue
 		}
+		if matched || !task.MatchesAttempt(src.Step, src.Attempt) || task.RemoteID() != src.Task ||
+			task.Status != "succeeded" || task.LocalErrorCode != "" || task.Facts == nil ||
+			!reflect.DeepEqual(task.Facts.Records, &src.Records) {
+			return false
+		}
+		matched = true
 	}
-	return false
+	if matched {
+		check.SourceAttempt, check.SourceDigest = src.Attempt, src.Records.Digest
+	}
+	return matched
 }
 
 func (r Runs) validateScoringSource(ctx context.Context, intent contract.OperationIntent) error {
@@ -51,9 +59,11 @@ func (r Runs) validateScoringSource(ctx context.Context, intent contract.Operati
 	}
 	var raw []byte
 	err := r.DB.QueryRowContext(ctx, `
-		SELECT payload->'result' FROM run_events
-		WHERE run_id=$1 AND step_key=$2 AND attempt_id=$3 AND kind='step_finished'
-		AND payload->>'status'='succeeded'`, source.Run, source.Step, source.Attempt).Scan(&raw)
+		SELECT payload->'result' FROM (
+			SELECT payload, count(*) OVER () AS candidates FROM run_events
+			WHERE run_id=$1 AND step_key=$2 AND attempt_id=$3 AND kind='step_finished'
+		) AS original
+		WHERE candidates=1 AND payload->>'status'='succeeded'`, source.Run, source.Step, source.Attempt).Scan(&raw)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrReceiptConflict
@@ -65,6 +75,9 @@ func (r Runs) validateScoringSource(ctx context.Context, intent contract.Operati
 		return ErrReceiptConflict
 	}
 	task := *result.Remote
+	if !task.MatchesAttempt(source.Step, source.Attempt) {
+		return ErrReceiptConflict
+	}
 	task.AttemptID = source.Attempt
 	check := evaluation.RecordCheck{ScoreFor: binding.ScoreFrom.Step}
 	if !bindScoreReceipt(&check, intent.RunID, request.Body.Evidence, []evaluation.RemoteObservation{task}) {

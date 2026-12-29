@@ -7,6 +7,39 @@ import (
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/planner"
 )
 
+func TestComparisonMetricCoverageByAttempt(t *testing.T) {
+	zero, invalid, tokens, staleCost := int64(0), int64(-1), int64(14), int64(300)
+	result := Result{
+		Comparisons: []TaskComparison{{Pairs: []PairResult{{
+			Repeat: 1, A: PairSide{Step: "a", Attempt: "a1"}, B: PairSide{Step: "b", Attempt: "b1"},
+		}}}},
+		Remote: []RemoteObservation{
+			{Step: "b", AttemptID: "b1", OperationID: "job-b", Status: "succeeded",
+				Facts: &contract.RemoteFacts{ExecutionMS: &zero, CostUSDMicros: &zero}},
+			{Step: "a", AttemptID: "old", OperationID: "previous", Status: "succeeded",
+				Facts: &contract.RemoteFacts{ExecutionMS: &zero, CostUSDMicros: &staleCost}},
+			{Step: "a", AttemptID: "a1", OperationID: "job-a", Status: "succeeded",
+				Facts: &contract.RemoteFacts{ExecutionMS: &invalid, TotalTokens: &tokens}},
+		},
+		Assertions: []RecordCheck{
+			{Step: "a", AttemptID: "a1", OperationID: "job-a", Status: "failed"},
+			{Step: "b", AttemptID: "b1", OperationID: "job-b", Status: "passed"},
+		},
+	}
+	for range 2 {
+		result.evaluateComparisons()
+		group := result.Comparisons[0]
+		if group.A.Executed != 0 || group.A.ExecutionMS.Known != 0 || group.A.CostUSDMicros.Known != 0 ||
+			group.A.TotalTokens != (MetricTotal{Known: 1, Sum: tokens}) || group.B.Executed != 1 ||
+			group.B.CostUSDMicros != (MetricTotal{Known: 1}) || group.B.TotalTokens.Known != 0 {
+			t.Fatalf("crossed coverage: %+v", group)
+		}
+		if group.Comparable != 1 || group.Delta == nil || *group.Delta != 1 {
+			t.Fatalf("unmeasured cost changed verdict: %+v", group)
+		}
+	}
+}
+
 func TestComparisonNeverJoinsDifferentRepetitions(t *testing.T) {
 	side := func(step string) PairSide { return PairSide{Step: step, Attempt: "attempt-" + step} }
 	result := Result{Comparisons: []TaskComparison{{Pairs: []PairResult{

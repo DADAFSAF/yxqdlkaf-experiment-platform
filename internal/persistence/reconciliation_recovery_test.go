@@ -65,6 +65,109 @@ func reviewRecoveryDB(t *testing.T) *sql.DB {
 	return db
 }
 
+func TestReviewChecksOriginalCallAndReceipt(t *testing.T) {
+	for _, tc := range []struct{ name, damage string }{
+		{"call digest", `UPDATE run_events SET payload=payload-'digest' WHERE kind='execution_call_recorded'`},
+		{"unexpected fact field", `UPDATE run_events SET payload=jsonb_set(payload,'{fact,unexpected}','true') WHERE kind='execution_receipt_recorded'`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := reviewRecoveryDB(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			store := Runs{DB: db}
+			call := contract.ExecutionCall{
+				RunID: "run", StepKey: "step", AttemptID: "attempt", OperationID: "op",
+				RequestID: "post", Action: contract.ActionStart, Deadline: time.Now().UTC().Add(time.Second),
+				Provider: contract.Ref{ID: "http-task", Version: "v1"},
+				Executor: contract.Ref{ID: "task-http", Version: "v1"}, BindingDigest: "binding",
+			}
+			if err := store.RecordCall(ctx, call); err != nil {
+				t.Fatal(err)
+			}
+			lost := contract.ReceiptFact{Call: call, ResultID: "lost", Delivery: contract.DispatchUnknown,
+				ObservedAt: time.Now().UTC(), ErrorCode: "deadline_exceeded"}
+			if err := store.RecordReceipt(ctx, lost); err != nil {
+				t.Fatal(err)
+			}
+			req := ReviewRequest{Operation: "op"}
+			if err := db.QueryRowContext(ctx, "SELECT seq FROM run_events WHERE kind='execution_receipt_recorded'").Scan(&req.Seq); err != nil {
+				t.Fatal(err)
+			}
+			first, err := store.AcceptReview(ctx, "run", "original", req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = db.ExecContext(ctx, tc.damage); err != nil {
+				t.Fatal(err)
+			}
+			restarted := Runs{DB: db}
+			if got, err := restarted.AcceptReview(ctx, "run", "original", req); err != nil || got != first {
+				t.Fatalf("lost original acceptance: %+v %v", got, err)
+			}
+			if _, err = restarted.AcceptReview(ctx, "run", "new", req); !errors.Is(err, ErrReviewEvidence) {
+				t.Fatalf("damaged evidence accepted: %v", err)
+			}
+			var keys int
+			if err = db.QueryRowContext(ctx, "SELECT count(*) FROM requests WHERE operation='reconcile'").Scan(&keys); err != nil || keys != 1 {
+				t.Fatalf("review keys=%d err=%v", keys, err)
+			}
+		})
+	}
+}
+
+func TestReviewCommitChecksOriginalRelease(t *testing.T) {
+	db := reviewRecoveryDB(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := Runs{DB: db}
+	call := contract.ExecutionCall{
+		RunID: "run", StepKey: "step", AttemptID: "attempt", OperationID: "op",
+		RequestID: "post", Action: contract.ActionStart, Deadline: time.Now().UTC().Add(time.Minute),
+		Provider: contract.Ref{ID: "http-task", Version: "v1"},
+		Executor: contract.Ref{ID: "task-http", Version: "v1"}, BindingDigest: "binding",
+	}
+	must(store.RecordCall(ctx, call))
+	must(store.RecordReceipt(ctx, contract.ReceiptFact{Call: call, ResultID: "no-send", Delivery: contract.NotDispatched,
+		ErrorCode: "deadline_exceeded", ObservedAt: time.Now().UTC()}))
+	v, err := store.AcceptReview(ctx, "run", "key", ReviewRequest{Operation: "op", Seq: 2})
+	must(err)
+	confirmed := v
+	confirmed.State = "confirmed"
+	ensurePending := func() {
+		t.Helper()
+		if err := store.FinishReview(ctx, confirmed); !errors.Is(err, ErrReleaseUnconfirmed) {
+			t.Fatalf("confirmed without release: %v", err)
+		}
+		if got, err := store.Review(ctx, v.Run, v.ID); err != nil || got != v {
+			t.Fatalf("lost pending review: %+v %v", got, err)
+		}
+	}
+	ensurePending()
+	must(store.CompleteTrafficStep(ctx, TrafficCompletion{RunID: "run", StepKey: "step", AttemptID: "attempt",
+		FailureCode: "deadline_exceeded", FinishedAt: time.Now().UTC()}))
+	_, err = db.ExecContext(ctx, `INSERT INTO evaluations VALUES('run',true,'eval');
+	INSERT INTO run_events(run_id,seq,kind,occurred_at,payload)
+	SELECT 'run',max(seq)+1,'run_finished',now(),'{"status":"failed","evaluation_id":"eval"}' FROM run_events;
+	UPDATE runs SET status='failed',finished_at=now(),slot_released_at=now(),cleanup='{"reclaimed":true}',
+		outcome_event_seq=(SELECT max(seq) FROM run_events);
+	INSERT INTO artifact_uses(run_id) VALUES('run')`)
+	must(err)
+	ensurePending()
+	_, err = db.ExecContext(ctx, "UPDATE artifact_uses SET released_at=now() WHERE run_id='run'")
+	must(err)
+	must(store.FinishReview(ctx, confirmed))
+	must(store.FinishReview(ctx, confirmed))
+	if got, err := store.Review(ctx, v.Run, v.ID); err != nil || got != confirmed {
+		t.Fatalf("confirmed review: %+v %v", got, err)
+	}
+}
+
 func TestHTTPTaskReviewBudget(t *testing.T) {
 	db := reviewRecoveryDB(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -149,11 +252,18 @@ func TestHTTPTaskReviewBudget(t *testing.T) {
 	}
 	call.RequestID = "later"
 	later := record(contract.ReceiptFact{Delivery: contract.Dispatched, Snapshot: &contract.OperationSnapshot{RemoteStatus: "succeeded", Exited: true, CleanupPending: true}})
+	// An unreadable old budget must not block an independent, valid review.
+	const oldBudget = `UPDATE run_events SET payload=jsonb_set(payload,'{deadline}',to_jsonb($2::text))
+	 WHERE kind='review_accepted' AND payload->>'reconcile_id'=$1`
+	_, err = db.ExecContext(ctx, oldBudget, old.ID, "broken")
+	must(err)
 	next, err := store.AcceptReview(ctx, "run", "later", later)
 	must(err)
 	if next != fresh {
 		t.Fatalf("old duplicate displaced active review: %+v %+v", next, fresh)
 	}
+	_, err = db.ExecContext(ctx, oldBudget, old.ID, expired.Format(time.RFC3339Nano))
+	must(err)
 	old.State, old.Gap = "needs_review", "review_deadline_elapsed"
 	must(store.FinishReview(ctx, old))
 	must(replay.FinishReview(ctx, old))
@@ -234,7 +344,12 @@ func TestHTTPTaskReviewRestartBinding(t *testing.T) {
 		}
 	}
 	deadline := time.Now().UTC().Add(10 * time.Second).Truncate(time.Microsecond)
-	for i, id := range []string{"valid", "changed_operation", "extended_deadline", "missing_key", "missing_event", "malformed_budget"} {
+	broken := []string{
+		"changed_operation", "extended_deadline", "missing_key", "missing_event", "malformed_budget",
+		"closed_then_pending", "missing_state", "unknown_state", "conflicting_finish", "invalid_finish",
+		"orphan_confirmation", "null_case",
+	}
+	for i, id := range append([]string{"valid", "closed"}, broken...) {
 		for j, key := range []string{"first", "alias"} {
 			request := id + "-" + key
 			exec(`INSERT INTO requests(request_id,operation,idem_key,run_id,operation_id,reconcile_id) VALUES($1,'reconcile',$1,'run','op',$2)`, request, id)
@@ -248,8 +363,20 @@ func TestHTTPTaskReviewRestartBinding(t *testing.T) {
 	exec(`UPDATE run_events SET payload=jsonb_set(payload,'{deadline}',to_jsonb($1::text)) WHERE internal_request_id='valid-alias'`, deadline.In(time.FixedZone("east", 8*3600)).Format(time.RFC3339Nano))
 	exec(`DELETE FROM requests WHERE request_id='missing_key-first'`)
 	exec(`DELETE FROM run_events WHERE internal_request_id='missing_event-first'`)
+	exec(`UPDATE run_events SET payload=jsonb_set(payload,'{state}','"already_closed"') WHERE payload->>'reconcile_id'='closed'`)
+	exec(`UPDATE run_events SET payload=jsonb_set(payload,'{recovery_id}','null') WHERE internal_request_id='null_case-first'`)
+	exec(`UPDATE run_events SET payload=jsonb_set(payload,'{state}','"already_closed"') WHERE internal_request_id='closed_then_pending-first'`)
+	exec(`UPDATE run_events SET payload=payload-'state' WHERE internal_request_id='missing_state-first'`)
+	exec(`UPDATE run_events SET payload=jsonb_set(payload,'{state}','"invalid"') WHERE internal_request_id='unknown_state-first'`)
+	exec(`UPDATE run_events SET payload=jsonb_set(payload,'{state}','"confirmed"') WHERE internal_request_id='orphan_confirmation-alias'`)
+	exec(`INSERT INTO run_events(run_id,seq,kind,payload)
+	 SELECT 'run',100+n,'review_finished',jsonb_build_object('operation_id','op','reconcile_id',id,'deadline',$1::timestamptz,'state',state)
+	 FROM (VALUES (1,'conflicting_finish','confirmed'),(2,'conflicting_finish','needs_review'),(3,'invalid_finish','pending')) AS f(n,id,state)`, deadline)
 
-	for _, id := range []string{"changed_operation", "extended_deadline", "missing_key", "missing_event", "malformed_budget"} {
+	if got, err := store.Review(ctx, "run", "closed"); err != nil || got.State != "already_closed" || got.Deadline != deadline {
+		t.Fatalf("closed review must remain readable: %+v %v", got, err)
+	}
+	for _, id := range broken {
 		if _, err := store.Review(ctx, "run", id); err == nil || errors.Is(err, sql.ErrNoRows) {
 			t.Errorf("broken ledger %s read as valid or absent: %v", id, err)
 		}

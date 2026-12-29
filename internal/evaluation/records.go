@@ -64,7 +64,9 @@ func (r *Result) evaluateRecords() (Dimension, Dimension) {
 	}
 	for i := range r.Assertions {
 		check := &r.Assertions[i]
-		if score, required := scores[check.Step]; required && check.Reason != "invalid_format" {
+		// A scorer can judge an available output only. Keep the source's
+		// own diagnostic when its evidence could not be used for scoring.
+		if score, required := scores[check.Step]; required && check.canScoreOutput() {
 			task, issue := originalObservation(tasks[check.Step], check.AttemptID)
 			check.Missing = nil
 			check.Status, check.Reason = "unverified", "scoring_evidence_missing"
@@ -99,11 +101,23 @@ func (r *Result) evaluateRecords() (Dimension, Dimension) {
 	return effect, evidence
 }
 
+func (c RecordCheck) canScoreOutput() bool {
+	return c.Status == "passed" || c.Status == "failed" && c.Reason != "invalid_format"
+}
+
 func matchesScoringInput(score, source *RecordCheck, task RemoteObservation, issue string) bool {
 	return issue == "" && task.Status == "succeeded" && task.LocalErrorCode == "" &&
 		task.Facts != nil && task.Facts.Records != nil && task.Facts.Records.Status == "available" &&
 		score.SourceDigest != "" && score.SourceDigest == task.Facts.Records.Digest &&
 		source.AttemptID != "" && score.SourceAttempt == source.AttemptID
+}
+
+// MatchesAttempt checks a remote observation against its enclosing step event.
+// Older observations inherit a missing attempt ID from that event only.
+func (task RemoteObservation) MatchesAttempt(step, attempt string) bool {
+	return step != "" && task.Step == step && attempt != "" &&
+		(task.AttemptID == "" || task.AttemptID == attempt) &&
+		(task.TaskID == "") != (task.OperationID == "")
 }
 
 // RemoteID is the original task handle for either wire contract.

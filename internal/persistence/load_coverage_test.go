@@ -16,8 +16,6 @@ import (
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/planner"
 )
 
-// Exercise the actual window journal, independent request/receipt writes and
-// terminal report read. Only connection-local tables exist on this search path.
 func TestInterventionUsesFrozenAdapter(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -37,6 +35,8 @@ func TestInterventionUsesFrozenAdapter(t *testing.T) {
 	}
 }
 
+// Exercise the actual window journal, independent request/receipt writes and
+// terminal report read. Only connection-local tables exist on this search path.
 func TestTerminalLoadCoverage(t *testing.T) {
 	dsn := os.Getenv("PG_V3_TEST_DATABASE_URL")
 	if dsn == "" {
@@ -61,7 +61,10 @@ func TestTerminalLoadCoverage(t *testing.T) {
 	exec := func(stmt string, args ...any) { t.Helper(); _, err := db.ExecContext(ctx, stmt, args...); must(err) }
 	exec(`CREATE TEMP TABLE runs(run_id text, finished_at timestamptz, stop_requested boolean);
 	CREATE TEMP TABLE step_runs(run_id text, step_key text, status text, ended_at timestamptz);
-	CREATE TEMP TABLE attempts(run_id text, step_key text, attempt_id text, operation_id text, binding_digest text, intent jsonb, external_handle text, deadline_at timestamptz);
+	CREATE TEMP TABLE attempts(run_id text, step_key text, attempt_id text, operation_id text, binding_digest text, intent jsonb,
+		external_handle jsonb, deadline_at timestamptz DEFAULT now(), external_idem_key text, operation_type text DEFAULT 'start',
+		status text DEFAULT 'running', provider_ref jsonb DEFAULT '{}', executor_ref jsonb DEFAULT '{}', binding jsonb DEFAULT '{}', attempt_no int DEFAULT 1);
+	CREATE TEMP TABLE artifact_uses(run_id text, step_key text, attempt_id text, released_at timestamptz, release_reason jsonb);
 	CREATE TEMP TABLE run_events(run_id text, seq bigint, step_key text, attempt_id text, kind text, occurred_at timestamptz, observed_at timestamptz, payload jsonb, internal_request_id text, result_id text);
 	INSERT INTO runs VALUES('r',NULL,false);
 	INSERT INTO step_runs VALUES('r','load','running',NULL)`)
@@ -75,7 +78,7 @@ func TestTerminalLoadCoverage(t *testing.T) {
 	step.Binding.ContractDigest = "binding"
 	exec(`INSERT INTO attempts VALUES('r','load','a','original','binding',
 	jsonb_build_object('intent',jsonb_build_object('recorded_at',$1::timestamptz,'payload',$2::jsonb)),
-	'handle',now()+interval '1 minute')`, start, string(payload))
+	'"handle"',now()+interval '1 minute')`, start, string(payload))
 	store := Runs{DB: db}
 	origin := contract.LoadOrigin{RunID: "r", StepKey: "load", AttemptID: "a", OperationID: "original", Source: intent.Source, Metric: intent.Metric, Method: intent.Method, Endpoint: intent.Endpoint}
 	window := func(offset time.Duration) contract.LoadObservation {
@@ -101,17 +104,61 @@ func TestTerminalLoadCoverage(t *testing.T) {
 		must(store.FinishCollection(ctx, c, contract.CollectReceipt{ID: c.ID, Request: key, Read: true, Observation: &o}))
 	}
 	collect(first, "before")
-	exec(`INSERT INTO attempts(run_id,step_key,attempt_id,operation_id,binding_digest)
-	VALUES('r','fault','inject','rule','fault-binding');
-	INSERT INTO run_events(run_id,seq,step_key,attempt_id,kind,internal_request_id,payload)
-	SELECT 'r',max(seq)+1,'fault','inject','execution_call_recorded','launch',
-	'{"call":{"action":"start","request_id":"launch","run_id":"r","step_key":"fault","attempt_id":"inject","operation_id":"rule","binding_digest":"fault-binding"}}' FROM run_events`)
+	exec(`INSERT INTO attempts(run_id,step_key,attempt_id,operation_id,binding_digest,external_idem_key,external_handle,binding,provider_ref,executor_ref)
+	VALUES('r','fault','inject','rule','fault-binding','original','"original"','{"handle_scope":"proxy-rule"}',
+		'{"id":"toxiproxy","version":"v1"}','{"id":"proxy-http","version":"v1"}')`)
 	recovery := window(500 * time.Millisecond)
+	removed := recovery.Start.Add(-time.Nanosecond)
+	inspection := contract.ExecutionCall{RunID: "r", StepKey: "fault", AttemptID: "inject", OperationID: "rule",
+		Provider: contract.Ref{ID: "toxiproxy", Version: "v1"}, Executor: contract.Ref{ID: "proxy-http", Version: "v1"},
+		Action: contract.ActionInspect, RequestID: "inspect", BindingDigest: "fault-binding", Handle: "original"}
+	tx, err := db.BeginTx(ctx, nil)
+	must(err)
+	defer tx.Rollback()
+	launch := inspection
+	launch.Action, launch.RequestID, launch.Handle = contract.ActionStart, "launch", ""
+	ack := contract.ReceiptFact{Call: launch, Delivery: contract.Dispatched, ResultID: "created", StartHandle: "original", ObservedAt: removed}
+	absence := contract.ReceiptFact{Call: inspection, Delivery: contract.Dispatched, ResultID: "absent", ObservedAt: removed,
+		Snapshot: &contract.OperationSnapshot{RemoteStatus: capability.ProxyRuleAbsent}}
+	must(appendExecutionEvent(ctx, tx, launch, executionCallEvent, "", removed, map[string]any{"call": launch}))
+	must(appendExecutionEvent(ctx, tx, launch, executionReceiptEvent, ack.ResultID, removed, map[string]any{"fact": ack}))
+	must(appendExecutionEvent(ctx, tx, inspection, executionCallEvent, "", removed, map[string]any{"call": inspection}))
+	must(appendExecutionEvent(ctx, tx, inspection, executionReceiptEvent, absence.ResultID, removed, map[string]any{"fact": absence}))
+	must(appendExecutionEvent(ctx, tx, inspection, "proxy_removal_confirmed", "", removed, map[string]any{
+		"creation_evidence_request_id": "launch", "absence_check": inspection, "confirmed_at": removed,
+	}))
+	must(tx.Commit())
 	must(store.RecordLoadWindow(ctx, recovery))
 	collect(recovery, "after")
 	exec(`UPDATE runs SET finished_at=now()`)
 	fault := planner.ExecutionStep{ID: "fault", Intent: json.RawMessage(`{"load_step":"load","recovery_ms":500}`)}
-	fact := trafficStepFact{Latency: &LatencyEvidence{StableStart: start, StableEnd: recovery.End, WindowStart: recovery.Start, WindowEnd: recovery.End}}
+	fault.Binding.ContractDigest = inspection.BindingDigest
+	fact := trafficStepFact{Latency: &LatencyEvidence{RemovedAt: recovery.Start, StableStart: start, StableEnd: recovery.End, WindowStart: recovery.Start, WindowEnd: recovery.End}}
+	t.Run("restart", func(t *testing.T) {
+		completion := TrafficCompletion{RunID: "r", StepKey: "fault", AttemptID: "inject", Latency: fact.Latency, FinishedAt: recovery.End}
+		for _, valid := range []bool{true, false} {
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			if !valid {
+				if _, err := tx.ExecContext(ctx, `UPDATE run_events SET internal_request_id='other' WHERE kind='proxy_removal_confirmed'`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			attempts, err := listRecoveryAttempts(ctx, tx, "r")
+			if err != nil || len(attempts) != 2 || attempts[0].StepKey != "fault" || attempts[0].IdentityConflict || attempts[0].Reclaimed != valid {
+				t.Fatalf("restart with valid proof=%v: %+v, %v", valid, attempts, err)
+			}
+			if err := verifyTrafficBoundary(ctx, tx, completion); (err == nil) != valid {
+				t.Fatalf("completion with valid proof=%v: %v", valid, err)
+			}
+			if err := tx.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
 	check := func(t *testing.T, change string, ok bool) {
 		t.Helper()
 		tx, err := db.BeginTx(ctx, nil)
@@ -124,12 +171,12 @@ func TestTerminalLoadCoverage(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		report, err := freezeIntervention(ctx, tx, "r", map[string]planner.ExecutionStep{"load": step}, map[string]string{"load": "a", "fault": "inject"}, fault, fact)
+		report, err := freezeIntervention(ctx, tx, "r", map[string]planner.ExecutionStep{"load": step, "fault": fault}, map[string]string{"load": "a", "fault": "inject"}, fault, fact)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if ok {
-			if report.Windows.Status != "verified" || report.Windows.Rates == nil || report.Windows.Count != 2 || !report.RecoveryEnd.Equal(recovery.End) {
+			if report.Windows.Status != "verified" || report.Windows.Rates == nil || report.Windows.Count != 2 || !report.RecoveryEnd.Equal(recovery.End) || !report.RemovalConfirmedAt.Equal(recovery.Start) {
 				t.Errorf("lost verified coverage: %+v", report.Windows)
 			}
 		} else if report.Windows.Status != "unverified" || report.Windows.Rates != nil || !report.RecoveryEnd.IsZero() || !report.StableStart.IsZero() {
@@ -137,6 +184,23 @@ func TestTerminalLoadCoverage(t *testing.T) {
 		}
 	}
 	t.Run("complete", func(t *testing.T) { check(t, "", true) })
+	t.Run("creation_proved_by_match_after_timeout", func(t *testing.T) {
+		check(t, `UPDATE run_events SET seq=seq+1 WHERE seq>5;
+			INSERT INTO run_events(run_id,seq,step_key,attempt_id,kind,internal_request_id,payload)
+			SELECT run_id,6,step_key,attempt_id,kind,'delete',jsonb_build_object('call',
+				(payload->'call')||'{"request_id":"delete","action":"stop","handle":"original"}'::jsonb)
+			FROM run_events WHERE kind='execution_call_recorded' AND internal_request_id='launch';
+			UPDATE run_events SET internal_request_id='delete',payload=jsonb_build_object('fact',jsonb_build_object(
+				'call',(SELECT payload->'call' FROM run_events WHERE seq=6),
+				'result_id','created','delivery','unknown','error_code','deadline_exceeded',
+				'snapshot',jsonb_build_object('ProxyRuleMatchedAt',observed_at))) WHERE result_id='created';
+			UPDATE run_events SET payload=jsonb_set(payload,'{creation_evidence_request_id}','"delete"') WHERE kind='proxy_removal_confirmed'`, true)
+	})
+	t.Run("straddling_removal", func(t *testing.T) {
+		fact.Latency.RemovedAt = recovery.Start.Add(time.Nanosecond)
+		defer func() { fact.Latency.RemovedAt = recovery.Start }()
+		check(t, "", false)
+	})
 	t.Run("original_stream_only", func(t *testing.T) {
 		intent.Reader = contract.ObservationBinding{}
 		plain, err := json.Marshal(intent)
@@ -149,12 +213,31 @@ func TestTerminalLoadCoverage(t *testing.T) {
 			UPDATE attempts SET intent=intent #- '{intent,payload,observation_reader}'`, true)
 	})
 	for name, change := range map[string]string{
-		"early_recovery":  `UPDATE run_events SET seq=100 WHERE kind='execution_call_recorded'`,
-		"no_start":        `DELETE FROM run_events WHERE kind='execution_call_recorded'`,
-		"wrong_start":     `UPDATE run_events SET attempt_id='earlier' WHERE kind='execution_call_recorded'`,
-		"wrong_operation": `UPDATE run_events SET payload=jsonb_set(payload,'{call,operation_id}','"other"') WHERE kind='execution_call_recorded'`,
+		"foreign_creation_provider": `UPDATE run_events SET payload=jsonb_set(payload,'{call,provider,id}','"other"')
+			WHERE internal_request_id='launch' AND kind='execution_call_recorded';
+			UPDATE run_events SET payload=jsonb_set(payload,'{fact,call,provider,id}','"other"') WHERE result_id='created'`,
+		"foreign_creation_tool": `UPDATE run_events SET payload=jsonb_set(payload,'{call,tool}','{"id":"other","version":"v1"}')
+			WHERE internal_request_id='launch' AND kind='execution_call_recorded';
+			UPDATE run_events SET payload=jsonb_set(payload,'{fact,call,tool}','{"id":"other","version":"v1"}') WHERE result_id='created'`,
+		"unconfirmed_creation":  `UPDATE run_events SET payload=payload #- '{fact,start_handle}' WHERE result_id='created'`,
+		"invalid_timestamp":     `UPDATE run_events SET payload=jsonb_set(payload,'{confirmed_at}','"broken"') WHERE kind='proxy_removal_confirmed'`,
+		"no_creation_receipt":   `DELETE FROM run_events WHERE result_id='created'`,
+		"no_inspection_receipt": `DELETE FROM run_events WHERE result_id='absent'`,
+		"no_new_inspection":     `UPDATE run_events SET seq=100 WHERE result_id='created'`,
+		"delete_only":           `UPDATE run_events SET payload=jsonb_set(payload,'{fact,snapshot,RemoteStatus}','"proxy_delete_accepted"') WHERE result_id='absent'`,
+		"missing_removal":       `DELETE FROM run_events WHERE kind='proxy_removal_confirmed'`,
+		"late_removal":          `UPDATE run_events SET seq=100 WHERE kind='proxy_removal_confirmed'`,
+		"foreign_removal":       `UPDATE run_events SET payload=jsonb_set(payload,'{absence_check,binding_digest}','"other"') WHERE kind='proxy_removal_confirmed'`,
+		"wrong_handle":          `UPDATE run_events SET payload=jsonb_set(payload,'{absence_check,handle}','"other"') WHERE kind='proxy_removal_confirmed'`,
+		"wrong_inspection":      `UPDATE run_events SET internal_request_id='wrong' WHERE kind='proxy_removal_confirmed'`,
+		"future_removal":        `UPDATE run_events SET observed_at=now() WHERE kind='proxy_removal_confirmed'`,
+		"duplicate_removal":     `INSERT INTO run_events SELECT run_id,100,step_key,attempt_id,kind,occurred_at,observed_at,payload,internal_request_id,result_id FROM run_events WHERE kind='proxy_removal_confirmed'`,
+		"early_recovery":        `UPDATE run_events SET seq=100 WHERE kind='execution_call_recorded' AND internal_request_id='launch'`,
+		"no_start":              `DELETE FROM run_events WHERE kind='execution_call_recorded' AND internal_request_id='launch'`,
+		"wrong_start":           `UPDATE run_events SET attempt_id='earlier' WHERE kind='execution_call_recorded' AND internal_request_id='launch'`,
+		"wrong_operation":       `UPDATE run_events SET payload=jsonb_set(payload,'{call,operation_id}','"other"') WHERE kind='execution_call_recorded' AND internal_request_id='launch'`,
 		"after_start": `UPDATE run_events SET seq=CASE WHEN kind='execution_call_recorded' THEN 4 ELSE 5 END
-			WHERE kind='execution_call_recorded' OR (kind='collect_result' AND internal_request_id='before')`,
+			WHERE (kind='execution_call_recorded' AND internal_request_id='launch') OR (kind='collect_result' AND internal_request_id='before')`,
 		"expired_request": `UPDATE run_events SET payload=jsonb_set(payload,'{deadline}',payload->'window_end') WHERE kind IN ('collect_requested','collect_dispatched')`,
 		"wrong_dispatch":  `UPDATE run_events SET payload=jsonb_set(payload,'{binding,scope}','"other"') WHERE kind='collect_dispatched'`,
 		"wrong_result":    `UPDATE run_events SET result_id='other' WHERE kind='collect_result'`,
@@ -213,6 +296,32 @@ func TestTerminalLoadCoverage(t *testing.T) {
 		}
 		if gaps != 1 {
 			t.Fatal("restart gaps", gaps)
+		}
+	})
+	t.Run("commit_retry", func(t *testing.T) {
+		// Lose the first acknowledgement, then retry the same original inspection.
+		decide := func([]ProxyEvent) (string, error) { return launch.RequestID, nil }
+		if _, err := db.ExecContext(ctx, `DELETE FROM run_events WHERE kind='proxy_removal_confirmed'`); err != nil {
+			t.Fatal(err)
+		}
+		results := make(chan error, 2)
+		for range 2 {
+			go func() { results <- store.RecordProxyRemoval(ctx, inspection, decide) }()
+		}
+		for range 2 {
+			if err := <-results; err != nil {
+				t.Error(err)
+			}
+		}
+		result, err := db.ExecContext(ctx, `UPDATE run_events SET internal_request_id='other' WHERE kind='proxy_removal_confirmed'`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			t.Fatalf("expected one committed decision, got %d: %v", n, err)
+		}
+		if err := store.RecordProxyRemoval(ctx, inspection, decide); !errors.Is(err, ErrReceiptConflict) {
+			t.Errorf("corrupt decision reused: %v", err)
 		}
 	})
 }

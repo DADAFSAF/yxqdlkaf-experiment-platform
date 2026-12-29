@@ -60,6 +60,11 @@ func TestComparisonCollectorPublishesOnlyConsistentOriginalOutput(t *testing.T) 
 		{name: "inconsistent_counts", body: strings.Replace(body, `"missing_keys":1`, `"missing_keys":0`, 1)},
 		{name: "omitted_zero_counter", body: strings.Replace(body, `"extra_keys":0,`, "", 1)},
 		{name: "null_counter", body: strings.Replace(body, `"extra_keys":0`, `"extra_keys":null`, 1)},
+		{name: "missing_detail_count", body: strings.Replace(body, `"right_rows":0,`, "", 1)},
+		{name: "null_detail_count", body: strings.Replace(body, `"right_rows":0`, `"right_rows":null`, 1)},
+		{name: "duplicate_summary", body: strings.Replace(body, `"missing_keys":1`, `"missing_keys":0,"missing_\u006beys":1`, 1)},
+		{name: "duplicate_detail", body: strings.Replace(body, `"right_rows":0`, `"right_rows":1,"right_rows":0`, 1)},
+		{name: "duplicate_root", body: strings.Replace(body, `"differences":`, `"differences":[],"differences":`, 1)},
 		{name: "other_mapping", body: strings.Replace(body, `"type":"integer"`, `"type":"string"`, 1)},
 		{name: "invalid_integer_key", body: strings.Replace(body, `"9007199254740993"`, `"001"`, 1)},
 		{name: "truncated", body: body[:len(body)-1]},
@@ -73,6 +78,13 @@ func TestComparisonCollectorPublishesOnlyConsistentOriginalOutput(t *testing.T) 
 				requested.OperationID = "other"
 			}
 			record, counts, err := collector.Collect(t.Context(), op, requested)
+			if !tc.wrongIdentity {
+				recovered, readErr := ReadPublishedComparison(strings.NewReader(tc.body), op.Payload)
+				if tc.name == "valid" && (readErr != nil || recovered != counts) ||
+					tc.name != "valid" && !errors.Is(readErr, ErrInvalidComparisonResult) {
+					t.Errorf("recovery returned %+v, err=%v", recovered, readErr)
+				}
+			}
 			if tc.name != "valid" {
 				if !errors.Is(err, ErrInvalidComparisonResult) || workspace.published.Identity.AttemptID != "" || (tc.wrongIdentity && workspace.reads != 0) {
 					t.Fatalf("expected refusal before publication, reads=%d err=%v", workspace.reads, err)
@@ -83,6 +95,48 @@ func TestComparisonCollectorPublishesOnlyConsistentOriginalOutput(t *testing.T) 
 				workspace.published.Identity != (artifact.PublicationIdentity{AttemptID: op.AttemptID, OutputSlot: "result"}) ||
 				workspace.published.Kind != (contract.Ref{ID: "data-comparison-result", Version: "v1"}) {
 				t.Fatalf("wrong original publication: record=%+v counts=%+v error=%v", record, counts, err)
+			}
+		})
+	}
+}
+
+func TestComparisonCollectorLineOwnership(t *testing.T) {
+	// Physical line numbers can exceed row counts when JSONL includes blank lines.
+	const body = `{
+  "summary":{"left_rows":3,"right_rows":3,"left_invalid_key_rows":1,"right_invalid_key_rows":1,
+  "missing_keys":0,"extra_keys":0,"pending_keys":0,"left_duplicate_keys":0,"right_duplicate_keys":0,
+  "left_extra_duplicate_rows":0,"right_extra_duplicate_rows":0,"field_compared_keys":2,
+  "field_difference_keys":2,"field_difference_items":2},
+  "key_mapping":[{"left":"id","right":"id","type":"integer"}],
+  "invalid_key_lines":{"left":[1],"right":[2]},
+  "differences":[
+  {"key":["1"],"left_rows":1,"right_rows":1,"left_line":2,"right_line":1,"changed_fields":[{"left":"a","right":"b"}]},
+  {"key":["2"],"left_rows":1,"right_rows":1,"left_line":5,"right_line":5,"changed_fields":[{"left":"a","right":"b"}]}]}`
+	op := contract.OperationIntent{RunID: "run", AttemptID: "attempt", OperationID: "op",
+		Payload: []byte(`{"left":{"id":"lhs","version":"1"},"right":{"id":"rhs","version":"2"},"mapping":{"keys":[{"left":"id","right":"id","type":"integer"}],"fields":[{"left":"a","right":"b"}]}}`)}
+	ref := executor.ProcessRef{RunID: op.RunID, AttemptID: op.AttemptID, OperationID: op.OperationID, Handle: "original"}
+	for _, tc := range []struct {
+		name, field, replacement string
+	}{
+		{"independent sides", "", ""},
+		{"left invalid", "left_line", "1"},
+		{"right invalid", "right_line", "2"},
+		{"left reused", "left_line", "2"},
+		{"right reused", "right_line", "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &comparisonWorkspace{t: t, original: ref, body: body}
+			if tc.field != "" {
+				w.body = strings.Replace(body, tc.field+`":5`, tc.field+`":`+tc.replacement, 1)
+			}
+			collector := ComparisonCollector{Executor: w, Artifacts: w}
+			_, counts, err := collector.Collect(t.Context(), op, ref)
+			if tc.field == "" {
+				if err != nil || counts.FieldDifferenceKeys != 2 || w.published.Identity.AttemptID != op.AttemptID {
+					t.Fatalf("expected two independent differences, got %+v, %v", counts, err)
+				}
+			} else if !errors.Is(err, ErrInvalidComparisonResult) || w.published.Identity.AttemptID != "" {
+				t.Fatalf("ambiguous lines published under %+v, err=%v", w.published.Identity, err)
 			}
 		})
 	}

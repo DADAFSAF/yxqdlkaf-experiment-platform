@@ -36,7 +36,6 @@ func freezeIntervention(ctx context.Context, tx *sql.Tx, run string, steps map[s
 	report := &evaluation.LoadIntervention{LoadStep: intent.LoadStep, FaultStep: fault.ID, FailureCode: result.FailureCode, RequiredRecoveryMS: intent.RecoveryMS}
 	if v := result.Latency; v != nil {
 		report.StableStart, report.StableEnd = v.StableStart, v.StableEnd
-		report.RemovalConfirmedAt = v.RemovedAt
 		report.RecoveryStart, report.RecoveryEnd = v.WindowStart, v.WindowEnd
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT e.step_key,e.payload->'fact'
@@ -79,7 +78,17 @@ func freezeIntervention(ctx context.Context, tx *sql.Tx, run string, steps map[s
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	check, err := checkLoadWindows(ctx, tx, run, attempts, steps[report.LoadStep], report)
+	var removalSeq int64
+	if v := result.Latency; v != nil && !v.RemovedAt.IsZero() {
+		removalSeq, err = removalSequence(ctx, tx, run, fault.ID, attempts[fault.ID], v.RemovedAt)
+		if err != nil {
+			return nil, err
+		}
+		if removalSeq > 0 {
+			report.RemovalConfirmedAt = v.RemovedAt
+		}
+	}
+	check, err := checkLoadWindows(ctx, tx, run, attempts, steps[report.LoadStep], fault.Binding.ContractDigest, removalSeq, report)
 	if err != nil {
 		return nil, err
 	}

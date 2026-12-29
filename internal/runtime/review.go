@@ -94,7 +94,10 @@ func (r *TrafficRuntime) reviewOne(w *ReviewWorker, v persistence.ReviewResult) 
 				v.Gap = "original_receipt_incomplete"
 			}
 		}
-	} else {
+	}
+	// The deadline can also expire during the original task query. Only
+	// the storage recheck below gets a separate budget, never another call.
+	if ctx.Err() == context.DeadlineExceeded {
 		v.Gap = "review_deadline_elapsed"
 	}
 	verify, stop := context.WithTimeout(r.Parent, 5*time.Second)

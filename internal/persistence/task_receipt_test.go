@@ -259,11 +259,11 @@ func TestScoringSourceRequiresCommittedOriginal(t *testing.T) {
 			t.Fatalf("changed allowance: %v", err)
 		}
 	})
+	exec("ALTER TABLE run_events ADD COLUMN seq bigint")
+	exec("UPDATE run_events SET seq=1")
+	exec("CREATE TEMP TABLE evidence(run_id text,step_key text,attempt_id text,evidence_id text,artifact_id text,source_ref jsonb)")
+	exec("CREATE TEMP TABLE artifacts(artifact_id text, producer_run text,producer_step text,producer_attempt text,producer_output text,file_id text,version bigint)")
 	t.Run("report_refused_scoring", func(t *testing.T) {
-		exec("ALTER TABLE run_events ADD COLUMN seq bigint")
-		exec("UPDATE run_events SET seq=1")
-		exec("CREATE TEMP TABLE evidence(run_id text,step_key text,attempt_id text,evidence_id text,artifact_id text,source_ref jsonb)")
-		exec("CREATE TEMP TABLE artifacts(artifact_id text, producer_run text,producer_step text,producer_attempt text,producer_output text,file_id text,version bigint)")
 		exec("INSERT INTO attempts(run_id,step_key,attempt_id,status) VALUES ('r','judge','refused','not_dispatched')")
 		exec(`INSERT INTO run_events(run_id,step_key,attempt_id,kind,payload,seq) VALUES ('r','judge','refused','step_finished','{"status":"failed","result":{"failure_code":"step_not_dispatched"}}',2)`)
 		tx, err := db.BeginTx(ctx, nil)
@@ -275,6 +275,38 @@ func TestScoringSourceRequiresCommittedOriginal(t *testing.T) {
 		report, _, err := trafficEvaluationInputs(ctx, tx, "r", false, planner.Execution{Steps: []planner.ExecutionStep{judging}})
 		if err != nil || len(report.Assertions) != 1 || report.Assertions[0].UnavailableReason != "scoring_not_dispatched" || report.RunStatus != "completed" {
 			t.Fatalf("unexpected report: %+v %v", report, err)
+		}
+	})
+	t.Run("stale_source", func(t *testing.T) {
+		exec(`UPDATE run_events SET payload=jsonb_set(jsonb_set(payload,'{result,remote_task,attempt_id}','"older"'),
+			'{result,remote_task,facts,real_model_calls}','1')
+			WHERE step_key='a' AND kind='step_finished'`)
+		defer exec(`UPDATE run_events SET payload=payload #- '{result,remote_task,attempt_id}' #- '{result,remote_task,facts,real_model_calls}'
+			WHERE step_key='a' AND kind='step_finished'`)
+		if err := r.validateScoringSource(ctx, intent); !errors.Is(err, ErrReceiptConflict) {
+			t.Errorf("old observation authorized scoring: %v", err)
+		}
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		source := planner.ExecutionStep{ID: "a", Limits: map[string]int64{"model_calls": 2},
+			Binding: planner.ExecutionBinding{RecordAssertion: &contract.RecordAssertion{Version: contract.RequiredRecordsV1, Schema: "v1", Field: "items", Required: []string{"yes"}}}}
+		report, _, err := trafficEvaluationInputs(ctx, tx, "r", false, planner.Execution{
+			ModelBudget: &planner.ModelBudget{Limit: 2}, Steps: []planner.ExecutionStep{source},
+		})
+		if err != nil || len(report.Remote) != 0 || len(report.Assertions) != 1 || report.Assertions[0].UnavailableReason != "attempt_mismatch" ||
+			report.ModelUsage == nil || report.ModelUsage.Confirmed != 0 || report.ModelUsage.Held != 2 {
+			t.Fatalf("stale task included in report: %+v %v", report, err)
+		}
+	})
+	t.Run("ambiguous_source", func(t *testing.T) {
+		exec(`INSERT INTO run_events(run_id,step_key,attempt_id,kind,payload,seq)
+			SELECT run_id,step_key,attempt_id,kind,payload,3 FROM run_events WHERE step_key='a' AND kind='step_finished'`)
+		defer exec("DELETE FROM run_events WHERE step_key='a' AND seq=3")
+		if err := r.validateScoringSource(ctx, intent); !errors.Is(err, ErrReceiptConflict) {
+			t.Fatalf("ambiguous step authorized scoring: %v", err)
 		}
 	})
 	setEvidence("from-another-attempt")

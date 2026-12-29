@@ -1,14 +1,17 @@
 package bootstrap
 
 import (
+	"bytes"
 	"encoding/json"
-	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/scenario"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/config"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/capability"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/planner"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/scenario"
 )
 
 func TestHTTPTaskBinding(t *testing.T) {
@@ -63,6 +66,51 @@ func TestHTTPTaskBinding(t *testing.T) {
 		target.Model.ScoreInput = false
 		if _, err := taskMaterial(d, t.Context(), step, p); err == nil {
 			t.Fatal("unregistered recipient")
+		}
+	})
+	t.Run("cost-policy", func(t *testing.T) {
+		target := spec
+		target.Model = &config.TaskModel{
+			Calls: 2, InputFields: map[string]string{"ctx": "string"},
+			Comparison: contract.ComparisonProfile{ContextField: "ctx", Model: "m", Tools: "t", Environment: "e"},
+			Assertion:  contract.RecordAssertion{Version: contract.RequiredRecordsV1, Schema: "v1", Field: "items", Required: []string{"ok"}},
+		}
+		legacy, err := json.Marshal(config.PreviewSettings{HTTPTasks: []config.HTTPTask{target}})
+		if err != nil || bytes.Contains(legacy, []byte("simulated_cost")) {
+			t.Fatalf("default changed legacy declaration: %v", err)
+		}
+		path := filepath.Join(t.TempDir(), "binding.json")
+		load := func(raw []byte) planner.StepMaterial {
+			t.Helper()
+			if err := os.WriteFile(path, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			settings, err := config.ReadPreviewSettings(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := recordingDeployment{tasks: map[string]config.HTTPTask{"target": settings.HTTPTasks[0]}}
+			step := scenario.Step{Target: "target", Parameters: map[string]json.RawMessage{
+				"input": []byte(`{"ctx":"A"}`), "timeoutSeconds": []byte("10"),
+			}}
+			material, err := taskMaterial(d, t.Context(), step, p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return material
+		}
+		withCostPolicy := func(value string) []byte {
+			return bytes.Replace(legacy, []byte(`"model":{`), []byte(`"model":{"simulated_cost":`+value+`,`), 1)
+		}
+		original, disabled := load(legacy), load(withCostPolicy("false"))
+		simulated, reloaded := load(withCostPolicy("true")), load(withCostPolicy("true"))
+		if original.Binding.ContractDigest != disabled.Binding.ContractDigest ||
+			simulated.Binding.ContractDigest == original.Binding.ContractDigest ||
+			simulated.Binding.ContractDigest != reloaded.Binding.ContractDigest {
+			t.Fatal("cost policy was not frozen consistently across reloads")
+		}
+		if !bytes.Equal(original.Intent, simulated.Intent) || simulated.Limits["model_calls"] != 2 {
+			t.Fatal("local cost policy changed task payload or budget")
 		}
 	})
 	t.Run("model-control-fields", func(t *testing.T) {

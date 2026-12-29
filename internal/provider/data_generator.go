@@ -119,22 +119,21 @@ func (c GeneratorCollector) Collect(ctx context.Context, op contract.OperationIn
 	if err != nil {
 		return artifact.Record{}, empty, err
 	}
-	var declared struct {
-		Rows *int `json:"reported_rows"`
-	}
-	if json.Unmarshal(manifest, &declared) != nil || declared.Rows == nil || *declared.Rows < 0 || *declared.Rows > capability.ComparisonInputMaxRows {
+	var reported *int
+	if json.Unmarshal(UniqueObjectFields(manifest)["reported_rows"], &reported) != nil ||
+		reported == nil || *reported < 0 || *reported > capability.ComparisonInputMaxRows {
 		return artifact.Record{}, empty, ErrInvalidGeneratedDataset
 	}
 	body, err := c.output(ctx, ref, generatedDataset, capability.ComparisonInputMaxBytes)
 	if err != nil {
 		return artifact.Record{}, empty, err
 	}
-	coverage, err := verifiedDataset(ctx, body, intent, *declared.Rows)
+	coverage, err := verifiedDataset(ctx, body, intent, *reported)
 	if err != nil {
 		return artifact.Record{}, empty, err
 	}
 	record, err := c.Artifacts.Publish(ctx, artifact.PublicationSpec{Identity: artifact.PublicationIdentity{AttemptID: op.AttemptID, OutputSlot: "dataset"},
-		ReportedRows: declared.Rows, Kind: capability.ComparisonInputRef, OriginalName: generatedDataset}, bytes.NewReader(body), capability.ComparisonInputMaxBytes)
+		ReportedRows: reported, Kind: capability.ComparisonInputRef, OriginalName: generatedDataset}, bytes.NewReader(body), capability.ComparisonInputMaxBytes)
 	return record, coverage, err
 }
 

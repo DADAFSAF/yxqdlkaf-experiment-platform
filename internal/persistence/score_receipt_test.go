@@ -2,11 +2,11 @@ package persistence
 
 import (
 	"encoding/json"
-	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
-	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/evaluation"
 	"testing"
 
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/capability"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/evaluation"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/planner"
 )
 
@@ -31,6 +31,27 @@ func TestScoreReceiptMatchesOriginal(t *testing.T) {
 		if bindScoreReceipt(&check, "r", bad, previous) {
 			t.Fatal("mismatched score accepted")
 		}
+	}
+}
+
+func TestScoreReceiptRequiresUniqueSource(t *testing.T) {
+	records := contract.RecordEvidence{Status: "available", Digest: "digest"}
+	raw, err := json.Marshal(contract.ScoreEvidence{Run: "run", Step: "a", Attempt: "try", Task: "job", Records: records})
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := evaluation.RemoteObservation{Step: "a", AttemptID: "try", OperationID: "job", Status: "succeeded", Facts: &contract.RemoteFacts{Records: &records}}
+	other := original
+	other.OperationID = "other-job"
+	for _, observations := range [][]evaluation.RemoteObservation{{original, other}, {other, original}} {
+		check := evaluation.RecordCheck{ScoreFor: "a"}
+		if bindScoreReceipt(&check, "run", raw, observations) || check.SourceAttempt != "" || check.SourceDigest != "" {
+			t.Error("ambiguous scoring input was bound")
+		}
+	}
+	other.AttemptID = "previous"
+	if !bindScoreReceipt(&evaluation.RecordCheck{ScoreFor: "a"}, "run", raw, []evaluation.RemoteObservation{other, original}) {
+		t.Fatal("stale observation hid the original")
 	}
 }
 

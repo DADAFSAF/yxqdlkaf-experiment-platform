@@ -86,18 +86,22 @@ func TestScoringPreservesOriginalFormatFailure(t *testing.T) {
 }
 
 func TestScoringIdentityAndRequiredTrace(t *testing.T) {
+	const traceA = "0123456789abcdef0123456789abcdef"
+	const traceB = "123456789abcdef0123456789abcdef0"
 	for _, tc := range []struct {
 		name, id, attempt, trace, want string
 		comparable                     int
 	}{
-		{"distinct", "jsb", "sb", "tb", "", 1},
-		{"old_scorer_own_handle", "jsb", "sb", "tb", "", 1},
-		{"stale_scorer_without_current", "jsb", "sb", "tb", "", 1},
-		{"other_step_reuses_paired_attempt", "jsb", "sb", "tb", "reused_execution", 0},
-		{"old_scorer_original_handle", "jsb", "sb", "tb", "", 1},
-		{"reused_handle", "jsa", "sb", "tb", "a_unverified", 0},
-		{"reused_attempt", "jsb", "sa", "tb", "a_unverified", 0},
+		{"distinct", "jsb", "sb", traceB, "", 1},
+		{"old_scorer_own_handle", "jsb", "sb", traceB, "", 1},
+		{"stale_scorer_without_current", "jsb", "sb", traceB, "", 1},
+		{"other_step_reuses_paired_attempt", "jsb", "sb", traceB, "reused_execution", 0},
+		{"old_scorer_original_handle", "jsb", "sb", traceB, "", 1},
+		{"reused_handle", "jsa", "sb", traceB, "a_unverified", 0},
+		{"reused_attempt", "jsb", "sa", traceB, "a_unverified", 0},
 		{"trace_missing", "jsb", "sb", "", "b_unverified", 0},
+		{"trace_zero", "jsb", "sb", "00000000000000000000000000000000", "b_unverified", 0},
+		{"trace_invalid", "jsb", "sb", "tb", "b_unverified", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rule := contract.RecordAssertion{Version: contract.RequiredRecordsV1, Schema: "v1", Field: "items", Required: []string{"yes"}}
@@ -105,8 +109,13 @@ func TestScoringIdentityAndRequiredTrace(t *testing.T) {
 				return &contract.RemoteFacts{TraceID: trace, Records: &contract.RecordEvidence{Status: "available", Digest: "d", Fingerprints: []string{contract.RecordDigest([]byte("yes"))}}}
 			}
 			r := Result{
-				Assertions:  []RecordCheck{{Step: "a", AttemptID: "a", Rule: rule}, {Step: "b", AttemptID: "b", Rule: rule}, {Step: "sa", AttemptID: "sa", ScoreFor: "a", SourceAttempt: "a", SourceDigest: "d", Rule: rule}, {Step: "sb", AttemptID: tc.attempt, ScoreFor: "b", SourceAttempt: "b", SourceDigest: "d", Rule: rule}},
-				Remote:      []RemoteObservation{{Step: "a", AttemptID: "a", OperationID: "ja", Status: "succeeded", Facts: facts("ta")}, {Step: "b", AttemptID: "b", OperationID: "jb", Status: "succeeded", Facts: facts(tc.trace)}, {Step: "sa", AttemptID: "sa", OperationID: "jsa", Status: "succeeded", Facts: facts("")}, {Step: "sb", AttemptID: tc.attempt, OperationID: tc.id, Status: "succeeded", Facts: facts("")}},
+				Assertions: []RecordCheck{{Step: "a", AttemptID: "a", Rule: rule}, {Step: "b", AttemptID: "b", Rule: rule}, {Step: "sa", AttemptID: "sa", ScoreFor: "a", SourceAttempt: "a", SourceDigest: "d", Rule: rule}, {Step: "sb", AttemptID: tc.attempt, ScoreFor: "b", SourceAttempt: "b", SourceDigest: "d", Rule: rule}},
+				Remote: []RemoteObservation{
+					{Step: "a", AttemptID: "a", OperationID: "ja", Status: "succeeded", Facts: facts(traceA)},
+					{Step: "b", AttemptID: "b", OperationID: "jb", Status: "succeeded", Facts: facts(tc.trace)},
+					{Step: "sa", AttemptID: "sa", OperationID: "jsa", Status: "succeeded", Facts: facts("")},
+					{Step: "sb", AttemptID: tc.attempt, OperationID: tc.id, Status: "succeeded", Facts: facts("")},
+				},
 				Comparisons: []TaskComparison{{Pairs: []PairResult{{A: PairSide{Step: "a", Attempt: "a", Profile: &contract.ComparisonProfile{RequireTrace: true}}, B: PairSide{Step: "b", Attempt: "b", Profile: &contract.ComparisonProfile{RequireTrace: true}}}}}},
 			}
 			switch tc.name {
@@ -126,8 +135,44 @@ func TestScoringIdentityAndRequiredTrace(t *testing.T) {
 			if got.Comparable != tc.comparable || got.Pairs[0].Exclusion != tc.want {
 				t.Fatalf("%+v", got)
 			}
-			if tc.name == "trace_missing" && got.Pairs[0].B.Reason != "required_trace_missing" {
+			if tc.want == "b_unverified" && (got.Pairs[0].B.Reason != "required_trace_missing" || r.Assertions[1].Status != "passed") {
 				t.Fatalf("%+v", got)
+			}
+		})
+	}
+}
+
+func TestModelPairRegradePreservesSourceGap(t *testing.T) {
+	rule := contract.RecordAssertion{Version: contract.RequiredRecordsV1, Schema: "v1", Field: "items", Required: []string{"yes"}}
+	for _, reason := range []string{"source_mismatch", "missing_output", "schema_mismatch", "output_too_large"} {
+		t.Run(reason, func(t *testing.T) {
+			t.Parallel()
+			cost := int64(-1)
+			input := Result{
+				RunStatus: "failed", ThroughSeq: 12,
+				Assertions: []RecordCheck{
+					{Step: "a", AttemptID: "first", Rule: rule},
+					{Step: "score", ScoreFor: "a", Rule: rule, UnavailableReason: "scoring_not_dispatched"},
+				},
+				Remote: []RemoteObservation{{Step: "a", AttemptID: "first", OperationID: "original", Status: "succeeded",
+					Facts: &contract.RemoteFacts{Records: &contract.RecordEvidence{Status: reason}, CostUSDMicros: &cost}}},
+				Comparisons: []TaskComparison{{Pairs: []PairResult{{A: PairSide{Step: "a", Attempt: "first"}, B: PairSide{Step: "b"}}}}},
+			}
+			raw, err := json.Marshal(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := (&Worker{}).compute(t.Context(), Job{Rule: HTTPTaskRule, FixedInputs: raw})
+			if err != nil {
+				t.Fatal(err)
+			}
+			group := got.Comparisons[0]
+			if got.Assertions[0].Reason != reason || got.Assertions[1].Reason != "scoring_not_dispatched" ||
+				group.Pairs[0].A.Reason != reason || group.Comparable != 0 || group.Delta != nil {
+				t.Errorf("source=%s scorer=%s pair=%+v", got.Assertions[0].Reason, got.Assertions[1].Reason, group.Pairs[0])
+			}
+			if group.A.CostUSDMicros != (MetricTotal{}) {
+				t.Errorf("invalid cost counted: %+v", group.A.CostUSDMicros)
 			}
 		})
 	}

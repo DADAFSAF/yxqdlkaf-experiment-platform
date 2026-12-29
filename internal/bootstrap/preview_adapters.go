@@ -91,7 +91,7 @@ var previewAdapters = map[contract.Ref]previewAdapter{
 	capability.GeneratorRef: {
 		tools:    map[string]common.Tool{capability.GeneratorImplementation: common.ToolPython},
 		executor: capability.NativeExecutor,
-		resolve:  generatorMaterial, check: dataTarget,
+		resolve:  generatorMaterial, check: generatorTarget,
 		admit: dataAdmission, matches: generatorMatches,
 	},
 	capability.ComparisonRef: {
@@ -203,16 +203,8 @@ func comparisonTarget(d recordingDeployment, ctx context.Context, e planner.Exec
 	return d.checkDatasetInputs(ctx, e, s, "left", "right")
 }
 
-func loadMaterial(d recordingDeployment, ctx context.Context, step scenario.Step, provider contract.Provider) (planner.StepMaterial, error) {
-	m, err := d.load.resolve(step, provider)
-	if err != nil || len(step.Inputs) == 1 {
-		return m, err
-	}
-	var i capability.HTTPLoadIntent
-	if err = json.Unmarshal(m.Intent, &i); err != nil {
-		return m, err
-	}
-	return m, d.checkProjectFiles(ctx, d.load.targets[step.Target].ProjectID, ".js", m, i.Script, i.Template, i.MatchesTemplate)
+func loadMaterial(d recordingDeployment, _ context.Context, step scenario.Step, provider contract.Provider) (planner.StepMaterial, error) {
+	return d.load.resolve(step, provider)
 }
 
 func latencyMaterial(d recordingDeployment, ctx context.Context, step scenario.Step, provider contract.Provider) (planner.StepMaterial, error) {
@@ -223,16 +215,19 @@ func comparisonMaterial(d recordingDeployment, ctx context.Context, step scenari
 	return d.comparison.resolve(step, provider)
 }
 
-func generatorMaterial(d recordingDeployment, ctx context.Context, step scenario.Step, provider contract.Provider) (planner.StepMaterial, error) {
-	m, err := d.comparison.resolveGenerator(step, provider)
-	if err != nil || len(step.Inputs) == 0 {
-		return m, err
+func generatorMaterial(d recordingDeployment, _ context.Context, step scenario.Step, provider contract.Provider) (planner.StepMaterial, error) {
+	return d.comparison.resolveGenerator(step, provider)
+}
+
+func generatorTarget(d recordingDeployment, ctx context.Context, e planner.Execution, step planner.ExecutionStep) error {
+	if err := dataTarget(d, ctx, e, step); err != nil || len(step.Inputs) == 0 {
+		return err
 	}
-	i, err := capability.ReadGeneratorIntent(m.Intent)
+	i, err := capability.ReadGeneratorIntent(step.Intent)
 	if err != nil {
-		return m, err
+		return err
 	}
-	return m, d.checkProjectFiles(ctx, d.comparison.targets[step.Target].ProjectID, ".py", m, i.Script, i.Template, i.MatchesTemplate)
+	return d.checkProjectFiles(ctx, e.ProjectID, ".py", step, i.Script, i.Template, i.MatchesTemplate)
 }
 
 func loadMatches(step planner.ExecutionStep, current planner.StepMaterial) bool {

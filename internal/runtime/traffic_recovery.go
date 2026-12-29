@@ -232,6 +232,16 @@ func (r TrafficRecovery) recoverLatency(ctx context.Context, step planner.Execut
 	if err := BindLatencyRule(&op); err != nil {
 		return err
 	}
+	// A crash can separate the committed absence check from step completion.
+	// Closing that step needs no new control call or renewed cleanup budget.
+	if a.Reclaimed {
+		if a.ReleaseObservedAt == nil || a.ReleaseObservedAt.IsZero() || a.ReleaseObservedAt.After(time.Now()) {
+			return errors.Join(errOriginalNeedsReview, ErrProxyRemovalPending)
+		}
+		result.Latency = &persistence.LatencyEvidence{RemovedAt: *a.ReleaseObservedAt}
+		result.FailureCode = "recovery_load_unverified"
+		return nil
+	}
 	budget := time.Duration(step.Limits["control_budget_ms"]) * time.Millisecond
 	deadline := recoveryDeadline(ctx, a, budget)
 	if !time.Now().Before(deadline) {

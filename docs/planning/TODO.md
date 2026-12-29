@@ -24,25 +24,6 @@
 | 4 | 固定任务集和两组上下文，用合同服务返回评分、轨迹引用和模拟用量 | 同一任务逐对比较。缺评分、来源不符或用量缺失时能定位缺口，模拟费用不计入真实成本 | [TestHTTPTaskModelPair](../../cmd/platform/http_task_model_linux_test.go) |
 | 5 | 把已跑通的配置从隔离项目 A 复制到 B，重选目标和样本 | 引用 A 的受限文件时预检拒绝。改绑后报告只关联 B 的执行证据，原报告仍可查 | [TestK6ProjectCopy](../../cmd/platform/load_project_linux_test.go)、[TestHTTPTaskProjectRules](../../cmd/platform/task_project_fields_linux_test.go) |
 
-### 各场景共用的脚本操作
-
-已确认采用[用户上传、直接选用、复制后修改](proving-ground-v3-implementation.md#script-reuse)。上传的脚本本身就能作模板，造数不单独建设字段规则编辑器。当前[文件选择器](../../../yxqdlkaf-platform-console/frontend/src/features/experiment/CapturePicker.vue)已有选择、下载、上传和追加版本操作。
-
-- [x] Console 已支持「复制并修改 → 另存并选用」。[浏览器用例](../../../yxqdlkaf-platform-console/frontend/browser-tests/experiment/script-copy.spec.mjs)通过接口替身验证读取指定版本、取消、同名另存、失败保留草稿、丢回执同键重试和只替换当前步骤。真实存储与历史 Run 验证见下项。
-- [ ] 用第一项验证多脚本复用。场景 A 上传生成脚本与只读导出脚本，场景 B 直接选用两份。再让 B 只修改生成脚本的副本，导出脚本继续共用。核对原场景不变，两轮报告均能追溯实际使用的文件。
-- [ ] 实施[单步一个入口、多个依赖文件](proving-ground-v3-implementation.md#script-entry)。验证无依赖时沿用原操作，带依赖时只启动一个入口，依赖缺失或冲突时不启动，追加文件版本后仍能查回原计划绑定。
-- [ ] 实施[单文件与脚本集](proving-ground-v3-implementation.md#script-sets)。确认复制整套后只修改入口，未改依赖保持共用，原场景与历史演练不变。
-- [ ] 实施[公共与项目私有两种范围](proving-ground-v3-implementation.md#script-scope)。验证两个项目直接引用同一公共版本、复制到本项目再改、拒绝跨项目私有依赖、按使用项目核对执行目标与权限。现行接口仍限同项目。
-- [ ] 实施[脚本更新、逻辑删除与恢复](proving-ground-v3-implementation.md#script-lifecycle)。两个场景引用同一公共脚本，仅一个主动更新。核对另一个场景和历史 Run 仍能读取原版，删除后新配置不可选，恢复后原引用不变。
-- [ ] 按[三个页面的分工](proving-ground-v3-implementation.md#script-links)完善现有入口。资产管理维护脚本和标签，场景配置复用文件选择器，演练报告查看和下载当次实际使用的脚本。核对同名区分、改标签后引用不变、项目隔离和原版本回查。
-- [ ] 按[用户脚本执行标准](proving-ground-v3-implementation.md#script-execution-standard)落实受限执行与目标授权，使合规的新脚本无需逐份改部署配置。当前造数和压测仍校验登记摘要，副本保存成功不代表可以执行。
-- [x] 脚本另存记录直接来源，选中副本可查看并下载原版本。[隔离 PostgreSQL 测试](../../cmd/platform/script_copy_linux_test.go)覆盖跨项目拒绝、同键改来源、原脚本追加、重启查回和源文件不可用。Console 使用接口替身验证回执核对与刷新后下载。两端尚未在真实环境联合验收。
-
-- [x] [工具枚举与安装前检查](proving-ground-v3-implementation.md#script-dependencies)。目录、预检及收单复核拒绝不支持的工具绑定。独立只读命令区分可复用、确认缺失和拒绝，安装失败或状态不明不能按缺失处理。
-- [ ] 仅枚举内 Python 包计划自动补齐，尚未接入。原生工具仍由使用者预装。固定版本和可信源由平台维护，冻结前仅对确认缺失的包进行准备。准备后复查，失败不得启动或覆盖已有环境。
-
-脚本专题第六项已确定枚举准入和安装前检查规则。实际自动安装及验收进度以上述复选框为准。
-
 <a id="sample-chain-batches"></a>
 
 ### 第一项的改动批次
@@ -71,7 +52,10 @@
 - [跨进程恢复](../../internal/runtime/dataset_restart_process_test.go)在独立 Go 子进程内用测试汇总调用正式采集与核验路径，写入隔离 PostgreSQL 后、提交步骤前退出。另一进程用 `TrafficRecovery.Sweep` 复读本地文件。缺失、损坏均保留未决，恢复原内容后只核对原记录，保留一份汇总及一条核验记录，步骤仍为 `recovery_result_unconfirmed`。计划、进程组释放和终态写入使用替身。
 - [对账取消](../../internal/runtime/data_comparison_test.go)在解析完成后送入取消信号，确认当轮未释放、未清理，下一轮核验原版本并在提交后清理。造数和压测恢复的持久化用例另验证过期、清理中和未纳入备份的文件不可重新放行。
 
-待验收项包括 Linux 正式 Executor 与进程组、平台服务整体重启、真实商城目标及从页面到固定报告的三组操作。跨项目拒绝本次只复核生产路径，未重复已验证的单项测试。全量、竞态与联合验收均未执行，第四批仍未完成。
+- [样本对账证据复核](../../internal/evaluation/sample_chain_test.go)经评测 Worker 入口验证初评和重评。14 个分支通过，涵盖错绑、缺证、未齐、并列回放乱序、超时、中断、过期及旧报告兼容。Console 的 `sample-chain.spec.mjs` 两个定向用例验证未放行、未下发、恢复结果未确认、固定版本查回与跨 Run 切换。评测存储和页面接口使用替身。
+- [回放与对账联合判定](../../internal/evaluation/sample_chain.go)补查了初评和重评的优先顺序。已核实的 HTTP 差异不能由对账一致抵消。原回执不齐、结果未知或对账行数与来源不符时不能判通过。22 个受影响的定向分支通过，包含并列回放、取消及超时后的固定输入。此处用存储和文件读取替身，未重跑实机或跨进程验收。
+
+待验收项包括 Linux 正式 Executor 与进程组、平台服务整体重启、真实商城目标及从页面到固定报告的三组操作。跨项目拒绝沿用已有单项记录。本轮仅做定向验证，全量、竞态与联合验收集中到最后一批，未将本轮离线验证计为联合验收。
 
 ### 第一项怎么跑
 
@@ -82,6 +66,50 @@
 3. **区分未齐和错误。** 一轮让导出结果未齐，确认没有提前生成对账结论。另一轮让导出结果齐备，7 条记录中重复键 6、缺少键 7，确认总数相同仍能查出两项差异。
 
 每项留下可复制的场景版本、所需绑定、输入引用、Run、固定报告版本和异常分支证据。标明合同替身或本机工具，换目标时重新预检。若只能通过测试代码组装，记下具体缺少的页面字段或接口，不把测试通过当作页面已跑通。
+
+[对账重评定向测试](../../internal/evaluation/sample_chain_test.go)覆盖有步骤链、独立对账和旧报告。无键异常时，两侧各 7 行仅比较 6 行不能判为一致。缺失键数为负、零重复键却有额外重复行时也显示未核实，保留原始计数。
+
+[对账采集定向测试](../../internal/provider/data_comparison_result_test.go)核对每个差异键的左右行数。缺失或 null 不能代替明确的零。同一侧的无效键行不能参与字段差异比较，两个差异键不能引用同一侧同一行。左右文件可使用相同行号，空行不计入记录数。
+
+[造数清单](../../internal/provider/data_generator_test.go)中 `reported_rows` 必须明确且唯一，显式零仍是有效自报值。对账文件的顶层、摘要和差异明细均拒绝重复字段。首次采集与已发布文件读回复用相同校验，本次未启动完整服务。
+
+### 第二项的补证与查回
+
+按 [PG-09](proving-ground-v3-implementation.md#pg-09) 和[待核对的收尾入口](proving-ground-v3-implementation.md#v3-review-handoff)检查通用 HTTP 任务。
+
+- **受理与重启。** [隔离库测试](../../internal/persistence/reconciliation_recovery_test.go)核对新键引用的原调用及完整回执。原调用摘要缺失、回执正文多出未登记字段时拒绝关联新键。已受理请求仍可按原键查回同一核对 ID 和截止时间。并发合并、受理中断回滚、过期后重复投递和同一操作的不同异常分别复验通过。
+- **查询与释放。** [运行时测试](../../internal/runtime/manual_review_test.go)使用可控时钟和查询替身。重启时核对已过期则零调用，查询过程中到期则保留本次只读查询记录。两者均标记核对超时。取消已受理但仍在运行时保持待核对，保留执行槽，不补发启动或停止。
+- **补证记录一致性。** 隔离 PostgreSQL 18 复核查回、重启扫描及[派发前检查](../../internal/persistence/task_case_review_test.go)。状态或归属冲突时不派发，已结束的核对收到重复请求仍返回原结果。旧轮次时间损坏不阻断有效轮次。4 组定向测试通过，重启以重建存储对象及重新扫描已提交记录验证。
+- **验收边界。** 本次只验证受影响的补证逻辑。原启动次数、失联定位及进程重启沿用 PG-09 已有隔离记录。真实远端独立计数、现场释放证据及联合验收仍待交付时核验。
+
+### 第三项的延迟撤销与带压恢复
+
+按 [PG-08.1 至 PG-08.4](proving-ground-v3-implementation.md#pg-08-1) 复核本机持续发压和代理延迟干预。
+
+- **发压与注入。** 沿生产代码检查前置失败跳过、稳定负载放行、断流撤销许可和独立清理预算。监控沿用窗口缺测与错误率止损事件。本轮未修改这些入口。
+- **撤销与恢复。** [撤销凭据](../../internal/persistence/proxy_removal.go)按原尝试核对创建证据、后续独立查询和查无原规则的回执。最后一次看到规则后只允许一份有效确认，再次看到原规则会使更早的确认失效。恢复样本须在确认后入账，窗口起点不得早于提交返回时间。缺失样本不推翻已核实的解除事实。
+- **定向复验。** [TestTerminalLoadCoverage](../../internal/persistence/load_coverage_test.go) 在隔离 PostgreSQL 18 验证时间边界、错绑、重复提交、超时后命中证据、采集中断与报告冻结。[TestHTTPTaskEffectTime](../../internal/persistence/task_receipt_test.go) 验证同一重启查询的通用 HTTP 任务分支。
+- **并发与中断。** [TestProxyRemovalRestart](../../internal/persistence/proxy_restart_test.go) 验证行锁等待超时、两个独立连接争用同一 Run、新进程只读查回原确认时间，以及规则再次出现后重新撤销并核实。[TestInterventionRestartAtDispatchBoundary](../../internal/runtime/load_intervention_test.go) 验证已提交解除时重启不再发请求，缺少有效确认且预算耗尽时保留待核对。完整服务重启、真实商城带压与联合验收仍待验证。
+
+### 第四项的固定任务与上下文对照
+
+按 [PG-11.2](proving-ground-v3-implementation.md#pg-11-2) 至 [PG-11.4](proving-ground-v3-implementation.md#pg-11-4) 复核任务查询、独立判据和分组统计。
+
+- **回执与用量。** [本机 HTTP 合同测试](../../internal/provider/http_task_model_test.go)分别验证明确零、缺测、数值越界和重复计量字段。模拟金额由[目标登记](proving-ground-v3-implementation.md#pg-11-1)中的 `model.simulated_cost` 控制，默认关闭。已验证返回相同顶层金额的被测任务和评分任务并行查询时，开启开关的目标不保存费用与对应的证据映射，其余目标保留原金额。调用数、Token 和原评分记录保留。[绑定测试](../../internal/bootstrap/http_task_test.go)覆盖默认值、变更及重新加载。
+- **评分输入归属。** [隔离 PostgreSQL 测试](../../internal/persistence/task_receipt_test.go)验证评分前复读原步骤。已写明的执行尝试必须匹配，同一尝试的多份完成记录不能放行。历史错配结果不进入本轮计量，保留该侧额度。旧记录仅在缺少内层执行编号时沿用原步骤事件的编号。
+- **独立评分与配对。** [评分复算](../../internal/evaluation/scoring_test.go)保留来源不符、缺输出、结构不符和超限的原始原因，评分未下发另列。必需轨迹缺失或无效时排除配对，保留原断言。[计量覆盖](../../internal/evaluation/comparison_test.go)按冻结 Attempt 统计，缺测不补零，也不借用旧任务的费用。
+- **中断与恢复。** 过期和取消的查询均未发出请求。重建客户端后只查一次原任务。[并行复算](../../internal/evaluation/worker_test.go)从各自固定输入读取结果。此次为分段定向验证，未重启完整服务，未做页面、真实评分服务与数据库的联合验收。
+
+### 第五项的跨项目复制
+
+- **确认计划已保存。** 按 [POST /plans 合同](proving-ground-v3-implementation.md#scenario-version-flow)，复制配置后冻结计划和原样重发刷新计划都只接受 201。浏览器替身已验证，200、202 即使返回完整计划信息也不会用于发起演练。201 仍需核对步骤绑定或重发来源和当前运行状态。
+
+- **核对冻结目标。** 点击核对时，Console 按步骤对照冻结计划中的目标 ID 与本次预览请求。填写了本次目标就按覆盖值核对，否则按场景目标核对。目标不符时指出步骤并暂停提交，重新核对一致或重新冻结后可继续。浏览器替身已覆盖两种错配、重新查回和换项目清空覆盖。
+
+- **保存副本与修订。** Console 仅在收到 201 并核对直接来源场景 ID、版本和源 Run 后接受保存回执。按场景另存不沿用更早的 Run，修订副本保留原来源。旧会话缺少来源时先查回编辑基线。已用浏览器和接口替身验证跨项目另存、来源缺失或错配、刷新恢复、超时不写入与重复点击只提交一次。
+- **换项目并重新预检。** Console 切换项目时清空原目标、目标覆盖、文件选择和重置配置，保留步骤关系。后端按新项目检查目标，再读取脚本、参数模板和样本。[压测与造数定向测试](../../internal/bootstrap/project_copy_test.go)验证目标不符时不读取旧项目文件，重新绑定后可冻结，收单复核保留超时、取消原因。
+- **执行前核对输入。** [隔离 PostgreSQL 测试](../../internal/persistence/project_input_test.go)验证上传文件按上传项目核对，历史产物按生产 Run 的计划核对。归属不符时整笔登记回滚，重连后也不能确认或打开错配的文件。恢复正确归属后可按原 Attempt 读取。
+- **查回原报告。** 隔离库中用两份固定报告并行查回，验证相同步骤名、文件版本号和内容摘要不会混用证据。[Linux k6 用例](../../cmd/platform/load_project_linux_test.go)已补充先执行 A、从原 Run 复制到 B、改绑并执行 B、双向查回报告与证据。本批仅交叉编译该用例。真实重启、Console 与两个执行目标的联合验收留到最后一批。
 
 ### 实机和交付时还缺什么
 
@@ -218,7 +246,7 @@
 
 1. **大数据专项。** [PG-10 / T13](proving-ground-v3-implementation.md#pg-10) 单独实施。通用数据对比、造数和回放仍在首版内。
 2. **完整数据血缘和独立评分框架。** 手册“⑨ 数据与评测”保留后续设计。当前可沿 Run、步骤和产物引用追查证据，已有[固定报告重评](proving-ground-v3-implementation.md#reassessment-evidence-snapshot)。跨运行追踪样本的全部消费者、评估规则变更影响和通用评分器插件仍需另定范围。
-3. **专业页面和监控声明。** 手册“统一前端的页面分工与交互验收”列出负载曲线、故障范围与撤销条件、录制过滤与响应映射、脚本选择与复用、运维环境核对、AI 评分器和数据质量配置。已有部分专用控件及[页面 YAML](../../../yxqdlkaf-platform-console/frontend/src/features/experiment/pages.yaml)。指标、采集、面板、验收规则及其引用的完整解析和验证仍有缺口。 [专题 3.2](proving-ground-v3-phases-and-warmup.md#monitor-metrics) 已确认页面 YAML 选择重点指标，其余本轮适用、已登记且允许展示的指标自动进入「更多指标」。通用展示尚未实施。
+3. **专业页面和监控声明。** 手册“统一前端的页面分工与交互验收”列出负载曲线、故障范围与撤销条件、录制过滤与响应映射、运维环境核对、AI 评分器和数据质量配置。已有部分专用控件及[页面 YAML](../../../yxqdlkaf-platform-console/frontend/src/features/experiment/pages.yaml)。指标、采集、面板、验收规则及其引用的完整解析和验证仍有缺口。 [专题 3.2](proving-ground-v3-phases-and-warmup.md#monitor-metrics) 已确认页面 YAML 选择重点指标，其余本轮适用、已登记且允许展示的指标自动进入「更多指标」。通用展示尚未实施。
 4. **配置变更影响检查。** [风险检查方案](proving-ground-v3-implementation.md#怎样判断一份变更的风险)要求核对 Git 声明、库内场景和在途运行，比较新旧有效计划并回放样本。已有架构门禁和场景版本对比只覆盖其中一部分。
 5. **执行与存储扩展。** [固定并发名额](proving-ground-v3-implementation.md#execution-timeouts)继续沿用，动态伸缩留待后议。外部观测系统和对象存储按后续需求评估。现有 PostgreSQL 与本地产物目录继续使用。
 6. **跨平台工作台与硬件。** [数据归属及职责](proving-ground-v3-implementation.md#proving-ground-data)附近明确延后跨平台工作台。现有演练工作台已交付页面。具身智能、硬件、仿真器、传感器轨迹和设备侧安全停机另行设计。

@@ -1,5 +1,143 @@
 # 练兵场错误记录
 
+## 代理撤销证明因时区不同被拒绝
+
+- **复现**　在隔离 PostgreSQL 上运行 `go test -race -count=1 ./internal/persistence -run '^TestProxyRemovalRestart$'`。将检查请求的期限换成同一时刻的 UTC+8 表示，修复前返回 `conflicting execution receipt`。
+- **原因与修复**　请求和回执按 UTC 保存，撤销证明嵌入了本地时区的期限，导致 JSONB 中的完整调用不相等。现在写证明前也将期限转成 UTC，保留原操作、回执和先后顺序的全部校验。
+- **复验**　重启读回和并发确认通过。Linux 上用 k6 1.0.0、隔离库和代理合同服务复跑 `go test -race -count=1 ./cmd/platform -run '^Test(HTTPLoadPreview|ProxyRuleContract|K6InterventionContract)$'` 通过。预检夹具先从原库完成准入恢复扫描，避免未初始化的门禁提前返回 503。
+
+## 串行样本回放的报告等待时间不足
+
+- **复现**　Linux 隔离库和真实 Python、mitmdump、DuckDB 下，`TestProjectSampleChain` 和 `TestSingleRunSampleChain/pending` 在连续启动多个回放进程时曾超过单次回放的 30 秒等待时间，测试提前取消了仍在运行的任务。
+- **修复与复验**　仅将样本链测试等待报告的时间上限设为 90 秒，生产步骤与 Run 时限不变。两组测试用 `go test -race -count=1 ./cmd/platform -run '^Test(ProjectSampleChain|SingleRunSampleChain)$'` 复验通过。
+
+## 造数与对账 · 重复计数被后一个值覆盖
+
+- **复现命令**　`go test ./internal/provider -count=1 -run '^(TestGeneratorManifestCount|TestComparisonCollectorPublishesOnlyConsistentOriginalOutput)$/^(explicit_zero|duplicate.*|escaped_duplicate|missing|null|wrong_case|valid)$'`。
+- **结果与原因**　修复前 6 个分支失败。结构体解码把重复的字段覆盖成最后一个值，也会将大写的 `REPORTED_ROWS` 视作清单要求的字段。无效清单仍触发数据集读取和发布，对账结果中的重复字段在原始采集和已发布文件读回时都被接受。
+- **修复与复验**　清单按唯一且精确的 `reported_rows` 取值，显式零和实际行数分开保存。对账文件在解码前检查 UTF-8 和嵌套对象的字段唯一性。10 个定向分支通过，无效清单只读一次，未读取数据集。已发布文件的复验使用内存读取器。
+
+## 对账采集 · 缺失明细计数或同一输入行被重复归属
+
+- **复现命令**　`go test ./internal/provider -count=1 -run '^TestComparisonCollector(PublishesOnlyConsistentOriginalOutput|LineOwnership)$/(valid|missing_detail_count|null_detail_count|independent_sides|left_invalid|right_invalid|left_reused|right_reused)$'`。
+- **结果与原因**　修复前 6 个异常用例均发布了结果。缺失和 null 的单侧行数被当作明确的零。左右差异行号只检查正数，未排除本侧无效键行和其他差异键已引用的行。
+- **修复与复验**　两侧行数都须显式给出，允许一侧为零。按输入侧分别记录已占用的物理行号，保留空行造成的行号间隔。正常采集和重启查回共用此校验。8 个定向分支通过，异常输出均未进入产物发布。
+
+## 对账重评 · 缺少步骤链时计数不完整仍显示通过
+
+- **复现命令**　`go test ./internal/evaluation -run '^TestSampleComparisonEvidence$/(standalone_short_coverage|legacy_incomplete_count|legacy_extra_duplicate_rows)$' -count=1`。
+- **结果与原因**　修复前三例均误报 `compared_datasets_match`。独立对账和旧报告没有步骤链，代码在核对计数之前就返回了。两侧各 7 行只比较 6 行、缺失键数为负、没有重复键却有额外重复行，都能绕过校验。
+- **修复与复验**　先校验冻结计数，再判断步骤和回放证据。三个反例均返回未核实，保留原始计数和 Run 状态。有效的独立对账和旧报告仍能通过。
+
+## 跨项目复制 · 拒绝错误目标前已读取原项目文件
+
+- **背景与命令**　压测、造数场景切换项目，保留旧目标和旧脚本。执行 `go test ./internal/bootstrap -run '^TestCopyChecksTargetBeforeOpeningFiles$' -count=1`。
+- **结果与原因**　两个分支均显示 `project reads=[shop]`。解析候选工具时直接按目标登记的项目读取文件，晚于读取才核对场景项目。收单时文件查询取消或超时也会被归为绑定变化。
+- **修复与复验**　目标通过校验后，按场景项目读取并校验脚本和参数模板。目标不符时零读取，文件不符时定位到输入槽，取消和超时原样传递。上述用例与冻结、收单定向回归通过。
+
+## 跨项目复制 · 执行登记缺少输入归属复核
+
+- **背景与命令**　在隔离 PostgreSQL 中直接测试执行登记，向不同项目的 Run 传入原文件及正确摘要。执行 `go test ./internal/persistence -run '^TestProjectInputOwnership$' -count=1`。
+- **结果与原因**　上传文件与历史产物均出现 `foreign input at intent write: <nil>`。正常预检已有项目检查，执行登记只核对文件版本、正文和可用状态。
+- **修复与复验**　登记、提交确认、执行读取共用项目归属条件。隔离库验证跨项目拒绝、整笔回滚、重连复核、取消、超时及恢复通过。两份报告并行查回和原有数据集消费者隔离用例通过。
+
+## PG-11.2 · 合同服务把模拟金额写进正式费用字段
+
+- **背景与命令**　让被测目标和评分目标返回同一个顶层金额及通用证据别名。执行 `go test ./internal/provider -run '^TestRegisteredSimulatedCost$' -count=1 -v`。
+- **结果与原因**　两个模拟目标都触发 `simulated price retained in usage or mapped evidence`。此前仅靠替身不填真实费用字段，无法识别已填入的模拟金额。
+- **修复与复验**　按目标登记 `model.simulated_cost`，在取证和计量前去除费用。普通任务、评分任务的四个并行分支及 `TestHTTPTaskBinding/cost-policy` 通过。省略和显式关闭的绑定一致，开启后请求正文和预算保持原值。
+
+## PG-11.3 · 评分可能引用旧尝试或不唯一的完成记录
+
+- **背景与命令**　在临时 PostgreSQL 中保留原外层步骤，替换内层执行编号或写入两份完成记录。执行 `go test ./internal/persistence -run '^(TestScoringSourceRequiresCommittedOriginal|TestScoreReceiptRequiresUniqueSource|TestScoreReceiptMatchesOriginal)$' -count=1 -v`。
+- **结果与原因**　先后复现 `old observation authorized scoring`、`ambiguous step authorized scoring` 及 `ambiguous scoring input was bound`。查询取首行，随后用外层编号覆盖已写明的内层编号。报告绑定也会提前接受首个匹配项。
+- **修复与复验**　校验执行归属后才能补齐缺省编号。评分只接受唯一来源，历史错配的用量保留原额度，评分请求单独复制记录指纹。隔离库定向用例、正反顺序绑定和 `TestScoreBindsOnlyCommittedOriginal` 通过。
+
+## PG-11.2 · 重复计量字段导致原任务释放证明丢失
+
+- **背景与命令**　原任务已确认释放，费用或用量完整标记出现两次。执行 `go test ./internal/provider -run '^TestModelTaskUsageCoverage$/^duplicate_' -count=1 -v`。
+- **结果与原因**　两例均返回 `unconfirmed HTTP task reply`。原任务查询按控制字段的规则解析可选计量值，导致整条观察失效。
+- **修复与复验**　仅模型任务原句柄查询将重复的计量项记为缺测。完整标记重复时不采信用量。身份、状态、释放仍须唯一。`TestModelTaskUsageCoverage`、`TestModelTaskTraceFromReleasedOriginal`、`TestScoreRequestOriginal` 和 `TestModelInspectionAfterInterruption` 通过。
+
+## PG-11.3 · 未执行的评分步骤覆盖原输出缺口
+
+- **背景与命令**　原输出来源不符，评分未下发。执行 `go test ./internal/evaluation -run '^TestModelPairRegradePreservesSourceGap$/^source_mismatch$' -count=1 -v`。
+- **结果与原因**　被测侧显示 `scoring_evidence_missing`。存在评分配置时，评测器覆盖了原输出的取证结果。
+- **修复与复验**　仅对可评分的原输出应用外部评分。原输出与评分步骤分别显示原因。`TestModelPairRegradePreservesSourceGap`、`TestBoundScorerVerdicts` 和 `TestScoringPreservesOriginalFormatFailure` 通过。
+
+## PG-11.4 · 固定报告复算接纳无效轨迹与计量值
+
+- **背景与命令**　执行 `go test ./internal/evaluation -run '^(TestScoringIdentityAndRequiredTrace|TestModelPairRegradePreservesSourceGap)$/^(trace_zero|trace_invalid|source_mismatch)$' -count=1 -v`。
+- **结果与原因**　全零或过短的必需轨迹仍得到 `Comparable:1`，负费用得到 `Known:1 Sum:-1`。复算只检查字段是否存在。
+- **修复与复验**　Provider 和分组统计共用轨迹、整数范围校验。无效耗时不能单独证明已执行。原始计费缺测与真实零费用分开计数。`TestScoringIdentityAndRequiredTrace`、`TestModelPairRegradePreservesSourceGap`、`TestHTTPComparisonRecomputesPinnedEvidence` 和 `TestComparisonMetricCoverageByAttempt` 通过。
+
+## PG-08.5 · 样本对账未覆盖全部键仍显示匹配
+
+- **背景与命令**　构造两侧各有 7 行、只比较 6 个键且没有单列差异的固定报告，另构造造数状态与实际条数相反、字段差异项与键数不符的记录。执行 `go test ./internal/evaluation -run '^TestSampleComparisonEvidence$' -count=1 -v`。
+- **结果与原因**　修复前 4 组异常得到 `compared_datasets_match`。原判定核对了左右总行数，但没有核实无差异时的键覆盖范围，也没有比对部分造数标记与已核实条数。
+- **反向复核**　执行 `go test ./internal/evaluation -run '^TestSampleComparisonEvidence$/^negative_' -count=1 -v`。固定摘要中缺失键数为负会绕过覆盖核对，匹配数为负且差异数为正还会误报 `replayed_http_status_changed`。
+- **修复与复验**　混合样本链分别核对对账和回放计数，校验键覆盖、差异项和造数状态。6 组矛盾输入均返回未证实，已核实的重复、缺失和 HTTP 差异仍能判定失败。首评、重评、并行回放、超时及中断分支通过。
+
+## PG-09 · 补证确认写入前没有复核原 Run 的释放凭据
+
+- **背景与命令**　在隔离 PostgreSQL 中，分别在 Run 未结束、已结束但输入仍占用时请求确认。执行 `go test ./internal/persistence -run '^(TestReviewCommitChecksOriginalRelease|TestHTTPTaskReviewBudget|TestHTTPTaskCaseReviewIdentity)$' -count=1 -v`。
+- **结果与原因**　修复前未结束的 Run 得到 `confirmed without release: <nil>`。普通补证依赖先前读取的快照，写入事务只复核了独立异常的关闭凭据。
+- **修复与复验**　在原 Run 锁内重新检查终态、释放记录、租约与输入占用。证据不足时拒绝确认并保留原待处理记录。释放后确认及重复查回通过，独立异常继续按各自编号核对。
+
+## PG-08.3 · 代理回执缺少原调用或身份不一致时仍能参与撤销判定
+
+- **背景与命令**　将创建请求改为另一操作，改动查询回执的绑定，或移除命中回执对应的停止调用。执行 `go test ./internal/runtime -run '^TestProxyRemovalRequiresOrderedProof$' -count=1 -v`。
+- **结果与原因**　修复前 3 组异常均返回了创建证据编号。原判断主要比较内部请求编号和句柄，未逐条核实回执与先前登记的原调用。
+- **修复与复验**　Runtime 核对操作、工具、绑定、调用身份和先后顺序，比较时间前统一使用 UTC。持久化复读同时核实创建与查无规则的工具归属。上述用例及隔离库 `go test ./internal/persistence -run '^(TestTerminalLoadCoverage|TestProxyRemovalRestart)$' -count=1 -v -timeout=45s` 通过，保留迟到回复、停止超时但规则已命中、双连接竞争及重启查回的原有语义。
+
+## PG-08 · 撤销确认提交后重启重复调用，规则再次出现后旧确认仍有效
+
+- **复现与结果**　执行 `go test ./internal/runtime -run '^TestInterventionRestartAtDispatchBoundary$/removed' -count=1 -v`。原确认已入账、步骤未完成时，预算内重启又尝试调用代理，预算过期后误转待核对。隔离 PostgreSQL 中执行 `go test ./internal/persistence -run '^TestProxyRemovalRestart$' -count=1 -v`，追加原规则仍存在的回执后得到 `later positive observation left old proof usable`。
+- **原因**　恢复扫描没有带回原撤销确认时间，Runtime 对已解除的规则仍走清理分支。查回旧确认时未核对最近一次规则存在或命中的事件序号。
+- **修复与复验**　重启复用已核实的原确认，只补记清理事实，带压恢复保持未证实。再次看到原规则时旧确认失效，须重新独立查询并提交新确认。上述定向测试、窗口冻结及共享查询的 HTTP 任务回归通过。独立进程只验证持久化查回，未重启整套服务。
+
+## PG-08 · 带压恢复窗口未核对原撤销确认
+
+- **背景与命令**　在隔离 PostgreSQL 中保留负载样本和步骤声明，改变撤销事件、查询身份及窗口起点。执行 `go test ./internal/persistence -run '^TestTerminalLoadCoverage$/(removal|wrong_inspection|wrong_handle)' -count=1 -v`。
+- **结果与原因**　修复前 8 组异常仍得到 `Status:verified` 和窗口比率。终态仅以启动序号划分样本，未复读原撤销决定。撤销重试只检查记录存在，重启和步骤收尾只核对了部分身份。
+- **修复与复验**　统一核对原操作、绑定、规则、创建证据、后续独立查询及回执顺序。恢复窗口同时校验撤销提交后的事件序号和完整时间范围。运行 `go test ./internal/persistence -run '^(TestTerminalLoadCoverage|TestHTTPTaskEffectTime)$' -count=1 -v -timeout=45s` 通过。重复投递只保留一份确认，损坏的确认拒绝复用。单连接临时表不覆盖多连接锁竞争。
+
+## PG-09 · 重启恢复了状态矛盾的补证，旧异常也可能被改绑
+
+- **背景与复现**　在隔离 PostgreSQL 中让同一核对编号的受理状态先关闭再待处理，另模拟状态缺失、非法终态、重复结束和异常编号显式为空值。为旧版异常 A 的补证增加指向异常 B 的请求键。运行 `go test ./internal/persistence -run '^(TestHTTPTaskReviewRestartBinding|TestHTTPTaskCaseReviewIdentity)$' -count=1 -v`。
+- **结果与原因**　首轮扫描将 3 条状态异常记录与 1 条有效记录一起返回。旧记录缺少异常编号时，后来的请求键可以改变异常归属。另一次复现中，显式 JSON 空值被当成普通核对。旧查询按最后一条事件读取状态，统计异常编号时忽略了空值。
+- **修复与复验**　查回、重启扫描及实际派发前共用历史校验。结束前的受理状态须一致，只允许一次合法结束。结束后的重复受理须沿用原结论和缺项。仅对未提供异常编号的历史记录按首次受理时间查找归属。复验中 12 组损坏记录均被隔离，正常待处理记录仅恢复一次，已关闭记录仍可查回。
+
+## PG-09 · 旧补证的截止时间损坏影响其他核对
+
+- **背景与复现**　在一轮已过期、一轮仍有效时，损坏旧记录的截止时间。另在登记后、派发前损坏同一核对中一个请求键的截止时间。运行 `go test ./internal/persistence -run '^(TestHTTPTaskReviewBudget|TestHTTPTaskCaseReviewIdentity)$' -count=1 -v`。
+- **结果与原因**　受理与派发检查均返回 PostgreSQL 错误 `22007`。原查询在选择核对轮次和验证预算时直接转换了历史时间文本。
+- **修复与复验**　相同事实优先查原核对，其他在途轮次按首次受理事件序号排序，选定后核实原截止时间。派发检查先用 `pg_input_is_valid` 校验时间，再逐键比对。隔离 PostgreSQL 18 复验通过，损坏的旧轮次未阻断新证据合并，损坏的当前预算不能授权现场查询。
+
+## PG-09 · 原调用摘要缺失或回执正文发生变化时仍接受新补证键
+
+- **背景与复现**　在临时 PostgreSQL 18 中登记启动调用、失联回执和首次补证。分别移除原调用摘要、给已存回执增加未登记字段，再用新键引用该回执。执行 `go test ./internal/persistence -run '^TestReviewChecksOriginalCallAndReceipt$' -count=1 -v`。
+- **结果与原因**　两个分支均返回 `damaged evidence accepted: <nil>`。原逻辑只重算已解码回执的摘要，解码会忽略未知字段，也未复核先前调用的摘要。
+- **修复与复验**　新键受理前复用 `confirmReceiptIn` 核对完整 JSON、原调用及摘要。缺失或冲突按现有无效证据处理，存储故障独立返回。原键查回仍在此检查之前。上述两项、`TestHTTPTaskReviewBudget`、`TestHTTPTaskCaseReviewIdentity` 通过，临时库已清理。
+
+## PG-09 · 人工核对在查询期间到期却记录为普通缺证
+
+- **背景与复现**　取消已受理，原任务释放未确认。用可控时钟令原任务查询耗尽核对预算。执行 `go test ./internal/runtime -run '^TestHTTPTaskManualReviewDeadline$' -count=1 -v`。
+- **结果与原因**　查询中到期返回 `original_receipt_incomplete`，预期为 `review_deadline_elapsed`。原逻辑只在查询前检查是否到期。
+- **修复与复验**　查询后复核原截止时间，独立存储复查仍可确认已提交的释放结果。运行中、重启时已到期、查询中到期及 `TestOrdinaryReviewCannotAdoptNewIncident` 均通过。未确认释放时不解除占用。
+
+## PG-08.5 · 数据一致掩盖回放差异
+
+- **复现**　在样本链的 Worker 测试中固定左右各 7 行且无差异，令 6 次 HTTP 响应匹配、1 次状态码变化。运行 `go test ./internal/evaluation -run '^TestSampleComparisonEvidence$/^(initial_http_mismatch|review_http_mismatch|http_mismatch_.*|short_comparison|export_count_drift|unknown_response|not_sent|no_responses)$' -count=1`。
+- **结果与原因**　修复前首次新增的 12 个分支中 9 个失败。初评与重评均返回 `compared_datasets_match`。组合计划选择对账规则，该规则遗漏回放计数，也没有核对左右行数和各自来源的核实条数。
+- **修复与复验**　回放状态码有差异且参与汇总的回执均能按原步骤核实时，效果判失败。另一路超时或导出过期时仍保留已证实的 HTTP 差异。回执归属不清时不据此判失败。对账行数分别核对造数和导出的实际条数，HTTP 请求数独立计算。使用存储及文件读取替身，22 个受影响的定向分支通过。未修改历史报告或执行状态。
+
+## PG-08.5 · 证据可读但与样本步骤不匹配
+
+- **背景与复现**　在 `Worker.Sweep` 使用隔离的存储替身，保留原对账计数，分别交换回放和对账证据的步骤、去掉导出证据、减少导出核实条数、将回放标为恢复后结果未确认。运行 `go test ./internal/evaluation -run '^TestSampleComparisonEvidence$' -count=1`。
+- **结果与原因**　修复前四个分支都未按预期返回未证实。旧判定只检查已列出的文件可读且有对账计数，未逐项核对样本链的步骤、角色、执行结果和导出范围。这是异常快照复现，未观察到真实环境丢失或串用文件。
+- **修复与复验**　有样本角色记录时，按步骤和证据编号一一核对，允许原计划已放行的部分造数，要求回放成功、导出齐备且对账成功。缺证时保留原统计，效果与证据均为 `unverified`。无角色的旧报告沿用原规则。定向测试 14 个分支通过，包含首次评测、重评、并列回放、超时、中断、相同总数下重复与缺失并存。
+
 ## PG-08.5 · 对账步骤接受目录外输入
 
 - **背景与复现**　在已绑定左右数据集的对账步骤加一个目录未声明的 `extra`，运行 `go test ./internal/bootstrap -run '^TestSampleChainReplayDeclaration$//^diagnostics$/^contract'`。同时检查回放缺少样本、输入同时指定文件和输出等情况。

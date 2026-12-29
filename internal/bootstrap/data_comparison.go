@@ -345,21 +345,22 @@ type projectFiles interface {
 	ProjectFile(context.Context, string, contract.Ref, contract.Ref, string) ([]byte, error)
 }
 
-func (d recordingDeployment) checkProjectFiles(ctx context.Context, project, suffix string, m planner.StepMaterial, script, template contract.Ref, matches func([]byte) bool) error {
+// Only open files after the selected target has passed the scenario's project check.
+func (d recordingDeployment) checkProjectFiles(ctx context.Context, project, suffix string, step planner.ExecutionStep, script, template contract.Ref, matches func([]byte) bool) error {
 	if !script.Valid() && !template.Valid() {
 		return nil
 	}
 	files, ok := d.samples.(projectFiles)
 	if !ok {
-		return &scenario.FieldError{Field: "inputs", Detail: "project files unavailable"}
+		return &planner.RelationshipError{Step: step.ID, Field: "inputs", Detail: "project files unavailable"}
 	}
 	if script.Valid() {
 		data, err := files.ProjectFile(ctx, project, script, capability.ProjectScriptRef, suffix)
 		if err != nil {
 			return err
 		}
-		if fmt.Sprintf("%x", sha256.Sum256(data)) != m.Binding.SupportArtifactSHA256 {
-			return &scenario.FieldError{Field: "inputs.script", Detail: "project script unavailable or not approved for this target"}
+		if len(data) == 0 || fmt.Sprintf("%x", sha256.Sum256(data)) != step.Binding.SupportArtifactSHA256 {
+			return &planner.RelationshipError{Step: step.ID, Field: "inputs.script", Detail: "project script unavailable or not approved for this target"}
 		}
 	}
 	if template.Valid() {
@@ -368,7 +369,7 @@ func (d recordingDeployment) checkProjectFiles(ctx context.Context, project, suf
 			return err
 		}
 		if !matches(data) {
-			return &scenario.FieldError{Field: "inputs.template", Detail: "template must match effective parameters exactly"}
+			return &planner.RelationshipError{Step: step.ID, Field: "inputs.template", Detail: "template must match effective parameters exactly"}
 		}
 	}
 	return nil

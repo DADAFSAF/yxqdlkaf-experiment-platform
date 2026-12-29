@@ -4,11 +4,14 @@ import "github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
 
 // TaskModel describes an opt-in result and budget contract on a generic HTTP route.
 type TaskModel struct {
-	ScoreInput  bool                       `json:"score_input,omitempty"`
-	Calls       int64                      `json:"model_calls"`
-	InputFields map[string]string          `json:"input_fields"`
-	Comparison  contract.ComparisonProfile `json:"comparison"`
-	Assertion   contract.RecordAssertion   `json:"record_assertion"`
+	// SimulatedCost excludes this target's reported price, including zero.
+	// Omitting it preserves the route digest of existing registrations.
+	SimulatedCost bool                       `json:"simulated_cost,omitempty"`
+	ScoreInput    bool                       `json:"score_input,omitempty"`
+	Calls         int64                      `json:"model_calls"`
+	InputFields   map[string]string          `json:"input_fields"`
+	Comparison    contract.ComparisonProfile `json:"comparison"`
+	Assertion     contract.RecordAssertion   `json:"record_assertion"`
 }
 
 // HTTPTask is an operator-owned async API contract, never supplied by a scenario.

@@ -446,8 +446,13 @@ func checkPreviewRejections(t *testing.T, h http.Handler, db *sql.DB, ref planne
 	if err != nil {
 		t.Fatal(err)
 	}
+	store := persistence.Runs{DB: db}
+	gate := &runtime.AdmissionGate{}
+	if _, err := gate.Refresh(t.Context(), store); err != nil {
+		t.Fatal(err)
+	}
 	checks := 0
-	service := &runtime.TrafficRuntime{Generation: ref.Generation, Policies: policies, Parent: t.Context(), Store: persistence.Runs{DB: db}, Plans: persistence.Plans{DB: db}, DeploymentPaused: func() (bool, error) { return false, nil },
+	service := &runtime.TrafficRuntime{Generation: ref.Generation, Policies: policies, Parent: t.Context(), Gate: gate, Store: store, Plans: persistence.Plans{DB: db}, DeploymentPaused: func() (bool, error) { return false, nil },
 		CheckPlan: func(ctx context.Context, s planner.Snapshot) error {
 			checks++
 			return bootstrap.ValidateTrafficPlan(ctx, dir, preview, persistence.ArtifactIndex{DB: db}, s)

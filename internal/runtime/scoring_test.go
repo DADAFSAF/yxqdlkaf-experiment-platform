@@ -2,13 +2,14 @@ package runtime
 
 import (
 	"encoding/json"
+	"testing"
+
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/capability"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/evaluation"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/persistence"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/planner"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/scenario"
-	"testing"
 )
 
 func scoringPlan(optional bool) planner.Execution {
@@ -92,10 +93,25 @@ func TestScoreBindsOnlyCommittedOriginal(t *testing.T) {
 	if d := decideDependencies(step, done, nil); d.waiting || d.blockedBy != nil {
 		t.Fatal("blocked after commit")
 	}
+	c.Remote.Facts.Records.Fingerprints = []string{"original"}
 	evidence, ok := scoreEvidence("run", "a", c)
 	if !ok {
 		t.Fatal("no snapshot")
 	}
+	c.Remote.Facts.Records.Fingerprints[0] = "changed"
+	if evidence.Records.Fingerprints[0] != "original" {
+		t.Fatal("the frozen score input shared mutable records")
+	}
+	c.Remote.TaskID = "another"
+	if _, ok := scoreEvidence("run", "a", c); ok {
+		t.Fatal("two task identities accepted")
+	}
+	c.Remote.TaskID = ""
+	c.Remote.LocalErrorCode = "task_wait_timeout"
+	if _, ok := scoreEvidence("run", "a", c); ok {
+		t.Fatal("late success overrode the local timeout")
+	}
+	c.Remote.LocalErrorCode = ""
 	raw, err := capability.BindTaskScore([]byte(`{"path":"/jobs","key":"key","body":{"input":{}}}`), evidence)
 	if err != nil {
 		t.Fatal(err)

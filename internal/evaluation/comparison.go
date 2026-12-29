@@ -257,7 +257,7 @@ func (r *Result) evaluateComparisons() {
 func (s PairSide) valid() bool { return s.Status == "passed" || s.Status == "failed" }
 
 func (m *MetricTotal) add(value *int64) {
-	if value != nil {
+	if value != nil && contract.ValidTaskMetric(*value) {
 		m.Known++
 		m.Sum += *value
 	}
@@ -278,7 +278,8 @@ func (g *GroupTotals) add(side *PairSide, task RemoteObservation, check RecordCh
 		g.MCPCalls.add(task.Facts.MCPCalls)
 		g.TotalTokens.add(task.Facts.TotalTokens)
 		g.CostUSDMicros.add(task.Facts.CostUSDMicros)
-		if task.Facts.ExecutionMS != nil || task.Facts.WorkerExitConfirmed != nil && *task.Facts.WorkerExitConfirmed {
+		if task.Facts.ExecutionMS != nil && contract.ValidTaskMetric(*task.Facts.ExecutionMS) ||
+			task.Facts.WorkerExitConfirmed != nil && *task.Facts.WorkerExitConfirmed {
 			g.Executed++
 		}
 	}
@@ -290,7 +291,7 @@ func (g *GroupTotals) add(side *PairSide, task RemoteObservation, check RecordCh
 		g.Incomplete++
 		return
 	}
-	if side.Profile != nil && side.Profile.RequireTrace && (task.Facts == nil || task.Facts.TraceID == "") {
+	if side.Profile != nil && side.Profile.RequireTrace && (task.Facts == nil || !contract.ValidTaskTraceID(task.Facts.TraceID)) {
 		side.Status, side.Reason = "unverified", "required_trace_missing"
 		g.Unverified++
 		return

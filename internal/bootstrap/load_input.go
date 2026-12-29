@@ -38,6 +38,9 @@ func loadTarget(d recordingDeployment, ctx context.Context, e planner.Execution,
 	if json.Unmarshal(step.Intent, &intent) != nil {
 		return invalid()
 	}
+	if err := d.checkProjectFiles(ctx, e.ProjectID, ".js", step, intent.Script, intent.Template, intent.MatchesTemplate); err != nil {
+		return err
+	}
 	rec, err := index.FindLifecycle(ctx, intent.Sample)
 	// A registration-only preview may precede upload. Existing files must
 	// still match, and this exception never applies to executable bindings.

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/config"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/capability"
@@ -165,7 +166,9 @@ func submitSampleSteps(t *testing.T, h http.Handler, name string, steps []any) (
 	}
 	body := map[string]string{"plan_id": plan.ID, "plan_digest": plan.Digest}
 	replayCall(t, h, "runs", plan.Generation+":"+name, body, 202, &saved)
-	result := awaitReplay(t, h, saved.ID)
+	// Serial replay starts a new process per sample. Allow the full chain to
+	// publish its report without changing any step or Run deadline.
+	result := awaitReplayReport(t, h, saved.ID, 90*time.Second)
 	replayCall(t, h, "runs", plan.Generation+":"+name, body, 202, &again)
 	if saved.ID != again.ID {
 		t.Fatal("repeated delivery")

@@ -22,10 +22,11 @@ type HTTPTask struct {
 var taskID = regexp.MustCompile("^[a-zA-Z0-9_-]{1,128}$")
 var errTaskReply = errors.New("unconfirmed HTTP task reply")
 
-func (p HTTPTask) fields(raw executor.ProxyResponse, id, operation string) (map[string]json.RawMessage, error) {
+func (p HTTPTask) fields(raw executor.ProxyResponse, id, operation string, measurements ...string) (map[string]json.RawMessage, error) {
 	var fields map[string]json.RawMessage
 	if p.Route.Model != nil {
-		fields = objectFields(raw.Body, "trace", "trace_id")
+		optional := append([]string{"trace", "trace_id"}, measurements...)
+		fields = objectFields(raw.Body, optional...)
 	} else {
 		fields = UniqueObjectFields(raw.Body)
 	}
@@ -172,7 +173,11 @@ func (p HTTPTask) Control(ctx context.Context, c contract.ControlCall) (reply co
 	if e != nil {
 		return reply, e
 	}
-	fields, e := p.fields(raw, c.Handle, c.OperationID)
+	// Only the original task inspection reads measurements. Ambiguous
+	// metrics are missing individually, while control fields stay strict.
+	fields, e := p.fields(raw, c.Handle, c.OperationID, "usage_complete",
+		"real_model_calls", "total_tokens", "cost_usd_micros",
+		"execution_ms", "queue_wait_ms", "mcp_calls")
 	if e != nil {
 		return reply, e
 	}
@@ -196,6 +201,11 @@ func (p HTTPTask) Control(ctx context.Context, c contract.ControlCall) (reply co
 		// when release is absent or malformed, so no later read triggers a stop.
 		snapshot.Reclaimed = string(release) == "true"
 		snapshot.CleanupPending = !snapshot.Reclaimed
+	}
+	// The registered target owns the cost policy. Drop the price before
+	// projecting either usage or an alias in the generic evidence map.
+	if p.Route.Model != nil && p.Route.Model.SimulatedCost {
+		delete(fields, "cost_usd_micros")
 	}
 	evidence := map[string]json.RawMessage{}
 	for key, field := range p.Route.Evidence {

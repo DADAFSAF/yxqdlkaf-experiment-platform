@@ -415,7 +415,7 @@ func (w *Worker) compute(ctx context.Context, job Job) (Result, error) {
 		cleanupReason = "comparison_terminal_cleanup_confirmed"
 		evidence.Status, evidence.Reason = "unverified", "comparison_evidence_unavailable"
 		effect.Status, effect.Reason = "unverified", "comparison_evidence_unavailable"
-		if allVerified && result.DataComparison != nil {
+		if allVerified && result.hasSampleChainEvidence() {
 			evidence.Status, evidence.Reason = "passed", "comparison_artifact_verified"
 			c := result.DataComparison
 			switch {
@@ -426,6 +426,9 @@ func (w *Worker) compute(ctx context.Context, job Job) (Result, error) {
 			default:
 				effect.Status, effect.Reason = "passed", "compared_datasets_match"
 			}
+		}
+		if result.hasVerifiedReplayMismatch() {
+			effect.Status, effect.Reason = "failed", "replayed_http_status_changed"
 		}
 	}
 	if job.Rule == HarnessRule || job.Rule == RequiredRecordsRule {

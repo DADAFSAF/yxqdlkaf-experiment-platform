@@ -9,10 +9,12 @@ import (
 	"io/fs"
 	"regexp"
 	"slices"
+	"unicode/utf8"
 
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/artifact"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/capability"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/contract"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/dataset"
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/executor"
 )
 
@@ -42,7 +44,8 @@ func verifyComparison(body []byte, mapping capability.ComparisonMapping) (contra
 	var result comparisonResult
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
-	if len(body) > maxComparisonOutput || !json.Valid(body) || decoder.Decode(&result) != nil ||
+	// A repeated field can hide conflicting counts even inside a difference.
+	if len(body) > maxComparisonOutput || !utf8.Valid(body) || !dataset.ValidRow(body) || decoder.Decode(&result) != nil ||
 		!slices.Equal(result.Keys, mapping.Keys) {
 		return contract.ComparisonCounts{}, ErrInvalidComparisonResult
 	}
@@ -55,8 +58,8 @@ func verifyComparison(body []byte, mapping capability.ComparisonMapping) (contra
 
 type comparisonDifference struct {
 	Key       []string                     `json:"key"`
-	Left      int                          `json:"left_rows"`
-	Right     int                          `json:"right_rows"`
+	Left      *int                         `json:"left_rows"`
+	Right     *int                         `json:"right_rows"`
 	Presence  string                       `json:"presence,omitempty"`
 	LeftLine  int                          `json:"left_line,omitempty"`
 	RightLine int                          `json:"right_line,omitempty"`
@@ -107,15 +110,19 @@ func (r comparisonResult) verifiedCounts(fields []capability.ComparisonField) (c
 	left, right, compared := r.Summary["left_rows"], r.Summary["right_rows"], r.Summary["field_compared_keys"]
 	if left == nil || right == nil || compared == nil || r.Invalid.Left == nil || r.Invalid.Right == nil || r.Differences == nil ||
 		*left < 0 || *right < 0 || *left > capability.ComparisonInputMaxRows || *right > capability.ComparisonInputMaxRows ||
-		*compared < 0 || *compared > min(*left, *right) || len(r.Differences) > *left+*right ||
-		!validComparisonLines(r.Invalid.Left, *left) || !validComparisonLines(r.Invalid.Right, *right) {
+		*compared < 0 || *compared > min(*left, *right) || len(r.Differences) > *left+*right {
+		return contract.ComparisonCounts{}, false
+	}
+	leftLines := comparisonLines(r.Invalid.Left, *left)
+	rightLines := comparisonLines(r.Invalid.Right, *right)
+	if leftLines == nil || rightLines == nil {
 		return contract.ComparisonCounts{}, false
 	}
 	actual := contract.ComparisonCounts{LeftInvalid: len(r.Invalid.Left), RightInvalid: len(r.Invalid.Right), FieldCompared: *compared}
 	actual.LeftRows, actual.RightRows = actual.LeftInvalid+*compared, actual.RightInvalid+*compared
 	seen := make(map[string]bool, len(r.Differences))
 	for _, d := range r.Differences {
-		if !validComparisonKey(d.Key, r.Keys) || d.Left < 0 || d.Right < 0 || d.Left > *left || d.Right > *right || d.Left+d.Right == 0 {
+		if !validComparisonKey(d.Key, r.Keys) || !d.validCounts(*left, *right) {
 			return contract.ComparisonCounts{}, false
 		}
 		key, _ := json.Marshal(d.Key)
@@ -123,6 +130,12 @@ func (r comparisonResult) verifiedCounts(fields []capability.ComparisonField) (c
 			return contract.ComparisonCounts{}, false
 		}
 		seen[string(key)] = true
+		if d.LeftLine != 0 {
+			if leftLines[d.LeftLine] || rightLines[d.RightLine] {
+				return contract.ComparisonCounts{}, false
+			}
+			leftLines[d.LeftLine], rightLines[d.RightLine] = true, true
+		}
 	}
 	return actual, actual.FieldDifferenceKeys <= actual.FieldCompared && matchesComparisonSummary(actual, r.Summary)
 }
@@ -171,19 +184,36 @@ func matchesComparisonSummary(s contract.ComparisonCounts, provided map[string]*
 	return true
 }
 
-func validComparisonLines(lines []int, rows int) bool {
+// Physical line numbers include blank lines. Each input owns a separate set
+// of lines that cannot be used for another key or a field comparison.
+func comparisonLines(lines []int, rows int) map[int]bool {
+	if len(lines) > rows {
+		return nil
+	}
+	used := make(map[int]bool, len(lines))
 	previous := 0
 	for _, line := range lines {
 		if line <= previous {
-			return false
+			return nil
 		}
+		used[line] = true
 		previous = line
 	}
-	return len(lines) <= rows
+	return used
+}
+
+func (d comparisonDifference) validCounts(leftRows, rightRows int) bool {
+	// A zero is meaningful for missing and extra keys. Both counts are required.
+	if d.Left == nil || d.Right == nil {
+		return false
+	}
+	left, right := *d.Left, *d.Right
+	return left >= 0 && left <= leftRows && right >= 0 && right <= rightRows && (left > 0 || right > 0)
 }
 
 func addComparisonDifference(s *contract.ComparisonCounts, d comparisonDifference, fields []capability.ComparisonField) bool {
-	if d.Left == 1 && d.Right == 1 {
+	left, right := *d.Left, *d.Right
+	if left == 1 && right == 1 {
 		if d.Presence != "" || d.LeftLine <= 0 || d.RightLine <= 0 || len(d.Fields) == 0 {
 			return false
 		}
@@ -203,28 +233,28 @@ func addComparisonDifference(s *contract.ComparisonCounts, d comparisonDifferenc
 	}
 	presence := ""
 	switch {
-	case d.Left == 0 && s.LeftInvalid > 0, d.Right == 0 && s.RightInvalid > 0:
+	case left == 0 && s.LeftInvalid > 0, right == 0 && s.RightInvalid > 0:
 		presence = "pending"
 		s.Pending++
-	case d.Left == 0:
+	case left == 0:
 		presence = "extra"
 		s.Extra++
-	case d.Right == 0:
+	case right == 0:
 		presence = "missing"
 		s.Missing++
 	}
 	if d.Presence != presence {
 		return false
 	}
-	s.LeftRows += d.Left
-	s.RightRows += d.Right
-	if d.Left > 1 {
+	s.LeftRows += left
+	s.RightRows += right
+	if left > 1 {
 		s.LeftDuplicates++
-		s.LeftExtraRows += d.Left - 1
+		s.LeftExtraRows += left - 1
 	}
-	if d.Right > 1 {
+	if right > 1 {
 		s.RightDuplicates++
-		s.RightExtraRows += d.Right - 1
+		s.RightExtraRows += right - 1
 	}
 	return true
 }

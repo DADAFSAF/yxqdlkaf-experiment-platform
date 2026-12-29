@@ -229,6 +229,8 @@ func (r Runs) OpenTaskCases(ctx context.Context) ([]TaskCase, error) {
 
 // Automatic control is confined to the original incident budget. After
 // expiry only a committed manual review can authorize a bounded read.
+// Guard each stored timestamp before casting so a damaged sibling review
+// cannot abort validation of an independent budget.
 const taskCaseControlSQL = `SELECT 1 FROM run_recovery_cases k
  WHERE k.run_id=a.run_id AND k.operation_id=a.operation_id AND k.closed_at IS NULL
  AND k.recovery_id=body->>'recovery_id' AND (body->>'deadline')::timestamptz>statement_timestamp() AND (
@@ -238,9 +240,11 @@ const taskCaseControlSQL = `SELECT 1 FROM run_recovery_cases k
    WHERE operation='reconcile' AND run_id=k.run_id AND operation_id=k.operation_id)
  SELECT 1 ` + reviewLedgerSQL + `
  WHERE req.operation_id=k.operation_id AND req.first_at>=k.opened_at AND latest.payload->>'state'='pending'
- AND ` + reviewCaseIDSQL + `=k.recovery_id
+ AND history.recovery_id=k.recovery_id
  AND NOT EXISTS(SELECT FROM jsonb_array_elements_text(history.deadlines) d(value)
-   WHERE d.value::timestamptz IS DISTINCT FROM (body->>'cleanup_deadline')::timestamptz))))
+   WHERE CASE WHEN pg_input_is_valid(d.value,'timestamptz')
+      THEN d.value::timestamptz IS DISTINCT FROM (body->>'cleanup_deadline')::timestamptz
+      ELSE true END))))
  AND (body->>'action'<>'stop' OR EXISTS(` + taskCaseRunningSQL + `))`
 
 func checkTaskCase(ctx context.Context, tx *sql.Tx, c contract.ExecutionCall) error {

@@ -25,9 +25,12 @@ func datasetConsumers(t *testing.T, names ...string) (ArtifactIndex, []artifact.
 	}
 	exec(`ALTER TABLE artifact_uses ADD COLUMN artifact_id text, ADD COLUMN bound_at timestamptz;
  ALTER TABLE attempts ADD COLUMN request_spec jsonb, ADD COLUMN request_spec_digest text;
- UPDATE runs SET status='running';
+ ALTER TABLE plans ADD COLUMN project_id text;
+ INSERT INTO plans(plan_id,project_id) VALUES ('plan','shop');
+ UPDATE runs SET status='running', plan_id='plan';
  CREATE TABLE artifacts(artifact_id text, file_id text, version bigint, producer_run text,producer_step text,producer_attempt text,producer_output text,kind text,schema_version text,availability text,body_key text,sha256 text,size_bytes bigint);
- INSERT INTO artifacts VALUES ('a','data',7,'run','source','producer','dataset','comparison-jsonl','v1','available','body','checksum',18)`)
+ INSERT INTO artifacts VALUES ('a','data',7,'run','source','producer','dataset','comparison-jsonl','v1','available','body','checksum',18);
+ ALTER TABLE artifacts ADD COLUMN upload_project_id text, ADD COLUMN upload_key text`)
 	ref := contract.Ref{ID: "data", Version: "7"}
 	basis, err := json.Marshal(map[string]any{"prerequisites": []StepBasis{{Step: "source", Condition: "output", Input: "dataset", Output: "dataset", AttemptID: "producer", File: &ref}}})
 	if err != nil {

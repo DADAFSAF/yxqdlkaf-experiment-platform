@@ -239,7 +239,7 @@ func TestInterventionRestartAtDispatchBoundary(t *testing.T) {
 			Dependencies: []scenario.Dependency{{Step: "load", Gate: scenario.WhileRunning}},
 			Intent:       []byte(`{"latency_ms":10}`), Limits: map[string]int64{"control_budget_ms": 10000}},
 	}
-	for _, name := range []string{"intent_only", "call_recorded_cleanup_expired"} {
+	for _, name := range []string{"intent_only", "call_recorded_cleanup_expired", "removed_before_restart", "removed_after_budget", "missing_removal_time"} {
 		t.Run(name, func(t *testing.T) {
 			store := &unfinishedIntervention{}
 			ledger := &interventionLedger{}
@@ -252,11 +252,30 @@ func TestInterventionRestartAtDispatchBoundary(t *testing.T) {
 				expired := time.Now().Add(-time.Second)
 				a.StartRecorded, a.CleanupDeadline = true, &expired
 			}
+			removed := time.Now().UTC().Add(-2 * time.Second)
+			switch name {
+			case "removed_before_restart", "removed_after_budget":
+				a.Reclaimed, a.ReleaseObservedAt = true, &removed
+				if name == "removed_before_restart" {
+					a.CleanupDeadline = nil
+				}
+			case "missing_removal_time":
+				a.Reclaimed = true
+			}
 			err := r.Sweep(t.Context(), []contract.RecoveryRun{{RunID: "run", PlanID: "plan", Status: "running", TerminalIncomplete: true, Attempts: []contract.RecoveryAttempt{a}}})
 			if ledger.calls != 0 {
 				t.Fatal("restart dispatched a new operation")
 			}
-			if a.StartRecorded {
+			if a.ReleaseObservedAt != nil {
+				if err != nil || review || !store.finished || len(store.steps) != 1 {
+					t.Fatalf("committed cleanup lost: review=%v finished=%v err=%v", review, store.finished, err)
+				}
+				step := store.steps[0]
+				if step.FailureCode != "recovery_load_unverified" || step.Latency == nil ||
+					!step.Latency.RemovedAt.Equal(removed) || !step.Latency.WindowStart.IsZero() || !step.Latency.WindowEnd.IsZero() {
+					t.Fatalf("restart must preserve only the original removal: %+v", step)
+				}
+			} else if a.StartRecorded {
 				if !errors.Is(err, ErrProxyRemovalPending) || !review || store.finished || len(store.steps) != 0 {
 					t.Fatalf("unknown delivery lost isolation: review=%v finished=%v err=%v", review, store.finished, err)
 				}
