@@ -29,7 +29,10 @@ func TestPreviewCandidateOutput(t *testing.T) {
 	capRef := contract.Ref{ID: "traffic.http.record", Version: "v1"}
 	for _, mode := range []string{"unique", "missing", "explicit", "default", "ambiguous", "cancel", "timeout", "cancel_during_check", "no_fallback"} {
 		t.Run(mode, func(t *testing.T) {
-			decl := read(capPath)
+			// Both fixture steps share a capability. Only the consumer binds
+			// the capture, so declare its input without requiring it on produce.
+			decl := strings.Replace(read(capPath), "  inputs: []",
+				"  inputs: [{name: source, type: http-capture, version: v1, optional: true}]", 1)
 			if mode != "default" {
 				decl = strings.Replace(decl, "  defaultProvider: {id: mitmdump, version: v1}\n", "", 1)
 			}
