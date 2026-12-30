@@ -56,6 +56,7 @@ func (s *mixedStore) StoreIntent(_ context.Context, op contract.OperationIntent,
 	s.inputs = slices.Clone(in)
 	return contract.ErrIntentCommitUnknown
 }
+
 func (s *mixedStore) ConfirmIntent(ctx context.Context, op contract.OperationIntent, in []artifact.ProtectedInput) error {
 	close(s.checking)
 	if op.OperationID != s.saved.OperationID || !slices.Equal(in, s.inputs) {
@@ -68,58 +69,76 @@ func (s *mixedStore) ConfirmIntent(ctx context.Context, op contract.OperationInt
 		return err
 	}
 }
+
 func (s *mixedStore) RecordCall(context.Context, contract.ExecutionCall) error {
 	s.calls.Add(1)
 	return nil
 }
+
 func (s *mixedStore) Start(context.Context, contract.StartCall) (contract.StartReceipt, error) {
 	s.starts.Add(1)
 	return contract.StartReceipt{Delivery: contract.NotDispatched, ObservedAt: time.Now()}, errors.New("stop at router")
 }
 
+type mixedFixture struct {
+	index               *mixedIndex
+	life                *artifact.Lifecycle
+	old, current, newer contract.Ref
+	step                planner.ExecutionStep
+	before              []byte
+}
+
+func prepareMixedInputs(t *testing.T, mode string) mixedFixture {
+	t.Helper()
+	root := t.TempDir()
+	local, err := artifact.OpenLocalStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { local.Close() })
+	index := &mixedIndex{files: map[contract.Ref]artifact.LifecycleRecord{}}
+	publish := func(id, version, data string) contract.Ref {
+		body, err := local.Publish(t.Context(), strings.NewReader(data), 100, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ref := contract.Ref{ID: id, Version: version}
+		index.files[ref] = artifact.LifecycleRecord{Record: artifact.Record{Ref: ref, Body: body, Available: true}, State: artifact.Available}
+		return ref
+	}
+	old := publish("baseline", "1", "old")
+	current := publish("generated", "1", "new")
+	pub, err := artifact.NewPublisher(local, index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	life, err := artifact.NewLifecycle(pub, index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool := contract.Ref{ID: "test", Version: "v1"}
+	step := planner.ExecutionStep{ID: "compare", Capability: capability.ComparisonRef, AdapterContract: originalSteps.adapters[capability.ComparisonRef], Intent: []byte(frozenComparisonPayload),
+		Binding: planner.ExecutionBinding{ProviderImplementation: tool, ExecutorImplementation: tool, ContractDigest: "digest"},
+		Inputs:  map[string]scenario.Source{"left": {Artifact: &old}, "right": {Step: "generate", Output: "dataset"}}}
+	before, err := json.Marshal(step)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer := publish("baseline", "2", "two")
+	if mode == "replaced" {
+		if err := os.WriteFile(filepath.Join(root, "objects", index.files[old].Body.Key+".body"), []byte("bad"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return mixedFixture{index, life, old, current, newer, step, before}
+}
+
 func TestMixedInputLaunchBarrier(t *testing.T) {
 	for _, mode := range []string{"confirmed", "replaced", "interrupted", "timeout", "cancelled"} {
 		t.Run(mode, func(t *testing.T) {
-			root := t.TempDir()
-			local, err := artifact.OpenLocalStore(root)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer local.Close()
-			index := &mixedIndex{files: map[contract.Ref]artifact.LifecycleRecord{}}
-			publish := func(id, version, data string) contract.Ref {
-				body, err := local.Publish(t.Context(), strings.NewReader(data), 100, nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				ref := contract.Ref{ID: id, Version: version}
-				index.files[ref] = artifact.LifecycleRecord{Record: artifact.Record{Ref: ref, Body: body, Available: true}, State: artifact.Available}
-				return ref
-			}
-			old := publish("baseline", "1", "old")
-			current := publish("generated", "1", "new")
-			pub, err := artifact.NewPublisher(local, index)
-			if err != nil {
-				t.Fatal(err)
-			}
-			life, err := artifact.NewLifecycle(pub, index)
-			if err != nil {
-				t.Fatal(err)
-			}
-			tool := contract.Ref{ID: "test", Version: "v1"}
-			step := planner.ExecutionStep{ID: "compare", Capability: capability.ComparisonRef, AdapterContract: originalSteps.adapters[capability.ComparisonRef], Intent: []byte(frozenComparisonPayload),
-				Binding: planner.ExecutionBinding{ProviderImplementation: tool, ExecutorImplementation: tool, ContractDigest: "digest"},
-				Inputs:  map[string]scenario.Source{"left": {Artifact: &old}, "right": {Step: "generate", Output: "dataset"}}}
-			before, err := json.Marshal(step)
-			if err != nil {
-				t.Fatal(err)
-			}
-			newer := publish("baseline", "2", "two")
-			if mode == "replaced" {
-				if err := os.WriteFile(filepath.Join(root, "objects", index.files[old].Body.Key+".body"), []byte("bad"), 0600); err != nil {
-					t.Fatal(err)
-				}
-			}
+			f := prepareMixedInputs(t, mode)
+			index, life, step := f.index, f.life, f.step
+			old, current, newer, before := f.old, f.current, f.newer, f.before
 			result := persistence.TrafficCompletion{RunID: "run", StepKey: "generate", AttemptID: "a", Output: current, Slot: "dataset"}
 			d := decideDependencies(step, map[string]persistence.TrafficCompletion{"generate": result}, nil)
 			if d.waiting || d.blockedBy != nil || d.inputs["left"] != old || d.inputs["right"] != current {
@@ -134,7 +153,7 @@ func TestMixedInputLaunchBarrier(t *testing.T) {
 			worker := &stepResult{}
 			done := make(chan error, 1)
 			go func() {
-				done <- r.executeTrafficStep(ctx, persistence.AcceptedRun{RunID: "run", Deadline: deadline}, step, d.inputs, worker, ctl, nil, deadline)
+				done <- r.executeTrafficStep(ctx, stepExecution{run: persistence.AcceptedRun{RunID: "run", Deadline: deadline}, step: step, inputs: d.inputs, worker: worker, control: ctl, deadline: deadline})
 			}()
 			if mode == "replaced" {
 				if err := <-done; err != nil || worker.completion.FailureCode != "input_unavailable" || ledger.writes.Load() != 0 || ledger.starts.Load() != 0 {
@@ -181,7 +200,7 @@ func TestMixedInputLaunchBarrier(t *testing.T) {
 				failure = context.Canceled
 			}
 			ledger.resume <- failure
-			err = <-done
+			err := <-done
 			after, e := json.Marshal(step)
 			if failure != nil && !errors.Is(err, failure) || ledger.calls.Load() != want || ledger.starts.Load() != want || ledger.writes.Load() != 1 || e != nil || !slices.Equal(before, after) {
 				t.Fatalf("err %v calls %d starts %d", err, ledger.calls.Load(), ledger.starts.Load())

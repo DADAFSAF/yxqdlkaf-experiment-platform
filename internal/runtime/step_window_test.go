@@ -60,7 +60,7 @@ func TestStepWindow(t *testing.T) {
 	}
 	var worker stepResult
 	result := &worker.completion
-	if err := r.executeTrafficStep(t.Context(), run, plan.Steps[1], nil, &worker, nil, nil, peer.Deadline); err != nil || !result.Skipped || result.FailureCode != "deadline_exceeded" || result.AttemptID != "" {
+	if err := r.executeTrafficStep(t.Context(), stepExecution{run: run, step: plan.Steps[1], worker: &worker, deadline: peer.Deadline}); err != nil || !result.Skipped || result.FailureCode != "deadline_exceeded" || result.AttemptID != "" {
 		t.Fatalf("expired before handoff: %+v %v", result, err)
 	}
 	for _, gate := range []scenario.Gate{scenario.WhenReady, scenario.WhileRunning} {

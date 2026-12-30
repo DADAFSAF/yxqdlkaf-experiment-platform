@@ -89,16 +89,20 @@ const attemptFactsSQL = `
    AND e.kind IN ('execution_call_recorded','execution_receipt_recorded')`
 
 func listRecoveryAttempts(ctx context.Context, db recoveryQuerier, runID string) ([]contract.RecoveryAttempt, error) {
+	return batchRecoveryAttempts(ctx, db, []string{runID})
+}
+
+func batchRecoveryAttempts(ctx context.Context, db recoveryQuerier, ids []string) ([]contract.RecoveryAttempt, error) {
 	rows, err := db.QueryContext(ctx, `
-		SELECT a.run_id,a.step_key,a.attempt_id,a.operation_id,a.operation_type,a.status,a.provider_ref,a.executor_ref,
+  SELECT a.run_id,a.step_key,a.attempt_id,a.operation_id,a.operation_type,a.status,a.provider_ref,a.executor_ref,
 			a.binding_digest,a.binding,COALESCE(a.external_handle #>> '{}',''),a.deadline_at,
-            (SELECT min(observed_at) FROM run_events WHERE run_id=$1 AND kind='run_stop_requested'), f.release_observed_at,f.cleanup_deadline,
+            (SELECT min(observed_at) FROM run_events WHERE run_id=a.run_id AND kind='run_stop_requested'), f.release_observed_at,f.cleanup_deadline,
 			f.start_recorded,f.stop_recorded,f.stop_accepted,f.exit_observed,f.not_dispatched,f.start_error_code,f.tool_failure,f.reclaimed,f.wait_failure,f.identity_conflict,
 			CASE WHEN f.reclaimed AND a.binding->>'handle_scope'='proxy-rule' THEN
 				(SELECT proof.payload->>'confirmed_at' FROM run_events proof
 				 WHERE proof.run_id=a.run_id AND proof.step_key=a.step_key AND proof.attempt_id=a.attempt_id
 				   AND proof.kind='proxy_removal_confirmed' ORDER BY proof.seq DESC LIMIT 1) END
-		FROM attempts a CROSS JOIN LATERAL (`+attemptFactsSQL+`) f WHERE a.run_id=$1 ORDER BY a.step_key,a.attempt_no,a.operation_type`, runID)
+		FROM attempts a CROSS JOIN LATERAL (`+attemptFactsSQL+`) f WHERE a.run_id=ANY($1::text[]) ORDER BY a.run_id,a.step_key,a.attempt_no,a.operation_type`, ids)
 	if err != nil {
 		return nil, fmt.Errorf("query original attempts: %w", err)
 	}
@@ -158,10 +162,21 @@ func (r Runs) RecoverySnapshot(ctx context.Context) ([]contract.RecoveryRun, err
 	if err != nil {
 		return nil, err
 	}
-	for i := range runs {
-		runs[i].Attempts, err = listRecoveryAttempts(ctx, tx, runs[i].RunID)
+	if len(runs) > 0 {
+		ids := make([]string, len(runs))
+		byID := make(map[string]*contract.RecoveryRun, len(runs))
+		for i := range runs {
+			ids[i] = runs[i].RunID
+			byID[ids[i]] = &runs[i]
+			runs[i].Attempts = []contract.RecoveryAttempt{}
+		}
+		attempts, err := batchRecoveryAttempts(ctx, tx, ids)
 		if err != nil {
 			return nil, err
+		}
+		for _, a := range attempts {
+			run := byID[a.RunID]
+			run.Attempts = append(run.Attempts, a)
 		}
 	}
 	if err := tx.Commit(); err != nil {

@@ -2,7 +2,6 @@
 package bootstrap
 
 import (
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,7 +9,7 @@ import (
 	"errors"
 	"maps"
 	"reflect"
-	"slices"
+
 	"strings"
 	"time"
 
@@ -76,6 +75,7 @@ type recordingDeployment struct {
 	digest     string
 	maxBytes   int64
 	samples    ReplaySampleCatalog
+	files      map[previewFileKey][]byte
 	directory  *catalog.Catalog
 
 	load    *loadDeployment
@@ -121,6 +121,11 @@ func validateRecordingDeployment(settings config.PreviewSettings) (recordingDepl
 	if err != nil {
 		return recordingDeployment{}, err
 	}
+	return completeDeployment(settings, recordingDeployment{pools: pools, load: load, comparison: comparison, latency: latency})
+}
+
+func completeDeployment(settings config.PreviewSettings, d recordingDeployment) (recordingDeployment, error) {
+	pools, load, comparison := d.pools, d.load, d.comparison
 	tasks := map[string]config.HTTPTask{}
 	for _, t := range settings.HTTPTasks {
 		if _, dup := tasks[t.ID]; dup || !validTask(t) {
@@ -129,9 +134,14 @@ func validateRecordingDeployment(settings config.PreviewSettings) (recordingDepl
 		tasks[t.ID] = t
 		pools[capability.HTTPTaskExecutor] = planner.StartCapacity{Pool: "task-http", Slots: 1}
 	}
+	d.tasks = tasks
 	if (len(tasks) > 0 || load != nil || comparison != nil) && len(settings.Targets) == 0 && settings.RecordingToolSHA256 == "" {
-		return recordingDeployment{tasks: tasks, comparison: comparison, load: load, latency: latency, pools: pools}, nil
+		return d, nil
 	}
+	return registerRecordingTargets(settings, d)
+}
+
+func registerRecordingTargets(settings config.PreviewSettings, d recordingDeployment) (recordingDeployment, error) {
 	local := targetIdentity(settings.Location)
 	toolHash, err := hex.DecodeString(settings.RecordingToolSHA256)
 	if err != nil || len(toolHash) != sha256.Size || strings.ToLower(settings.RecordingToolSHA256) != settings.RecordingToolSHA256 ||
@@ -160,7 +170,9 @@ func validateRecordingDeployment(settings config.PreviewSettings) (recordingDepl
 		target.URL = endpoint.String()
 		targets[target.ID] = target
 	}
-	return recordingDeployment{tasks: tasks, comparison: comparison, pools: pools, location: local, targets: targets, digest: settings.RecordingToolSHA256, maxBytes: maxBytes, load: load, latency: latency}, nil
+	d.location, d.targets, d.digest, d.maxBytes = local, targets, settings.RecordingToolSHA256, maxBytes
+	return d, nil
+
 }
 
 func (d recordingDeployment) resolve(ctx context.Context, step scenario.Step, provider contract.Provider) (planner.StepMaterial, error) {
@@ -177,6 +189,7 @@ func (d recordingDeployment) resolve(ctx context.Context, step scenario.Step, pr
 	}
 	return adapter.resolve(d, ctx, step, provider)
 }
+
 func replayMaterial(d recordingDeployment, _ context.Context, step scenario.Step, provider contract.Provider) (planner.StepMaterial, error) {
 	target, exists := d.targets[step.Target]
 	if !exists {
@@ -186,15 +199,12 @@ func replayMaterial(d recordingDeployment, _ context.Context, step scenario.Step
 	step.Capability = replayRef
 	return d.resolveReplay(step, provider, target)
 }
-func recordMaterial(d recordingDeployment, _ context.Context, step scenario.Step, provider contract.Provider) (planner.StepMaterial, error) {
-	target, exists := d.targets[step.Target]
-	if !exists {
-		return planner.StepMaterial{}, errors.New("target does not resolve to a registered HTTP endpoint")
-	}
 
-	if provider.Spec.Implementation != capability.MitmdumpImplementation || provider.Spec.Executor != capability.NativeExecutor {
-		return planner.StepMaterial{}, errors.New("recording requires the registered mitmdump process binding")
+func recordMaterial(d recordingDeployment, _ context.Context, step scenario.Step, provider contract.Provider) (planner.StepMaterial, error) {
+	if err := d.checkRecorder(step, provider); err != nil {
+		return planner.StepMaterial{}, err
 	}
+	target := d.targets[step.Target]
 	// Keep the scenario and frozen identity; the adapter receives its own contract.
 	step.Capability = recordingRef
 	draft, err := capability.BuildHTTPRecording(step, target.URL, d.maxBytes)
@@ -228,7 +238,24 @@ func recordMaterial(d recordingDeployment, _ context.Context, step scenario.Step
 	}, nil
 }
 
+func (d recordingDeployment) checkRecorder(step scenario.Step, provider contract.Provider) error {
+	_, exists := d.targets[step.Target]
+	if !exists {
+		return errors.New("target does not resolve to a registered HTTP endpoint")
+	}
+
+	if provider.Spec.Implementation != capability.MitmdumpImplementation || provider.Spec.Executor != capability.NativeExecutor {
+		return errors.New("recording requires the registered mitmdump process binding")
+	}
+	return nil
+}
+
 func (d recordingDeployment) checkExecution(ctx context.Context, execution planner.Execution) error {
+	return d.validateSteps(ctx, execution, false)
+}
+
+func (d recordingDeployment) validateSteps(ctx context.Context, execution planner.Execution, chainChecked bool) error {
+	d.files = make(map[previewFileKey][]byte)
 	if err := planner.CheckStartCapacity(execution.Steps, d.pools); err != nil {
 		return err
 	}
@@ -246,76 +273,57 @@ func (d recordingDeployment) checkExecution(ctx context.Context, execution plann
 		readySources[s.ID] = liveSources[s.ID] || (task && s.Binding.Readiness == contract.TaskRunningV1)
 	}
 	// Other data-only compositions may still be previewed without being executable.
-	if checkChain {
+	if checkChain && !chainChecked {
 		if err := checkSampleChain(d.directory, execution); err != nil {
 			return err
 		}
 	}
 	for _, step := range execution.Steps {
-		if step.BudgetMS > execution.BudgetMS {
-			return &planner.RelationshipError{Step: step.ID, Field: "budget_ms", Detail: "execution and end processing exceed the batch budget"}
-		}
-		adapter, ok := d.adapterFor(step.Capability)
-		if !ok {
-			return &planner.RelationshipError{Step: step.ID, Field: "capability", Detail: "unregistered adapter"}
-		}
-		if err := adapter.check(d, ctx, execution, step); err != nil {
+		if err := d.validateStep(ctx, execution, step, liveSources, readySources); err != nil {
 			return err
-		}
-		if adapter.ownsDependencies {
-			continue
-		}
-		if step.StopAfter != nil && !d.supportsCaptureStop(execution, step) {
-			return &planner.RelationshipError{Step: step.ID, Field: "stop_after", Detail: "selected binding has no normal stop operation that confirms completion and output delivery"}
-		}
-		hasLive := false
-		for _, dep := range step.Dependencies {
-			if dep.Gate == scenario.WhileRunning {
-				if hasLive {
-					return &planner.RelationshipError{Step: step.ID, Field: "dependencies", Detail: "duplicate sustained dependency"}
-				}
-				hasLive = true
-			}
-			if dep.Gate == scenario.WhileRunning && (!liveSources[dep.Step] ||
-				!canFollowLive(step) || len(execution.Steps) != 2 || execution.ModelBudget != nil) {
-				return &planner.RelationshipError{Step: step.ID, Field: "dependencies", Detail: "binding exposes no ready evidence or unsupported overlap (requires capture_open_v1 or task_live_v1 and a stoppable task): " + dep.Step}
-			}
-			if dep.Gate == scenario.WhenReady && !readySources[dep.Step] {
-				return &planner.RelationshipError{Step: step.ID, Field: "dependencies", Detail: "missing readiness condition on predecessor " + dep.Step}
-			}
 		}
 	}
 	return nil
 }
 
-// Operations are a set. Retain the wire order of published V3 bindings so
-// reordering a declaration cannot strand an already running operation.
-func bindingOperations(actions []contract.Action) []contract.Action {
-	order := [...]contract.Action{contract.ActionStart, contract.ActionInspect, contract.ActionStop, contract.ActionCollect, contract.ActionCleanup}
-	out := slices.Clone(actions)
-	slices.SortFunc(out, func(a, b contract.Action) int {
-		return cmp.Compare(slices.Index(order[:], a), slices.Index(order[:], b))
-	})
-	return out
-}
-
-func bindingDigest(provider, executor contract.Ref, declaration contract.Provider, tool, addon string) (string, error) {
-	return digestWithOrder(provider, executor, declaration.Metadata, bindingOperations(declaration.Spec.Operations), tool, addon)
-}
-
-func digestWithOrder(provider, executor, ref contract.Ref, actions []contract.Action, tool, addon string) (string, error) {
-	body, err := json.Marshal(struct {
-		Provider, Executor contract.Ref
-		ProviderRef        contract.Ref
-		Operations         []contract.Action
-		ToolDigest         string
-		AddonDigest        string
-	}{provider, executor, ref, actions, tool, addon})
-	if err != nil {
-		return "", err
+func (d recordingDeployment) validateStep(ctx context.Context, execution planner.Execution, step planner.ExecutionStep, liveSources, readySources map[string]bool) error {
+	if step.BudgetMS > execution.BudgetMS {
+		return &planner.RelationshipError{Step: step.ID, Field: "budget_ms", Detail: "execution and end processing exceed the batch budget"}
 	}
-	hash := sha256.Sum256(body)
-	return hex.EncodeToString(hash[:]), nil
+	adapter, ok := d.adapterFor(step.Capability)
+	if !ok {
+		return &planner.RelationshipError{Step: step.ID, Field: "capability", Detail: "unregistered adapter"}
+	}
+	if err := adapter.check(d, ctx, execution, step); err != nil {
+		return err
+	}
+	if adapter.ownsDependencies {
+		return nil
+	}
+	if step.StopAfter != nil && !d.supportsCaptureStop(execution, step) {
+		return &planner.RelationshipError{Step: step.ID, Field: "stop_after", Detail: "selected binding has no normal stop operation that confirms completion and output delivery"}
+	}
+	return checkLiveSources(execution, step, liveSources, readySources)
+}
+
+func checkLiveSources(execution planner.Execution, step planner.ExecutionStep, liveSources, readySources map[string]bool) error {
+	hasLive := false
+	for _, dep := range step.Dependencies {
+		if dep.Gate == scenario.WhileRunning {
+			if hasLive {
+				return &planner.RelationshipError{Step: step.ID, Field: "dependencies", Detail: "duplicate sustained dependency"}
+			}
+			hasLive = true
+		}
+		if dep.Gate == scenario.WhileRunning && (!liveSources[dep.Step] ||
+			!canFollowLive(step) || len(execution.Steps) != 2 || execution.ModelBudget != nil) {
+			return &planner.RelationshipError{Step: step.ID, Field: "dependencies", Detail: "binding exposes no ready evidence or unsupported overlap (requires capture_open_v1 or task_live_v1 and a stoppable task): " + dep.Step}
+		}
+		if dep.Gate == scenario.WhenReady && !readySources[dep.Step] {
+			return &planner.RelationshipError{Step: step.ID, Field: "dependencies", Detail: "missing readiness condition on predecessor " + dep.Step}
+		}
+	}
+	return nil
 }
 
 func validRegistration(value config.Registration) bool {
@@ -345,6 +353,8 @@ func ProcessBindings(directory *catalog.Catalog, implementation, tool, addon str
 	}
 	return keys, nil
 }
+
+// RecordingBindings returns the registered capture routes.
 func RecordingBindings(directory *catalog.Catalog, settings config.PreviewSettings) ([]dispatch.Binding, error) {
 	_, addon, err := mitmdump.Recorder()
 	if err != nil {
@@ -352,6 +362,8 @@ func RecordingBindings(directory *catalog.Catalog, settings config.PreviewSettin
 	}
 	return ProcessBindings(directory, capability.MitmdumpImplementation, settings.RecordingToolSHA256, addon)
 }
+
+// ReplayBindings returns the registered replay routes.
 func ReplayBindings(directory *catalog.Catalog, settings config.PreviewSettings) ([]dispatch.Binding, error) {
 	_, addon, err := mitmdump.Replay()
 	if err != nil {
@@ -359,15 +371,10 @@ func ReplayBindings(directory *catalog.Catalog, settings config.PreviewSettings)
 	}
 	return ProcessBindings(directory, capability.MitmdumpReplayImplementation, settings.RecordingToolSHA256, addon)
 }
+
+// LoadBindings binds a load tool to one approved script digest.
 func LoadBindings(directory *catalog.Catalog, tool, script string) ([]dispatch.Binding, error) {
 	return ProcessBindings(directory, capability.K6Implementation, tool, script)
-}
-
-func processBinding(declaration contract.Provider, tool, script string) (dispatch.Binding, error) {
-	provider := contract.Ref{ID: declaration.Spec.Implementation, Version: "v1"}
-	executor := contract.Ref{ID: declaration.Spec.Executor, Version: "v1"}
-	digest, err := bindingDigest(provider, executor, declaration, tool, script)
-	return dispatch.Binding{Provider: provider, Executor: executor, Digest: digest}, err
 }
 
 // AllowsExecution checks the shape supported by the installed adapters without running a tool.
@@ -406,7 +413,22 @@ func ValidateTrafficPlan(ctx context.Context, directory *catalog.Catalog, settin
 	}
 	deployed.samples = samples
 	deployed.directory = directory
-	for _, step := range plan.Execution.Steps {
+	if err := deployed.checkFrozenBindings(ctx, plan.Execution); err != nil {
+		return err
+	}
+	if err := deployed.validateSteps(ctx, plan.Execution, true); err != nil {
+		var invalid *planner.RelationshipError
+		if errors.As(err, &invalid) {
+			return errors.Join(runtime.ErrUnsupportedPlan, invalid)
+		}
+		return err
+	}
+	return nil
+}
+
+func (deployed recordingDeployment) checkFrozenBindings(ctx context.Context, execution planner.Execution) error {
+	directory := deployed.directory
+	for _, step := range execution.Steps {
 		adapter, _ := deployed.adapterFor(step.Capability)
 		declaration, err := planner.FrozenProvider(directory, step)
 		if err != nil {
@@ -426,13 +448,6 @@ func ValidateTrafficPlan(ctx context.Context, directory *catalog.Catalog, settin
 			return errors.Join(runtime.ErrUnsupportedPlan, &planner.RelationshipError{Step: step.ID, Field: "binding", Detail: "original execution binding no longer matches the deployment"})
 		}
 	}
-	if err := deployed.checkExecution(ctx, plan.Execution); err != nil {
-		var invalid *planner.RelationshipError
-		if errors.As(err, &invalid) {
-			return errors.Join(runtime.ErrUnsupportedPlan, invalid)
-		}
-		return err
-	}
 	return nil
 }
 
@@ -447,6 +462,7 @@ func (d recordingDeployment) frozenMaterial(ctx context.Context, adapter preview
 	return d.resolve(ctx, scenario.Step{ID: step.ID, Capability: step.Capability, Target: step.Target.ResourceID,
 		Parameters: values, Inputs: step.Inputs, Dependencies: step.Dependencies, StopAfter: step.StopAfter}, declaration)
 }
+
 func (a previewAdapter) matchesTrafficBinding(step planner.ExecutionStep, current planner.StepMaterial) bool {
 	if step.AdapterContract != current.AdapterContract || step.Target != current.Target || !reflect.DeepEqual(step.Binding, current.Binding) ||
 		step.BudgetMS != current.BudgetMS || !maps.Equal(step.Outputs, current.Outputs) || (len(step.Cleanup) != 0) != (len(current.Cleanup) != 0) {

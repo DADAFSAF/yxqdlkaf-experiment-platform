@@ -14,6 +14,7 @@ import (
 // PreviewSettings maps deployment-owned project targets and a released tool
 // contract to a local execution position.
 type PreviewSettings struct {
+	MaxActiveSteps      *uint16             `json:"max_active_steps,omitempty"`
 	HTTPTasks           []HTTPTask          `json:"http_tasks,omitempty"`
 	MiddlewareExecution bool                `json:"middleware_execution,omitempty"`
 	Middleware          []MiddlewareRoute   `json:"middleware_routes,omitempty"`
@@ -69,6 +70,7 @@ type ComparisonExecutionSettings struct {
 	CgroupRoot         string                   `json:"cgroup_root"`
 }
 
+// ComparisonTarget registers a comparison workspace and its optional generator.
 type ComparisonTarget struct {
 	GeneratorSHA256 string `json:"generator_sha256,omitempty"`
 	Registration
@@ -103,6 +105,11 @@ func ReadPreviewSettings(path string) (*PreviewSettings, error) {
 		return nil, errors.New("preview deployment declaration must be a regular file within 1 MiB")
 	}
 	limited := &io.LimitedReader{R: file, N: maximumBytes + 1}
+	return decodePreview(limited)
+}
+
+func decodePreview(limited *io.LimitedReader) (*PreviewSettings, error) {
+	var err error
 	decoder := json.NewDecoder(limited)
 	decoder.DisallowUnknownFields()
 	var value PreviewSettings
@@ -111,6 +118,10 @@ func ReadPreviewSettings(path string) (*PreviewSettings, error) {
 	}
 	if err := decoder.Decode(new(json.RawMessage)); !errors.Is(err, io.EOF) || limited.N == 0 {
 		return nil, errors.New("preview deployment declaration requires one JSON object within 1 MiB")
+	}
+	// Sustained pairs need two workers regardless of executor capacity.
+	if n := value.MaxActiveSteps; n != nil && (*n < 2 || *n > 8) {
+		return nil, errors.New("max_active_steps must be between 2 and 8")
 	}
 	if _, _, _, err := value.ProcessSlots.Limits(); err != nil {
 		return nil, err

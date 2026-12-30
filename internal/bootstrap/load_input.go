@@ -38,10 +38,15 @@ func loadTarget(d recordingDeployment, ctx context.Context, e planner.Execution,
 	if json.Unmarshal(step.Intent, &intent) != nil {
 		return invalid()
 	}
-	if err := d.checkProjectFiles(ctx, e.ProjectID, ".js", step, intent.Script, intent.Template, intent.MatchesTemplate); err != nil {
+	if err := d.checkProjectFiles(ctx, e.ProjectID, ".js", step, projectInputs{intent.Script, intent.Template, intent.MatchesTemplate}); err != nil {
 		return err
 	}
 	rec, err := index.FindLifecycle(ctx, intent.Sample)
+	return d.validateLoadSample(rec, err, intent, e.ProjectID, invalid)
+}
+
+func (d recordingDeployment) validateLoadSample(rec artifact.LifecycleRecord, err error, intent capability.HTTPLoadIntent, project string, invalid func() error) error {
+
 	// A registration-only preview may precede upload. Existing files must
 	// still match, and this exception never applies to executable bindings.
 	if d.load.previewOnly && errors.Is(err, artifact.ErrNotIndexed) {
@@ -50,7 +55,7 @@ func loadTarget(d recordingDeployment, ctx context.Context, e planner.Execution,
 	if err != nil && !errors.Is(err, artifact.ErrNotIndexed) {
 		return err
 	}
-	if err != nil || rec.Ref != intent.Sample || rec.State != artifact.Available || rec.ExpiredForNewUse || rec.ProjectID != e.ProjectID ||
+	if err != nil || rec.Ref != intent.Sample || rec.State != artifact.Available || rec.ExpiredForNewUse || rec.ProjectID != project ||
 		rec.Kind != (contract.Ref{ID: "load-dataset", Version: "v1"}) || rec.Body.SHA256 != intent.SampleSHA256 ||
 		rec.Body.SizeBytes < 1 || rec.Body.SizeBytes > LoadSampleLimit {
 		return invalid()

@@ -31,6 +31,33 @@ func (f *copyFiles) ProjectFile(_ context.Context, project string, ref, kind con
 	return []byte("approved"), nil
 }
 
+func TestPreviewFileScope(t *testing.T) {
+	d := recordingDeployment{files: make(map[previewFileKey][]byte)}
+	f := &copyFiles{}
+	read := func(ctx context.Context, project, version string) error {
+		_, err := d.readProjectFile(ctx, f, project, contract.Ref{ID: "shop", Version: version}, capability.ProjectScriptRef, ".js")
+		return err
+	}
+	f.err = errors.New("temporary")
+	if read(t.Context(), "shop", "1") == nil {
+		t.Fatal("lost failure")
+	}
+	f.err = nil
+	for _, v := range []string{"1", "1", "2"} {
+		if err := read(t.Context(), "shop", v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := read(t.Context(), "other", "1"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if !errors.Is(read(ctx, "shop", "1"), context.Canceled) || len(f.reads) != 4 {
+		t.Fatal(f.reads)
+	}
+}
+
 func TestCopyChecksTargetBeforeOpeningFiles(t *testing.T) {
 	dir, err := LoadCatalog()
 	if err != nil {

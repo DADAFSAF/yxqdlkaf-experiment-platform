@@ -119,33 +119,6 @@ func (g *AdmissionGate) syncCases(ctx context.Context, source taskCaseSource) ([
 	return items, nil
 }
 
-// The existing single review worker also handles post-terminal checks.
-// Each pass reads only open cases. No new Run or ordinary start is issued.
-func (r *TrafficRuntime) checkOpenTasks(w *ReviewWorker) error {
-	source, ok := w.Store.(taskCaseSource)
-	if !ok {
-		return nil
-	}
-	read, cancel := context.WithTimeout(r.Parent, 2*time.Second)
-	items, err := r.Gate.syncCases(read, source)
-	cancel()
-	if err != nil {
-		return err
-	}
-	for _, item := range items {
-		if !time.Now().Before(item.Deadline) {
-			continue
-		}
-		ctx, finish := context.WithDeadline(r.Parent, item.Deadline)
-		err := w.Recovery.checkTaskCase(ctx, source, item, item.Deadline, false)
-		finish()
-		if err != nil && r.ReportError != nil && r.Parent.Err() == nil {
-			r.ReportError(err)
-		}
-	}
-	return nil
-}
-
 func (r TrafficRecovery) checkTaskCase(ctx context.Context, source taskCaseSource, item persistence.TaskCase, deadline time.Time, manual bool) error {
 	plan, err := r.Plans.Find(ctx, item.Plan)
 	if err != nil {
@@ -193,6 +166,10 @@ func (r TrafficRecovery) confirmOriginalTask(ctx context.Context, a contract.Rec
 	if err != nil {
 		return err
 	}
+	return settleOriginalTask(state, readOnly, op, send)
+}
+
+func settleOriginalTask(state *contract.OperationSnapshot, readOnly bool, op contract.OperationIntent, send func(contract.Action) (*contract.OperationSnapshot, error)) error {
 	if state == nil {
 		return errTaskUnconfirmed
 	}
@@ -205,11 +182,15 @@ func (r TrafficRecovery) confirmOriginalTask(ctx context.Context, a contract.Rec
 	if readOnly || !taskCanStop(op) || state.RemoteStatus != "running" {
 		return errTaskUnconfirmed
 	}
+	return stopAndConfirmTask(send)
+}
+
+func stopAndConfirmTask(send func(contract.Action) (*contract.OperationSnapshot, error)) error {
 	// Stop registration is unique per case, even across process restarts.
 	if _, err := send(contract.ActionStop); err != nil {
 		return err
 	}
-	state, err = send(contract.ActionInspect)
+	state, err := send(contract.ActionInspect)
 	if err != nil {
 		return err
 	}

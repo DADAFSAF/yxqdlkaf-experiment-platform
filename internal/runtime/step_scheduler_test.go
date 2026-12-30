@@ -145,3 +145,33 @@ func TestConcurrentOutageStopReceipts(t *testing.T) {
 		t.Fatal("missing or duplicated stop receipt")
 	}
 }
+
+func TestStepSchedulerConfiguredLimit(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	control := &trafficRunControl{gate: testStartGate(t, time.Now().Add(time.Minute), nil), stop: cancel}
+	release := make(chan struct{})
+	store := blockedStepStore{entered: make(chan string, 3), release: map[string]chan struct{}{"a": release, "b": release, "c": release}}
+	limit := uint16(3)
+	r := TrafficRuntime{Parent: ctx, Store: store, MaxActiveSteps: &limit}
+	var plan planner.Execution
+	for _, id := range []string{"a", "b", "c"} {
+		plan.Steps = append(plan.Steps, planner.ExecutionStep{ID: id, Capability: contract.Ref{ID: capability.HTTPReplayID, Version: "v1"}, AdapterContract: contract.Ref{ID: capability.HTTPReplayAdapter, Version: "v1"}})
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- r.scheduleSteps(ctx, persistence.AcceptedRun{RunID: "run", Deadline: time.Now().Add(-time.Second)}, plan, control)
+	}()
+	for range 3 {
+		select {
+		case <-store.entered:
+		case <-time.After(time.Second):
+			close(release)
+			t.Fatal("third worker blocked")
+		}
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

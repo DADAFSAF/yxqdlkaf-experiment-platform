@@ -37,6 +37,15 @@ func TestInterventionUsesFrozenAdapter(t *testing.T) {
 
 // Exercise the actual window journal, independent request/receipt writes and
 // terminal report read. Only connection-local tables exist on this search path.
+type coverageFixture struct {
+	store              Runs
+	first, recovery    contract.LoadObservation
+	step, fault        planner.ExecutionStep
+	intent             capability.HTTPLoadIntent
+	fact               trafficStepFact
+	launch, inspection contract.ExecutionCall
+}
+
 func TestTerminalLoadCoverage(t *testing.T) {
 	dsn := os.Getenv("PG_V3_TEST_DATABASE_URL")
 	if dsn == "" {
@@ -104,10 +113,20 @@ func TestTerminalLoadCoverage(t *testing.T) {
 		must(store.FinishCollection(ctx, c, contract.CollectReceipt{ID: c.ID, Request: key, Read: true, Observation: &o}))
 	}
 	collect(first, "before")
+	f := coverageFixture{store: store, first: first, recovery: window(500 * time.Millisecond), step: step, intent: intent}
+	f.seedRemoval(ctx, must, exec, collect)
+	f.checkRestart(t, ctx)
+	check := f.checkEvidence(t, ctx)
+	checkCoverageGaps(t, check)
+	f.checkDelivery(t, ctx, check)
+}
+
+func (f *coverageFixture) seedRemoval(ctx context.Context, must func(error), exec func(string, ...any), collect func(contract.LoadObservation, string)) {
+	db, store, start := f.store.DB, f.store, f.first.Start
 	exec(`INSERT INTO attempts(run_id,step_key,attempt_id,operation_id,binding_digest,external_idem_key,external_handle,binding,provider_ref,executor_ref)
 	VALUES('r','fault','inject','rule','fault-binding','original','"original"','{"handle_scope":"proxy-rule"}',
 		'{"id":"toxiproxy","version":"v1"}','{"id":"proxy-http","version":"v1"}')`)
-	recovery := window(500 * time.Millisecond)
+	recovery := f.recovery
 	removed := recovery.Start.Add(-time.Nanosecond)
 	inspection := contract.ExecutionCall{RunID: "r", StepKey: "fault", AttemptID: "inject", OperationID: "rule",
 		Provider: contract.Ref{ID: "toxiproxy", Version: "v1"}, Executor: contract.Ref{ID: "proxy-http", Version: "v1"},
@@ -134,6 +153,11 @@ func TestTerminalLoadCoverage(t *testing.T) {
 	fault := planner.ExecutionStep{ID: "fault", Intent: json.RawMessage(`{"load_step":"load","recovery_ms":500}`)}
 	fault.Binding.ContractDigest = inspection.BindingDigest
 	fact := trafficStepFact{Latency: &LatencyEvidence{RemovedAt: recovery.Start, StableStart: start, StableEnd: recovery.End, WindowStart: recovery.Start, WindowEnd: recovery.End}}
+	f.launch, f.inspection, f.fault, f.fact = launch, inspection, fault, fact
+}
+
+func (f coverageFixture) checkRestart(t *testing.T, ctx context.Context) {
+	db, recovery, fact := f.store.DB, f.recovery, f.fact
 	t.Run("restart", func(t *testing.T) {
 		completion := TrafficCompletion{RunID: "r", StepKey: "fault", AttemptID: "inject", Latency: fact.Latency, FinishedAt: recovery.End}
 		for _, valid := range []bool{true, false} {
@@ -147,6 +171,15 @@ func TestTerminalLoadCoverage(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			_, err = tx.ExecContext(ctx, `INSERT INTO attempts(run_id,step_key,attempt_id,operation_id,binding_digest,external_idem_key) VALUES('z','other','extra','another','digest','key');
+ INSERT INTO run_events(run_id,kind,observed_at) VALUES('z','run_stop_requested',now())`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			batch, err := batchRecoveryAttempts(ctx, tx, []string{"r", "z"})
+			if err != nil || len(batch) != 3 || batch[0].StopRequestedAt != nil || batch[2].RunID != "z" || batch[2].StopRequestedAt == nil {
+				t.Fatalf("recovery batch: %v %+v", err, batch)
+			}
 			attempts, err := listRecoveryAttempts(ctx, tx, "r")
 			if err != nil || len(attempts) != 2 || attempts[0].StepKey != "fault" || attempts[0].IdentityConflict || attempts[0].Reclaimed != valid {
 				t.Fatalf("restart with valid proof=%v: %+v, %v", valid, attempts, err)
@@ -159,6 +192,13 @@ func TestTerminalLoadCoverage(t *testing.T) {
 			}
 		}
 	})
+}
+
+type coverageCheck func(*testing.T, string, bool)
+
+func (f coverageFixture) checkEvidence(t *testing.T, ctx context.Context) coverageCheck {
+	db, step, fault, fact, recovery := f.store.DB, f.step, f.fault, f.fact, f.recovery
+	intent, payload := f.intent, step.Intent
 	check := func(t *testing.T, change string, ok bool) {
 		t.Helper()
 		tx, err := db.BeginTx(ctx, nil)
@@ -212,6 +252,10 @@ func TestTerminalLoadCoverage(t *testing.T) {
 		check(t, `DELETE FROM run_events WHERE kind LIKE 'collect_%';
 			UPDATE attempts SET intent=intent #- '{intent,payload,observation_reader}'`, true)
 	})
+	return check
+}
+
+func checkCoverageGaps(t *testing.T, check coverageCheck) {
 	for name, change := range map[string]string{
 		"foreign_creation_provider": `UPDATE run_events SET payload=jsonb_set(payload,'{call,provider,id}','"other"')
 			WHERE internal_request_id='launch' AND kind='execution_call_recorded';
@@ -252,6 +296,11 @@ func TestTerminalLoadCoverage(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) { check(t, change, false) })
 	}
+}
+
+func (f coverageFixture) checkDelivery(t *testing.T, ctx context.Context, check coverageCheck) {
+	db, store, first := f.store.DB, f.store, f.first
+	launch, inspection := f.launch, f.inspection
 	t.Run("duplicate_delivery", func(t *testing.T) {
 		// Competing deliveries of a sealed interval must not create a new
 		// observation or counter request, even after the Run has finished.

@@ -26,6 +26,25 @@ import (
 	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/transport"
 )
 
+type trafficAssembly struct {
+	runs                                         persistence.Runs
+	gate                                         *runtime.AdmissionGate
+	settings                                     config.DatabaseSettings
+	recovery                                     *startupRecovery
+	preview                                      *config.PreviewSettings
+	local                                        *config.RecordingExecutionSettings
+	dir                                          *catalog.Catalog
+	policies                                     runtime.StepPolicies
+	index                                        persistence.ArtifactIndex
+	bodies                                       *artifact.LocalStore
+	files                                        *liveArtifacts
+	bindings                                     map[dispatch.Binding]dispatch.ProviderBinding
+	pools                                        map[string]*executor.StartPool
+	native                                       *executor.LocalProcesses
+	router                                       *dispatch.Dispatcher
+	loadEnabled, comparisonEnabled, tasksEnabled bool
+}
+
 func assembleRecording(parent context.Context, runs persistence.Runs, gate *runtime.AdmissionGate, settings config.DatabaseSettings, recovery *startupRecovery) (transport.RunSubmitter, *liveArtifacts, func(), error) {
 	if settings.Isolated() {
 		return nil, nil, nil, nil
@@ -45,60 +64,92 @@ func assembleRecording(parent context.Context, runs persistence.Runs, gate *runt
 	if preview == nil || (assetsOnly && (settings.ArtifactRoot == "" || settings.ReadOnlyArtifactRoot != "")) {
 		return nil, nil, nil, nil
 	}
+	a := trafficAssembly{runs: runs, gate: gate, settings: settings, recovery: recovery, preview: preview, loadEnabled: loadEnabled, comparisonEnabled: comparisonEnabled, tasksEnabled: tasksEnabled}
+	return a.assemble(parent, assetsOnly)
+}
+
+func (a *trafficAssembly) assemble(parent context.Context, assetsOnly bool) (transport.RunSubmitter, *liveArtifacts, func(), error) {
+	if err := a.openFiles(); err != nil {
+		return nil, nil, nil, err
+	}
+	// File validation and version pinning are available before a tool can run.
+	// Keep raw flow conversion, execution and maintenance disabled in this mode.
+	if assetsOnly {
+		return nil, a.files, func() { a.bodies.Close() }, nil
+	}
+	service, stop, err := a.start(parent)
+	if err != nil {
+		a.bodies.Close()
+		return nil, nil, nil, err
+	}
+	a.files.filter = sampleFilter()
+	return service, a.files, stop, nil
+}
+
+func (a *trafficAssembly) openFiles() error {
+	settings, recovery := a.settings, a.recovery
+	var err error
 	root := settings.ArtifactRoot
 	var local *config.RecordingExecutionSettings
 	if settings.RecordingExecutionPath != "" {
 		value, err := config.ReadRecordingExecution(settings.RecordingExecutionPath)
 		if err != nil {
-			return nil, nil, nil, err
+			return err
 		}
 		local, root = &value, value.ArtifactRoot
 	}
 	if root == "" {
-		return nil, nil, nil, errors.New("execution requires a deployment-owned artifact root")
+		return errors.New("execution requires a deployment-owned artifact root")
 	}
 	dir := recovery.directory
 	if dir == nil {
 		dir, err = bootstrap.LoadCatalog()
 		if err != nil {
-			return nil, nil, nil, err
+			return err
 		}
 	}
 	policies, err := bootstrap.ExecutionPolicies(dir)
 	if err != nil {
-		return nil, nil, nil, err
+		return err
 	}
+	a.local, a.dir, a.policies = local, dir, policies
+	return a.openArtifactStore(root)
+}
+
+func (a *trafficAssembly) openArtifactStore(root string) error {
 	bodies, err := artifact.OpenLocalStore(root)
 	if err != nil {
-		return nil, nil, nil, err
+		return err
 	}
-	index := persistence.ArtifactIndex{DB: runs.DB}
+	index := persistence.ArtifactIndex{DB: a.runs.DB}
 	publisher, err := artifact.NewPublisher(bodies, index)
 	if err != nil {
 		bodies.Close()
-		return nil, nil, nil, err
+		return err
 	}
 	lifecycle, err := artifact.NewLifecycle(publisher, index)
 	if err != nil {
 		bodies.Close()
-		return nil, nil, nil, err
+		return err
 	}
 	open := func(ctx context.Context, indexed persistence.IndexedArtifact) (io.ReadCloser, error) {
 		return lifecycle.Open(ctx, indexed.Ref)
 	}
-	// File validation and version pinning are available before a tool can run.
-	// Keep raw flow conversion, execution and maintenance disabled in this mode.
-	if assetsOnly {
-		return nil, &liveArtifacts{pub: publisher, open: open, lifecycle: lifecycle}, func() { bodies.Close() }, nil
-	}
+	a.index, a.bodies = index, bodies
+	a.files = &liveArtifacts{pub: publisher, open: open, lifecycle: lifecycle}
+	return nil
+}
+
+func (a *trafficAssembly) registerProviders() error {
+	dir, recovery, preview := a.dir, a.recovery, a.preview
+	tasksEnabled, loadEnabled, comparisonEnabled, local := a.tasksEnabled, a.loadEnabled, a.comparisonEnabled, a.local
 	bindings := make(map[dispatch.Binding]dispatch.ProviderBinding)
 	var history bootstrap.RetainedControls
 	if recovery.err == nil {
 		history = bootstrap.PendingControls(recovery.pending)
 	}
 	if err := registerLatency(dir, preview.LatencyTargets, bindings, history); err != nil {
-		bodies.Close()
-		return nil, nil, nil, err
+		return err
 	}
 	limits := map[string]int{}
 	if tasksEnabled || loadEnabled {
@@ -107,51 +158,62 @@ func assembleRecording(parent context.Context, runs persistence.Runs, gate *runt
 	if local != nil || loadEnabled || comparisonEnabled {
 		n, _, _, e := preview.ProcessSlots.Limits()
 		if e != nil {
-			bodies.Close()
-			return nil, nil, nil, e
+			return e
 		}
 		limits[capability.NativeExecutor] = n
 	}
 	pools, err := executor.NewStartPools(limits)
 	if err != nil {
-		bodies.Close()
-		return nil, nil, nil, err
+		return err
 	}
 	if tasksEnabled {
 		if e := registerHTTPTasks(dir, preview.HTTPTasks, pools[capability.HTTPTaskExecutor], bindings, history); e != nil {
-			bodies.Close()
-			return nil, nil, nil, e
+			return e
 		}
 	}
-	var native *executor.LocalProcesses
-	if local != nil {
-		native, err = registerLocalTraffic(pools[capability.NativeExecutor], dir, *preview, *local, lifecycle, index, bindings)
-		if err != nil {
-			bodies.Close()
-			return nil, nil, nil, err
-		}
-	}
-	if loadEnabled {
-		native, err = registerLoad(pools[capability.NativeExecutor], native, dir, *preview, local, lifecycle, index, bindings)
-		if err != nil {
-			bodies.Close()
-			return nil, nil, nil, err
-		}
-	}
-	if comparisonEnabled {
-		native, err = registerComparison(pools[capability.NativeExecutor], native, dir, *preview, local, lifecycle, index, bindings)
-		if err != nil {
-			bodies.Close()
-			return nil, nil, nil, err
-		}
+	a.bindings, a.pools = bindings, pools
+	if err := a.registerProcesses(); err != nil {
+		return err
 	}
 	history.RetainProcesses(dir, bindings)
+	return a.bindDispatcher()
+}
+
+func (a *trafficAssembly) registerProcesses() error {
+	local, pools, dir, preview := a.local, a.pools, a.dir, a.preview
+	lifecycle, index, bindings := a.files.lifecycle, a.index, a.bindings
+	var err error
+	var native *executor.LocalProcesses
+	if local != nil {
+		native, err = a.registerLocalTraffic(*local)
+		if err != nil {
+			return err
+		}
+	}
+	if a.loadEnabled {
+		native, err = registerLoad(pools[capability.NativeExecutor], native, dir, *preview, local, lifecycle, index, bindings)
+		if err != nil {
+			return err
+		}
+	}
+	if a.comparisonEnabled {
+		native, err = registerComparison(pools[capability.NativeExecutor], native, dir, *preview, local, lifecycle, index, bindings)
+		if err != nil {
+			return err
+		}
+	}
+	a.native = native
+	return nil
+}
+
+func (a *trafficAssembly) bindDispatcher() error {
+	bindings, dir, runs := a.bindings, a.dir, a.runs
+	preview, pools := a.preview, a.pools
 	router, err := dispatch.New(bindings, bootstrap.StartGuard(dir, runs.ValidateStartDispatch), runs.ValidateControlDispatch)
 	if err != nil {
-		bodies.Close()
-		return nil, nil, nil, err
+		return err
 	}
-	if loadEnabled {
+	if a.loadEnabled {
 		routes := make(map[contract.ObservationBinding]dispatch.Observer)
 		for _, target := range preview.Load.Targets {
 			if target.Reader == nil {
@@ -159,17 +221,29 @@ func assembleRecording(parent context.Context, runs persistence.Runs, gate *runt
 			}
 			httpReader, err := executor.NewBoundHTTP(target.Reader.Origin, pools[capability.NativeExecutor])
 			if err != nil {
-				bodies.Close()
-				return nil, nil, nil, err
+				return err
 			}
 			routes[bootstrap.ObservationBinding(*target.Reader)] = provider.RequestCounter{HTTP: httpReader}
 		}
 		router = router.WithObservers(runs, routes)
 	}
+	a.router = router
+	return nil
+}
+
+func (a *trafficAssembly) start(parent context.Context) (*runtime.TrafficRuntime, func(), error) {
+	if err := a.registerProviders(); err != nil {
+		return nil, nil, err
+	}
+	settings, gate, runs, preview := a.settings, a.gate, a.runs, a.preview
+	policies, dir, index, bindings := a.policies, a.dir, a.index, a.bindings
+	lifecycle, publisher, open := a.files.lifecycle, a.files.pub, a.files.open
+	native, router, pools := a.native, a.router, a.pools
 	ctx, cancel := context.WithCancel(parent)
 	intake := instance.IntakeStore{Root: settings.StateDir, Generation: settings.Generation}
 	runs.HoldTarget = gate.HoldTarget
-	service := &runtime.TrafficRuntime{Policies: policies, DeploymentPaused: intake.Paused, Parent: ctx, Gate: gate, Store: runs, Plans: persistence.Plans{DB: runs.DB}, Lifecycle: lifecycle,
+	service := &runtime.TrafficRuntime{MaxActiveSteps: preview.MaxActiveSteps,
+		Policies: policies, DeploymentPaused: intake.Paused, Parent: ctx, Gate: gate, Store: runs, Plans: persistence.Plans{DB: runs.DB}, Lifecycle: lifecycle,
 		Dispatch:  runtime.RecordedDispatch{Ledger: runs, Router: router},
 		Collector: provider.RecordingCollector{Executor: native, Artifacts: publisher}, Generation: settings.Generation,
 		LoadCollector:       provider.K6Collector{Executor: native, Artifacts: publisher},
@@ -194,8 +268,7 @@ func assembleRecording(parent context.Context, runs persistence.Runs, gate *runt
 	service.Resets = &runtime.ResetStage{Store: runs, Lifecycle: lifecycle, Index: index}
 	if err := bootstrap.BindIndependentReset(service.Resets, runs, *preview, pools[capability.HTTPTaskExecutor]); err != nil {
 		cancel()
-		bodies.Close()
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	reconciler := runtime.TrafficRecovery{MarkReview: runs.MarkReview, Policies: policies, Resets: service.Resets, Plans: service.Plans, Store: runs, Dispatch: service.Dispatch, Lifecycle: lifecycle}
 	if native != nil {
@@ -206,6 +279,11 @@ func assembleRecording(parent context.Context, runs persistence.Runs, gate *runt
 		reconciler.ComparisonCollector = provider.ComparisonCollector{Executor: recovered, Artifacts: publisher}
 		reconciler.LoadCollector = provider.K6Collector{Executor: executor.RecoveredOutputs{Processes: native}, Artifacts: publisher}
 	}
+	return service, a.startWorkers(ctx, cancel, service, reconciler, runs), nil
+}
+
+func (a *trafficAssembly) startWorkers(ctx context.Context, cancel context.CancelFunc, service *runtime.TrafficRuntime, reconciler runtime.TrafficRecovery, runs persistence.Runs) func() {
+	recovery, gate, lifecycle := a.recovery, a.gate, a.files.lifecycle
 	if recovery.err == nil && len(recovery.pending) > 0 {
 		deadline, cancel := context.WithTimeout(ctx, 12*time.Second)
 		err := reconciler.Sweep(deadline, recovery.pending)
@@ -238,7 +316,7 @@ func assembleRecording(parent context.Context, runs persistence.Runs, gate *runt
 			OnError: func(error) { slog.Error("traffic evaluation work remains pending") }}
 		go func() { defer close(evaluationDone); worker.Run(ctx) }()
 	}
-	return service, &liveArtifacts{pub: publisher, open: open, filter: sampleFilter(), lifecycle: lifecycle}, func() {
+	return func() {
 		cancel()
 		service.Shutdown()
 		if reviewDone != nil {
@@ -247,12 +325,12 @@ func assembleRecording(parent context.Context, runs persistence.Runs, gate *runt
 		if evaluationDone != nil {
 			<-evaluationDone
 		}
-		bodies.Close()
-	}, nil
+		a.bodies.Close()
+	}
 }
 
-func registerLocalTraffic(pool *executor.StartPool, directory *catalog.Catalog, preview config.PreviewSettings, settings config.RecordingExecutionSettings,
-	lifecycle *artifact.Lifecycle, index persistence.ArtifactIndex, bindings map[dispatch.Binding]dispatch.ProviderBinding) (*executor.LocalProcesses, error) {
+func (a *trafficAssembly) registerLocalTraffic(settings config.RecordingExecutionSettings) (*executor.LocalProcesses, error) {
+	directory, preview := a.dir, *a.preview
 	listen, err := netip.ParseAddrPort(settings.Listen)
 	if err != nil || !listen.Addr().IsLoopback() || listen.Port() == 0 {
 		return nil, errors.New("recording listener must use loopback and a nonzero port")
@@ -269,6 +347,12 @@ func registerLocalTraffic(pool *executor.StartPool, directory *catalog.Catalog, 
 	if err != nil {
 		return nil, err
 	}
+	return a.bindLocalProcesses(settings, listen, tool.Size(), recordingKeys, replayKeys)
+}
+
+func (a *trafficAssembly) bindLocalProcesses(settings config.RecordingExecutionSettings, listen netip.AddrPort, size int64, recordingKeys, replayKeys []dispatch.Binding) (*executor.LocalProcesses, error) {
+	preview, pool := a.preview, a.pools[capability.NativeExecutor]
+	lifecycle, index, bindings := a.files.lifecycle, a.index, a.bindings
 	_, inspect, stop, err := preview.ProcessSlots.Limits()
 	if err != nil {
 		return nil, err
@@ -279,12 +363,12 @@ func registerLocalTraffic(pool *executor.StartPool, directory *catalog.Catalog, 
 		return nil, err
 	}
 	recorder, err := provider.NewProcess(native, provider.RecordingStrategy{Executable: settings.Executable,
-		ListenAddress: listen, MaxExecutableBytes: tool.Size(), MaxLogBytes: 65536})
+		ListenAddress: listen, MaxExecutableBytes: size, MaxLogBytes: 65536})
 	if err != nil {
 		return nil, err
 	}
 	replayer, err := provider.NewProcess(native, provider.ReplayStrategy{Executable: settings.Executable,
-		MaxExecutableBytes: tool.Size(), MaxLogBytes: 65536, Artifacts: lifecycle, Uses: index})
+		MaxExecutableBytes: size, MaxLogBytes: 65536, Artifacts: lifecycle, Uses: index})
 	if err != nil {
 		return nil, err
 	}

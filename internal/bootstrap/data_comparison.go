@@ -59,14 +59,8 @@ func configuredComparison(location config.Registration, settings *config.Compari
 }
 
 func (d *comparisonDeployment) resolve(step scenario.Step, provider contract.Provider) (planner.StepMaterial, error) {
-	if d == nil || d.targets[step.Target].ID == "" {
-		return planner.StepMaterial{}, &scenario.FieldError{Field: "target", Detail: "target does not resolve to a registered comparison workspace"}
-	}
-	if d.unavailable {
-		return planner.StepMaterial{}, &scenario.FieldError{Field: "target", Detail: "tool unavailable on the registered target"}
-	}
-	if provider.Spec.Implementation != capability.ComparisonImplementation || provider.Spec.Executor != capability.NativeExecutor {
-		return planner.StepMaterial{}, errors.New("comparison requires the registered DuckDB process binding")
+	if err := d.checkComparisonTarget(step, provider); err != nil {
+		return planner.StepMaterial{}, err
 	}
 	mapping, err := capability.DecodeComparisonMapping(step.Parameters["mapping"])
 	if err != nil {
@@ -98,6 +92,19 @@ func (d *comparisonDeployment) resolve(step scenario.Step, provider contract.Pro
 	}, nil
 }
 
+func (d *comparisonDeployment) checkComparisonTarget(step scenario.Step, provider contract.Provider) error {
+	if d == nil || d.targets[step.Target].ID == "" {
+		return &scenario.FieldError{Field: "target", Detail: "target does not resolve to a registered comparison workspace"}
+	}
+	if d.unavailable {
+		return &scenario.FieldError{Field: "target", Detail: "tool unavailable on the registered target"}
+	}
+	if provider.Spec.Implementation != capability.ComparisonImplementation || provider.Spec.Executor != capability.NativeExecutor {
+		return errors.New("comparison requires the registered DuckDB process binding")
+	}
+	return nil
+}
+
 func (d recordingDeployment) checkDatasetInputs(ctx context.Context, execution planner.Execution, step planner.ExecutionStep, slots ...string) error {
 	samples, _ := d.samples.(comparisonSamples)
 	for _, slot := range slots {
@@ -108,11 +115,8 @@ func (d recordingDeployment) checkDatasetInputs(ctx context.Context, execution p
 				return upstream.ID == source.Step && upstream.Capability == capability.GeneratorRef && source.Output == "dataset"
 			})
 			if idx >= 0 {
-				if source.Coverage != nil {
-					batch, err := capability.ReadGeneratorIntent(execution.Steps[idx].Intent)
-					if err != nil || source.Coverage.MinRows > batch.Rows || len(source.Coverage.RequiredKeys) > batch.Rows {
-						return &planner.RelationshipError{Step: step.ID, Field: "inputs." + slot + ".coverage", Detail: "required dataset scope exceeds the producer request"}
-					}
+				if err := checkGeneratorScope(execution.Steps[idx], step, slot); err != nil {
+					return err
 				}
 				continue
 			}
@@ -179,19 +183,20 @@ func checkSampleChain(directory *catalog.Catalog, plan planner.Execution) error 
 
 // A report has one comparison result. Its named inputs may come from
 // independent producers, each with its own immutable output and coverage.
-func validateComparisonBatch(directory *catalog.Catalog, plan planner.Execution) error {
-	if len(plan.Steps) == 0 {
-		return errors.New("empty data batch")
-	}
-	if plan.ModelBudget != nil {
-		return &planner.RelationshipError{Field: "model_budget", Detail: "data batch cannot use a model budget"}
-	}
-	// Diagnose the consumer even when its recorder precedes it in the plan.
-	// Standalone recording and replay do not enter this sample-chain check.
-	for _, step := range plan.Steps {
-		if step.Inputs["sample"].Step != "" && replayContract(directory, step.Capability) {
-			return &planner.RelationshipError{Step: step.ID, Field: "inputs.sample", Detail: "scoped replay requires a pre-recorded capture file version"}
+func checkGeneratorScope(producer, step planner.ExecutionStep, slot string) error {
+	source := step.Inputs[slot]
+	if source.Coverage != nil {
+		batch, err := capability.ReadGeneratorIntent(producer.Intent)
+		if err != nil || source.Coverage.MinRows > batch.Rows || len(source.Coverage.RequiredKeys) > batch.Rows {
+			return &planner.RelationshipError{Step: step.ID, Field: "inputs." + slot + ".coverage", Detail: "required dataset scope exceeds the producer request"}
 		}
+	}
+	return nil
+}
+
+func validateComparisonBatch(directory *catalog.Catalog, plan planner.Execution) error {
+	if err := checkComparisonShape(directory, plan); err != nil {
+		return err
 	}
 	generated := map[string]bool{}
 	var comparison *planner.ExecutionStep
@@ -218,6 +223,27 @@ func validateComparisonBatch(directory *catalog.Catalog, plan planner.Execution)
 			return &planner.RelationshipError{Step: step.ID, Field: "capability", Detail: "unsupported step in data batch"}
 		}
 	}
+	return checkComparisonLinks(plan, replays, comparison, generated)
+}
+
+func checkComparisonShape(directory *catalog.Catalog, plan planner.Execution) error {
+	if len(plan.Steps) == 0 {
+		return errors.New("empty data batch")
+	}
+	if plan.ModelBudget != nil {
+		return &planner.RelationshipError{Field: "model_budget", Detail: "data batch cannot use a model budget"}
+	}
+	// Diagnose the consumer even when its recorder precedes it in the plan.
+	// Standalone recording and replay do not enter this sample-chain check.
+	for _, step := range plan.Steps {
+		if step.Inputs["sample"].Step != "" && replayContract(directory, step.Capability) {
+			return &planner.RelationshipError{Step: step.ID, Field: "inputs.sample", Detail: "scoped replay requires a pre-recorded capture file version"}
+		}
+	}
+	return nil
+}
+
+func checkComparisonLinks(plan planner.Execution, replays []*planner.ExecutionStep, comparison *planner.ExecutionStep, generated map[string]bool) error {
 	if len(replays) > 0 {
 		if comparison == nil {
 			return &planner.RelationshipError{Step: replays[0].ID, Field: "inputs.scope", Detail: "a sample chain requires a comparison after replay"}
@@ -294,32 +320,26 @@ func successPredecessors(plan planner.Execution, query string) map[string]bool {
 	return required
 }
 
-func (d *comparisonDeployment) resolveGenerator(step scenario.Step, declared contract.Provider) (planner.StepMaterial, error) {
+func (d *comparisonDeployment) checkGeneratorTarget(step scenario.Step, declared contract.Provider) error {
 	if d == nil || d.targets[step.Target].GeneratorSHA256 == "" {
-		return planner.StepMaterial{}, &scenario.FieldError{Field: "target", Detail: "no project data generator is registered"}
+		return &scenario.FieldError{Field: "target", Detail: "no project data generator is registered"}
 	}
 	if d.unavailable || d.disabled[d.targets[step.Target].GeneratorSHA256] {
-		return planner.StepMaterial{}, &scenario.FieldError{Field: "target", Detail: "tool unavailable on the registered target"}
+		return &scenario.FieldError{Field: "target", Detail: "tool unavailable on the registered target"}
 	}
 	if declared.Spec.Implementation != capability.GeneratorImplementation || declared.Spec.Executor != capability.NativeExecutor {
-		return planner.StepMaterial{}, errors.New("invalid project generator binding")
+		return errors.New("invalid project generator binding")
 	}
-	var intent capability.GeneratorIntent
-	intent.DatasetStep = step.Inputs["dataset"].Step
-	var err error
-	intent.Script, intent.Template, err = capability.ProjectInputs(step)
-	if err != nil {
+	return nil
+}
+
+func (d *comparisonDeployment) resolveGenerator(step scenario.Step, declared contract.Provider) (planner.StepMaterial, error) {
+	if err := d.checkGeneratorTarget(step, declared); err != nil {
 		return planner.StepMaterial{}, err
 	}
-	if json.Unmarshal(step.Parameters["rows"], &intent.Rows) != nil || json.Unmarshal(step.Parameters["keyField"], &intent.KeyField) != nil {
-		return planner.StepMaterial{}, &scenario.FieldError{Field: "parameters", Detail: "rows and keyField are required"}
-	}
-	raw, err := json.Marshal(intent)
+	raw, err := generatorPayload(step)
 	if err != nil {
 		return planner.StepMaterial{}, err
-	}
-	if _, err := capability.ReadGeneratorIntent(raw); err != nil {
-		return planner.StepMaterial{}, &scenario.FieldError{Field: "parameters", Detail: err.Error()}
 	}
 	target := d.targets[step.Target]
 	binding, err := processBinding(declared, d.digest, target.GeneratorSHA256)
@@ -336,6 +356,27 @@ func (d *comparisonDeployment) resolveGenerator(step scenario.Step, declared con
 	}, nil
 }
 
+func generatorPayload(step scenario.Step) ([]byte, error) {
+	var intent capability.GeneratorIntent
+	intent.DatasetStep = step.Inputs["dataset"].Step
+	var err error
+	intent.Script, intent.Template, err = capability.ProjectInputs(step)
+	if err != nil {
+		return nil, err
+	}
+	if json.Unmarshal(step.Parameters["rows"], &intent.Rows) != nil || json.Unmarshal(step.Parameters["keyField"], &intent.KeyField) != nil {
+		return nil, &scenario.FieldError{Field: "parameters", Detail: "rows and keyField are required"}
+	}
+	raw, err := json.Marshal(intent)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := capability.ReadGeneratorIntent(raw); err != nil {
+		return nil, &scenario.FieldError{Field: "parameters", Detail: err.Error()}
+	}
+	return raw, nil
+}
+
 // GeneratorBindings binds each matching declaration to the pinned project script.
 func GeneratorBindings(directory *catalog.Catalog, tool, script string) ([]dispatch.Binding, error) {
 	return ProcessBindings(directory, capability.GeneratorImplementation, tool, script)
@@ -345,8 +386,36 @@ type projectFiles interface {
 	ProjectFile(context.Context, string, contract.Ref, contract.Ref, string) ([]byte, error)
 }
 
+type previewFileKey struct {
+	project, suffix string
+	ref, kind       contract.Ref
+}
+
+// Cache only successful reads within one validation. Target checks and
+// content checks still run separately for each consuming step.
+func (d recordingDeployment) readProjectFile(ctx context.Context, files projectFiles, project string, ref, kind contract.Ref, suffix string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	key := previewFileKey{project, suffix, ref, kind}
+	if data, ok := d.files[key]; ok {
+		return data, nil
+	}
+	data, err := files.ProjectFile(ctx, project, ref, kind, suffix)
+	if err == nil && len(data) > 0 && d.files != nil {
+		d.files[key] = data
+	}
+	return data, err
+}
+
+type projectInputs struct {
+	script, template contract.Ref
+	matches          func([]byte) bool
+}
+
 // Only open files after the selected target has passed the scenario's project check.
-func (d recordingDeployment) checkProjectFiles(ctx context.Context, project, suffix string, step planner.ExecutionStep, script, template contract.Ref, matches func([]byte) bool) error {
+func (d recordingDeployment) checkProjectFiles(ctx context.Context, project, suffix string, step planner.ExecutionStep, in projectInputs) error {
+	script, template := in.script, in.template
 	if !script.Valid() && !template.Valid() {
 		return nil
 	}
@@ -355,7 +424,7 @@ func (d recordingDeployment) checkProjectFiles(ctx context.Context, project, suf
 		return &planner.RelationshipError{Step: step.ID, Field: "inputs", Detail: "project files unavailable"}
 	}
 	if script.Valid() {
-		data, err := files.ProjectFile(ctx, project, script, capability.ProjectScriptRef, suffix)
+		data, err := d.readProjectFile(ctx, files, project, script, capability.ProjectScriptRef, suffix)
 		if err != nil {
 			return err
 		}
@@ -363,8 +432,13 @@ func (d recordingDeployment) checkProjectFiles(ctx context.Context, project, suf
 			return &planner.RelationshipError{Step: step.ID, Field: "inputs.script", Detail: "project script unavailable or not approved for this target"}
 		}
 	}
+	return d.checkTemplate(ctx, files, project, step, in)
+}
+
+func (d recordingDeployment) checkTemplate(ctx context.Context, files projectFiles, project string, step planner.ExecutionStep, in projectInputs) error {
+	template, matches := in.template, in.matches
 	if template.Valid() {
-		data, err := files.ProjectFile(ctx, project, template, capability.ParameterTemplateRef, ".json")
+		data, err := d.readProjectFile(ctx, files, project, template, capability.ParameterTemplateRef, ".json")
 		if err != nil {
 			return err
 		}

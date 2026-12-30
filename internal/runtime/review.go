@@ -16,13 +16,14 @@ type ReviewStore interface {
 	MarkReview(context.Context, string) error
 }
 
-// ReviewWorker serializes bounded checks of already isolated operations.
+// ReviewWorker coordinates bounded checks of already isolated operations.
 type ReviewWorker struct {
 	Store    ReviewStore
 	Recovery TrafficRecovery
 	Wake     chan struct{}
 }
 
+// Reconcile records a manual review and wakes the worker after acceptance.
 func (r *TrafficRuntime) Reconcile(ctx context.Context, run, key string, b persistence.ReviewRequest) (persistence.ReviewResult, error) {
 	if r.Reviews == nil {
 		return persistence.ReviewResult{}, ErrIntakePaused
@@ -44,13 +45,8 @@ func (r *TrafficRuntime) WatchReviews() {
 		ctx, cancel := context.WithTimeout(r.Parent, 5*time.Second)
 		items, err := w.Store.OutstandingReviews(ctx)
 		cancel()
-		for _, v := range items {
-			if e := r.reviewOne(w, v); e != nil {
-				err = e
-			}
-		}
 		if err == nil {
-			err = r.checkOpenTasks(w)
+			err = r.reviewPass(w, items)
 		}
 		wake := w.Wake
 		if err != nil {
@@ -100,6 +96,10 @@ func (r *TrafficRuntime) reviewOne(w *ReviewWorker, v persistence.ReviewResult) 
 	if ctx.Err() == context.DeadlineExceeded {
 		v.Gap = "review_deadline_elapsed"
 	}
+	return r.verifyReview(w, v)
+}
+
+func (r *TrafficRuntime) verifyReview(w *ReviewWorker, v persistence.ReviewResult) error {
 	verify, stop := context.WithTimeout(r.Parent, 5*time.Second)
 	defer stop()
 	pending, err := w.Store.RecoverySnapshot(verify)

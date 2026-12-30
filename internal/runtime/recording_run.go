@@ -5,7 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
-	"encoding/json"
+
 	"errors"
 	"go.opentelemetry.io/otel/propagation"
 	"math"
@@ -54,6 +54,7 @@ type PlanSource interface {
 // TrafficRuntime provides the single execution lane. Its parent
 // context owns workers independently of the HTTP submission context.
 type TrafficRuntime struct {
+	MaxActiveSteps      *uint16
 	Policies            StepPolicies
 	Parent              context.Context
 	Gate                *AdmissionGate
@@ -92,6 +93,10 @@ func (r *TrafficRuntime) Submit(ctx context.Context, key string, request persist
 	if err := ctx.Err(); err != nil {
 		return persistence.AcceptedRun{}, err
 	}
+	return r.submitOrLookup(ctx, prefix, key, request)
+}
+
+func (r *TrafficRuntime) submitOrLookup(ctx context.Context, prefix, key string, request persistence.Submission) (persistence.AcceptedRun, error) {
 	r.submitOnce.Do(func() { r.submitting = make(chan struct{}, 1) })
 	select {
 	case r.submitting <- struct{}{}:
@@ -126,68 +131,92 @@ func (r *TrafficRuntime) submitSerial(ctx context.Context, prefix, key string, r
 	if prefix != r.Generation {
 		return persistence.AcceptedRun{}, ErrSubmissionGeneration
 	}
+	plan, err := r.submissionSnapshot(ctx, request)
+	if err != nil {
+		return persistence.AcceptedRun{}, err
+	}
+	if err := r.checkSubmissionPlan(ctx, request, plan); err != nil {
+		return persistence.AcceptedRun{}, err
+	}
+	return r.admit(ctx, key, request, plan)
+}
+
+func (r *TrafficRuntime) submissionSnapshot(ctx context.Context, request persistence.Submission) (planner.Snapshot, error) {
 	plan, err := r.Plans.Find(ctx, request.PlanID)
 	if err == nil && plan.Generation != r.Generation {
-		return persistence.AcceptedRun{}, ErrPlanGeneration
+		return planner.Snapshot{}, ErrPlanGeneration
 	}
+	if gateErr := r.checkSubmissionGate(); gateErr != nil {
+		return planner.Snapshot{}, gateErr
+	}
+	if err != nil {
+		return planner.Snapshot{}, err
+	}
+	if plan.Digest != request.PlanDigest {
+		return planner.Snapshot{}, persistence.ErrPlanReferenceMismatch
+	}
+	return plan, nil
+}
+
+func (r *TrafficRuntime) checkSubmissionGate() error {
 	r.mu.Lock()
 	closed, pending := r.closed || r.Parent.Err() != nil, r.pending != nil
 	r.mu.Unlock()
 	if pending {
-		return persistence.AcceptedRun{}, ErrRecoveryPending
+		return ErrRecoveryPending
 	}
 	if closed || r.deploymentPaused() {
-		return persistence.AcceptedRun{}, ErrIntakePaused
+		return ErrIntakePaused
 	}
-	if gateErr := r.Gate.checkIntake(); gateErr != nil {
-		return persistence.AcceptedRun{}, gateErr
-	}
-	if err != nil {
-		return persistence.AcceptedRun{}, err
-	}
-	if plan.Digest != request.PlanDigest {
-		return persistence.AcceptedRun{}, persistence.ErrPlanReferenceMismatch
-	}
+	return r.Gate.checkIntake()
+}
+
+func (r *TrafficRuntime) checkSubmissionPlan(ctx context.Context, request persistence.Submission, plan planner.Snapshot) error {
 	if request.RetryOf != "" {
 		sourceStore, ok := r.Store.(interface {
 			RetrySource(context.Context, string, string) (planner.Snapshot, error)
 		})
 		if !ok {
-			return persistence.AcceptedRun{}, ErrUnsupportedPlan
+			return ErrUnsupportedPlan
 		}
 		original, err := sourceStore.RetrySource(ctx, request.RetryOf, "")
 		if err != nil {
-			return persistence.AcceptedRun{}, err
+			return err
 		}
 		if err := persistence.MatchRetry(original, plan); err != nil {
-			return persistence.AcceptedRun{}, err
+			return err
 		}
 	}
 	if _, err := r.Policies.executionPolicies(plan.Execution.Steps); err != nil {
-		return persistence.AcceptedRun{}, err
+		return err
 	}
-	if err := r.CheckPlan(ctx, plan); err != nil {
-		return persistence.AcceptedRun{}, err
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	return r.CheckPlan(ctx, plan)
+}
+
+func (r *TrafficRuntime) checkLockedAdmission(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
-		return persistence.AcceptedRun{}, err
+		return err
 	}
 	if r.closed || r.Parent.Err() != nil {
-		return persistence.AcceptedRun{}, ErrIntakePaused
+		return ErrIntakePaused
 	}
 	if source, ok := r.Store.(taskCaseSource); ok {
 		if _, err := r.Gate.syncCases(ctx, source); err != nil {
-			return persistence.AcceptedRun{}, errors.Join(ErrRecoveryPending, err)
+			return errors.Join(ErrRecoveryPending, err)
 		}
 	}
 	// The case scan can block. Recheck admission after it, under the same
 	// lock used to confirm a pause, through acquisition and commit resolution.
 	if r.deploymentPaused() || r.Parent.Err() != nil {
-		return persistence.AcceptedRun{}, ErrIntakePaused
+		return ErrIntakePaused
 	}
-	if err := ctx.Err(); err != nil {
+	return ctx.Err()
+}
+
+func (r *TrafficRuntime) admit(ctx context.Context, key string, request persistence.Submission, plan planner.Snapshot) (persistence.AcceptedRun, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.checkLockedAdmission(ctx); err != nil {
 		return persistence.AcceptedRun{}, err
 	}
 	runID := recordingID()
@@ -200,7 +229,7 @@ func (r *TrafficRuntime) submitSerial(ctx context.Context, prefix, key string, r
 	headers := propagation.MapCarrier{}
 	propagation.TraceContext{}.Inject(ctx, headers)
 	admission.Traceparent, admission.Tracestate = headers["traceparent"], headers["tracestate"]
-	accepted, err = r.Store.Accept(ctx, admission)
+	accepted, err := r.Store.Accept(ctx, admission)
 	if err != nil || accepted.RunID != runID {
 		var unknown *persistence.UnconfirmedAdmission
 		if errors.As(err, &unknown) {
@@ -286,6 +315,10 @@ func (r *TrafficRuntime) runTraffic(ctx context.Context, run persistence.Accepte
 	if err := r.reconcileStorage(control, nil); err != nil {
 		return err
 	}
+	return r.finishTraffic(ctx, run, plan, control, hasReplay)
+}
+
+func (r *TrafficRuntime) finishTraffic(ctx context.Context, run persistence.AcceptedRun, plan planner.Snapshot, control *trafficRunControl, hasReplay bool) error {
 	control.mu.Lock()
 	if control.unconfirmed {
 		control.mu.Unlock()
@@ -308,130 +341,11 @@ func (r *TrafficRuntime) runTraffic(ctx context.Context, run persistence.Accepte
 	save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	finishedAt := time.Now()
-	err = r.Store.CompleteTrafficRun(save, run.RunID, hasReplay, finishedAt)
+	err := r.Store.CompleteTrafficRun(save, run.RunID, hasReplay, finishedAt)
 	if errors.Is(err, persistence.ErrExecutionWriteUnknown) {
 		err = r.Store.CompleteTrafficRun(save, run.RunID, hasReplay, finishedAt)
 	}
 	return err
-}
-
-func (r *TrafficRuntime) executeTrafficStep(ctx context.Context, run persistence.AcceptedRun, step planner.ExecutionStep, inputs map[string]contract.Ref, worker *stepResult, control *trafficRunControl, reservation *contract.ModelReservation, deadline time.Time) error {
-	result := &worker.completion
-	stepCtx, cancel := context.WithDeadline(ctx, deadline)
-	defer cancel()
-	if err := stepCtx.Err(); err != nil {
-		result.FailureCode, result.Skipped = resultErrorCode(err), true
-		if errors.Is(context.Cause(ctx), errDependencyLost) {
-			result.FailureCode = "dependency_lost"
-		}
-		return nil
-	}
-	binding, err := json.Marshal(step.Binding)
-	if err != nil {
-		return err
-	}
-	policy, err := r.Policies.policyFor(step)
-	if err != nil {
-		return err
-	}
-	payload := step.Intent
-	if policy.bind != nil {
-		payload, err = policy.bind(payload, inputs)
-		if err != nil {
-			return err
-		}
-	}
-	intent := contract.OperationIntent{SlotGroup: control.overlap.groupFor(step.ID), ModelReservation: reservation, RunID: run.RunID, StepKey: step.ID, AttemptID: recordingID(), AttemptNo: 1, OperationID: recordingID(),
-		Action: contract.ActionStart, Provider: step.Binding.ProviderImplementation, Executor: step.Binding.ExecutorImplementation,
-		Binding: binding, BindingDigest: step.Binding.ContractDigest, Payload: payload, RecordedAt: time.Now(), Deadline: deadline}
-	if policy.identify != nil {
-		if err := policy.identify(&intent); err != nil {
-			return err
-		}
-	}
-	handoff, err := PrepareIntent(stepCtx, r.Lifecycle, r.Store, intent, inputs)
-	switch {
-	case errors.Is(err, artifact.ErrNotIndexed), errors.Is(err, artifact.ErrPastRetention), errors.Is(err, artifact.ErrUnavailable),
-		errors.Is(err, artifact.ErrBodyMissing), errors.Is(err, artifact.ErrIntegrity):
-		result.FailureCode = "input_unavailable"
-		return nil
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
-		result.FailureCode = resultErrorCode(err)
-		if errors.Is(context.Cause(ctx), errDependencyLost) {
-			result.FailureCode = "dependency_lost"
-		}
-		return nil
-	case persistence.StorageInterrupted(err):
-		control.mu.Lock()
-		control.enterStorageOutage(time.Time{})
-		control.mu.Unlock()
-		result.FailureCode = "storage_outage"
-		return nil
-	case err != nil:
-		return err
-	}
-
-	if policy.prepared != nil {
-		return policy.prepared(r, stepCtx, intent, handoff, control, step, result)
-	}
-	headers := propagation.MapCarrier{}
-	propagation.TraceContext{}.Inject(stepCtx, headers)
-	startCtx, finishStart := context.WithDeadline(propagation.TraceContext{}.Extract(r.Parent, headers), deadline)
-	started, persisted, err := r.start(startCtx, intent, handoff, control, nil)
-	finishStart()
-	worker.process = started.Process
-	if persisted {
-		result.AttemptID = intent.AttemptID
-	}
-	if policy.lookupByOperation && started.Stored && started.Fact.Delivery == contract.DispatchUnknown {
-		return r.collectExecutionStep(stepCtx, intent, started, policy, result, control)
-	}
-	if started.Stored && started.Fact.Delivery == contract.NotDispatched {
-		cancelled, err := control.decision()
-		if err != nil {
-			return err
-		}
-		result.FailureCode = notDispatchedCode(started.Fact.ErrorCode, "step_not_dispatched")
-		if errors.Is(context.Cause(ctx), errDependencyLost) {
-			result.FailureCode = "dependency_lost"
-		}
-		if cancelled {
-			result.FailureCode = "run_cancelled"
-		}
-		return nil
-	}
-	if err != nil {
-		if started.Stored && started.Fact.Delivery == contract.Dispatched && started.Fact.StartHandle != "" && persistence.StorageInterrupted(err) {
-			control.mu.Lock()
-			control.enterStorageOutage(time.Time{})
-			control.mu.Unlock()
-			return r.collectExecutionStep(stepCtx, intent, started, policy, result, control)
-		}
-		if !persisted && persistence.StorageInterrupted(err) {
-			control.mu.Lock()
-			control.enterStorageOutage(time.Time{})
-			control.mu.Unlock()
-			result.FailureCode = "storage_outage"
-			return nil
-		}
-		if (errors.Is(err, ErrLaunchClosed) || errors.Is(err, ErrLaunchExpired)) && errors.Is(context.Cause(ctx), errDependencyLost) && started.Fact.ResultID == "" {
-			result.FailureCode = "dependency_lost"
-			return nil
-		}
-		if errors.Is(err, ErrLaunchClosed) && errors.Is(context.Cause(ctx), errTrafficStorageOutage) {
-			result.FailureCode = "storage_outage"
-			return nil
-		}
-		if errors.Is(err, ErrLaunchClosed) || !persisted && errors.Is(err, context.DeadlineExceeded) {
-			cancelled, decisionErr := control.decision()
-			if decisionErr == nil && cancelled {
-				result.FailureCode = "run_cancelled"
-				return nil
-			}
-		}
-		return err
-	}
-	return r.collectExecutionStep(stepCtx, intent, started, policy, result, control)
 }
 
 func (r *TrafficRuntime) collectExecutionStep(ctx context.Context, intent contract.OperationIntent, start DispatchOutcome, policy stepPolicy, result *persistence.TrafficCompletion, state *trafficRunControl) error {
@@ -440,6 +354,7 @@ func (r *TrafficRuntime) collectExecutionStep(ctx context.Context, intent contra
 	}
 	return r.collectTrafficStep(ctx, intent, start, policy.native, result, state)
 }
+
 func (r *TrafficRuntime) collectTrafficStep(ctx context.Context, intent contract.OperationIntent, original DispatchOutcome, policy nativePolicy, result *persistence.TrafficCompletion, state *trafficRunControl) error {
 	ref := executor.ProcessRef{RunID: intent.RunID, AttemptID: intent.AttemptID, OperationID: intent.OperationID, Handle: original.Fact.StartHandle}
 	probe, stopProbe := context.WithCancel(ctx)
@@ -517,6 +432,7 @@ func (r *TrafficRuntime) start(ctx context.Context, intent contract.OperationInt
 	confirmed.dependencyLost = dependencyLost
 	return r.launchConfirmed(ctx, intent, confirmed, control, time.Time{})
 }
+
 func (r *TrafficRuntime) launchConfirmed(ctx context.Context, intent contract.OperationIntent, confirmed ConfirmedIntent, control *trafficRunControl, expiry time.Time) (DispatchOutcome, bool, error) {
 	gate := control.gate
 	call, err := gate.AuthorizeReserved(confirmed, recordingID(), expiry, control.overlap.followerToken(intent.StepKey))

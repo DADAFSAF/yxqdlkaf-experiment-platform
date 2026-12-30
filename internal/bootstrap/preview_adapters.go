@@ -227,7 +227,7 @@ func generatorTarget(d recordingDeployment, ctx context.Context, e planner.Execu
 	if err != nil {
 		return err
 	}
-	return d.checkProjectFiles(ctx, e.ProjectID, ".py", step, i.Script, i.Template, i.MatchesTemplate)
+	return d.checkProjectFiles(ctx, e.ProjectID, ".py", step, projectInputs{i.Script, i.Template, i.MatchesTemplate})
 }
 
 func loadMatches(step planner.ExecutionStep, current planner.StepMaterial) bool {
