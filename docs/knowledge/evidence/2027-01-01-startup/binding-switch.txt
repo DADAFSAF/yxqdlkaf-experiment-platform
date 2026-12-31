@@ -1,0 +1,48 @@
+WARN `--no-project` was provided, but no project was found
+sha256 8cc48bf0e28922bc5355553c8b01e3d35e28bc7327f593048b12dd968b191da1
+=== RUN   TestFirstDeployment
+=== RUN   TestFirstDeployment/immediate
+2027/01/01 06:55:47 WARN no fresh installation record for this generation; recover the original intake state
+    first_start_linux_test.go:62: healthz=200 readyz=200 no-store GET runs=200
+2027/01/01 06:55:48 INFO step timing run_id=5f86c7d3d768810abdc5a3c412306cc7 step=check scheduler_wait_ms=146 worker_ms=59
+    first_start_linux_test.go:132: POST runs 202 run_id=5f86c7d3d768810abdc5a3c412306cc7, GET run and report 200
+    first_start_linux_test.go:62: healthz=200 readyz=200 no-store GET runs=200
+2027/01/01 06:55:49 INFO step timing run_id=cc7d08d14330682ef8eaf9f7396f1f60 step=check scheduler_wait_ms=259 worker_ms=47
+    first_start_linux_test.go:133: POST runs 202 run_id=cc7d08d14330682ef8eaf9f7396f1f60, GET run and report 200
+    first_start_linux_test.go:62: healthz=200 readyz=200 no-store GET runs=200
+    first_start_linux_test.go:137: manual-pause POST runs 503 code=run_intake_paused
+    first_start_linux_test.go:147: stored runs=2
+2027/01/01 06:55:50 WARN deployment intake state unavailable, new runs disabled error="malformed intake state"
+2027/01/01 06:55:51 WARN no fresh installation record for this generation; recover the original intake state
+=== RUN   TestFirstDeployment/executor-added
+2027/01/01 06:55:51 WARN no fresh installation record for this generation; recover the original intake state
+    first_start_linux_test.go:76: site binding query-only=true override=false
+    first_start_linux_test.go:62: healthz=200 readyz=200 no-store GET runs=200
+    first_start_linux_test.go:132: site binding query-only=false override=true
+    first_start_linux_test.go:62: healthz=200 readyz=200 no-store GET runs=200
+2027/01/01 06:55:52 INFO step timing run_id=0da8a8acd7c55beb1e7982e4c256e884 step=check scheduler_wait_ms=270 worker_ms=55
+    first_start_linux_test.go:132: POST runs 202 run_id=0da8a8acd7c55beb1e7982e4c256e884, GET run and report 200
+    first_start_linux_test.go:133: site binding query-only=false override=true
+    first_start_linux_test.go:62: healthz=200 readyz=200 no-store GET runs=200
+2027/01/01 06:55:53 INFO step timing run_id=04a8e305dceb318784b43fc8e7ac6741 step=check scheduler_wait_ms=218 worker_ms=83
+    first_start_linux_test.go:133: POST runs 202 run_id=04a8e305dceb318784b43fc8e7ac6741, GET run and report 200
+    first_start_linux_test.go:137: site binding query-only=false override=true
+    first_start_linux_test.go:62: healthz=200 readyz=200 no-store GET runs=200
+    first_start_linux_test.go:137: manual-pause POST runs 503 code=run_intake_paused
+    first_start_linux_test.go:139: missing and non-regular bindings rejected; intake unchanged
+    first_start_linux_test.go:140: site binding query-only=true override=false
+    first_start_linux_test.go:62: healthz=200 readyz=200 no-store GET runs=200
+    first_start_linux_test.go:140: query-only POST runs 503 code=run_execution_unconfigured
+    first_start_linux_test.go:141: site binding query-only=false override=true
+    first_start_linux_test.go:62: healthz=200 readyz=200 no-store GET runs=200
+    first_start_linux_test.go:141: pause-after-rollback POST runs 503 code=run_intake_paused
+    first_start_linux_test.go:147: stored runs=2
+2027/01/01 06:55:55 WARN deployment intake state unavailable, new runs disabled error="malformed intake state"
+2027/01/01 06:55:56 WARN no fresh installation record for this generation; recover the original intake state
+--- PASS: TestFirstDeployment (9.16s)
+    --- PASS: TestFirstDeployment/immediate (4.20s)
+    --- PASS: TestFirstDeployment/executor-added (4.95s)
+PASS
+waiting for server to shut down.... done
+server stopped
+temporary directory removed: True

@@ -1,0 +1,31 @@
+=== RUN   TestFirstStartCannotOverridePause
+--- PASS: TestFirstStartCannotOverridePause (0.02s)
+PASS
+waiting for server to start.... done
+server started
+=== RUN   TestDeploymentProbe
+--- PASS: TestDeploymentProbe (0.02s)
+=== RUN   TestFirstDeployment
+=== RUN   TestFirstDeployment/immediate
+2027/01/01 05:36:05 WARN no fresh installation record for this generation; recover the original intake state
+2027/01/01 05:36:05 INFO step timing run_id=dd96d9a64544d2df8f611b5afdcbc9ec step=check scheduler_wait_ms=232 worker_ms=119
+    first_start_linux_test.go:116: POST runs 202 run_id=dd96d9a64544d2df8f611b5afdcbc9ec, GET run and report 200
+2027/01/01 05:36:07 INFO step timing run_id=621af917c8c11594594ac99650a3a851 step=check scheduler_wait_ms=223 worker_ms=72
+    first_start_linux_test.go:117: POST runs 202 run_id=621af917c8c11594594ac99650a3a851, GET run and report 200
+2027/01/01 05:36:08 WARN deployment intake state unavailable, new runs disabled error="malformed intake state"
+2027/01/01 05:36:08 WARN no fresh installation record for this generation; recover the original intake state
+=== RUN   TestFirstDeployment/executor-added
+2027/01/01 05:36:09 WARN no fresh installation record for this generation; recover the original intake state
+2027/01/01 05:36:11 INFO step timing run_id=b33b577ada8881e07c71bdc594143088 step=check scheduler_wait_ms=266 worker_ms=147
+    first_start_linux_test.go:116: POST runs 202 run_id=b33b577ada8881e07c71bdc594143088, GET run and report 200
+2027/01/01 05:36:12 INFO step timing run_id=54b643ca78b6e3d6ac1cc3672018ea94 step=check scheduler_wait_ms=357 worker_ms=212
+    first_start_linux_test.go:117: POST runs 202 run_id=54b643ca78b6e3d6ac1cc3672018ea94, GET run and report 200
+2027/01/01 05:36:13 WARN deployment intake state unavailable, new runs disabled error="malformed intake state"
+2027/01/01 05:36:14 WARN no fresh installation record for this generation; recover the original intake state
+--- PASS: TestFirstDeployment (10.09s)
+    --- PASS: TestFirstDeployment/immediate (4.80s)
+    --- PASS: TestFirstDeployment/executor-added (5.29s)
+PASS
+waiting for server to shut down.... done
+server stopped
+temporary directory removed: True

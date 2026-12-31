@@ -53,6 +53,9 @@ func assembleRecording(parent context.Context, runs persistence.Runs, gate *runt
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	if preview != nil && preview.MaxActiveSteps == nil && settings.MaxActiveSteps != 0 {
+		preview.MaxActiveSteps = &settings.MaxActiveSteps
+	}
 	recovery.preview = preview
 	if preview == nil && settings.RecordingExecutionPath != "" {
 		return nil, nil, nil, errors.New("recording execution requires deployed preview bindings")

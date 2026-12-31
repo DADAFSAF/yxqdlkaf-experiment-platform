@@ -31,3 +31,5 @@ __pycache__/
 /artifacts/
 /tests/reports/
 /tests/artifacts/
+
+/config/application.local.yml

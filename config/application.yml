@@ -1,0 +1,10 @@
+# Public defaults only. Do not put credentials in this file.
+recovery_generation: ""
+artifact_root: ""
+backup_root: ""
+preview_bindings: ""
+recording_execution: ""
+
+port: 8095
+http_timeout_seconds: 5
+max_active_steps: 2

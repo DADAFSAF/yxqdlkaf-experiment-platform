@@ -68,8 +68,12 @@ func verifyListener(ctx context.Context, endpoint string, store instance.IntakeS
 	if res.StatusCode != http.StatusOK {
 		return fmt.Errorf("release listener not ready: HTTP %d", res.StatusCode)
 	}
+	return checkListenerResponse(ctx, res, releaseProof(id, root, store.Generation, nonce))
+}
+
+func checkListenerResponse(ctx context.Context, res *http.Response, expected string) error {
 	proofs := res.Header.Values(releaseHeader)
-	if len(proofs) != 1 || proofs[0] != releaseProof(id, root, store.Generation, nonce) {
+	if len(proofs) != 1 || proofs[0] != expected {
 		return errors.New("listener does not match accepted app, catalog or deployment")
 	}
 	var state struct {
@@ -105,6 +109,10 @@ func releaseCommand(manifest, accepted, dir string, port int, open bool, out io.
 	if approved != id {
 		return errors.New("installed app or catalog differs from accepted release")
 	}
+	return verifyAcceptedRelease(id, dir, port, open, out)
+}
+
+func verifyAcceptedRelease(id releaseIdentity, dir string, port int, open bool, out io.Writer) error {
 	settings, err := config.Database()
 	if err != nil {
 		return err
@@ -113,6 +121,9 @@ func releaseCommand(manifest, accepted, dir string, port int, open bool, out io.
 		return errors.New("release check requires a writable deployment")
 	}
 	store := instance.IntakeStore{Root: dir, Generation: settings.Generation}
+	if port == config.ApplicationPort {
+		port = settings.Port
+	}
 	endpoint := fmt.Sprintf("http://127.0.0.1:%d", port)
 	state, err := store.VerifyPaused(open, func() error {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)

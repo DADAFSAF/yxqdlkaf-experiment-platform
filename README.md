@@ -15,7 +15,7 @@ tests/             # 工程工具测试
 docs/planning/     # V3 架构与施工手册
 ```
 
-未配置数据库时仅提供探活。配置数据库、声明和工具绑定后可使用相应的 V3 接口。正式可写服务还需[初始化并显式开放部署收单](docs/planning/proving-ground-v3-implementation.md#deployment-intake-state)。收单状态缺失、损坏或世代不符时，`/readyz` 返回 503，新 Run 被拒绝。暂停期间就绪仍可返回 200。完整交付验收尚未完成。独立构建与操作见[命令行客户端](docs/planning/proving-ground-v3-implementation.md#v3-cli)。
+未配置数据库时仅提供探活。配置数据库、声明和工具绑定后可使用相应的 V3 接口。新库按[人工导入说明](sql/README.md)安装，执行能力就绪后首次启动自动接单。人工暂停和恢复交接按[部署收单规程](docs/planning/proving-ground-v3-implementation.md#deployment-intake-state)操作。收单状态缺失、损坏或世代不符时，`/readyz` 返回 503，新 Run 被拒绝。暂停期间就绪仍可返回 200。完整交付验收尚未完成。独立构建与操作见[命令行客户端](docs/planning/proving-ground-v3-implementation.md#v3-cli)。
 
 ## 开发与检查
 
@@ -26,3 +26,20 @@ Go 版本见 [工具链基线](.go-version)。在仓库根目录执行 `uv run -
 ### Markdown 快推
 
 安装本仓推送钩子：`uv run --no-project python -m scripts.install_git_hooks`。纯 Markdown 快进推送逐提交检查范围、差异、编码、文件大小、冲突和私钥标记，无需 WSL。混合改动或范围无法确认时执行本仓完整检查。
+
+## 项目启动配置
+
+管理员先按 [SQL 安装说明](sql/README.md) 导入并核验数据库。普通服务启动不执行安装。Infra 只负责通用构建、分发、启停和健康检查。
+
+程序读取[内置默认值](config/application.yml)。Linux 默认从 `/etc/yxqdlkaf-experiment-platform/application.yml` 加载站点配置。指定 `PROVING_GROUND_CONFIG` 绝对路径时改读该文件。显式文件缺失、字段错误或内容无效会阻止启动。站点文件不随制品更新。使用平铺的键值配置。沿用默认值时直接省略字段，不要写空键值、null 或 ~。需要空字符串时写 `""`。
+
+```yaml
+# 示例值须替换。含连接信息的文件仅允许服务账号或受信服务组读取，使用 0600 或 0640。
+database_url: "postgres://app@localhost:5432/experiment"
+recovery_generation: "replace-with-installed-generation"
+port: 8095
+http_timeout_seconds: 5
+max_active_steps: 2
+```
+
+已有环境变量如 `PROVING_GROUND_DATABASE_URL` 和 `PROVING_GROUND_RECOVERY_GENERATION` 优先。恢复世代沿用安装值。两项均为空时只提供探活。端口可用 `--port` 覆盖，调整时同步核对探活声明，并使用同一站点配置及端口参数运行 `--print-console-nginx` 重新导出本地代理配置。Console 入口保留 4287。HTTP 读写超时不改变任务期限。并发范围为 2 到 8，执行绑定显式设置的值优先。需要执行时按安装说明提供 `preview_bindings` 和 `artifact_root`。

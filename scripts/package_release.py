@@ -103,6 +103,25 @@ def build(architecture: str) -> Path:
         return build_locked(target, architecture, revision, executable)
 
 
+def build_environment(architecture: str) -> dict[str, str]:
+    env = dict(
+        os.environ, GOOS="linux", GOARCH=architecture, CGO_ENABLED="0", GOWORK="off"
+    )
+    if not env.get("INFRA_RELEASE_PROJECT_ID") or env.get("GOPROXY"):
+        return env
+
+    # The isolated controller preloads private modules from its frozen inputs.
+    # Never ask a public proxy or checksum service about a missing internal module.
+    env["GOPROXY"] = "https://goproxy.cn|https://proxy.golang.org|direct"
+    env["GOVCS"] = "github.com/DADAFSAF:off," + (
+        env.get("GOVCS") or "public:git|hg,private:all"
+    )
+    for key in ("GONOPROXY", "GONOSUMDB"):
+        patterns = env.get(key) or env.get("GOPRIVATE", "")
+        env[key] = ",".join(filter(None, ("github.com/DADAFSAF", patterns)))
+    return env
+
+
 def build_locked(
     target: Path, architecture: str, revision: str, executable: str
 ) -> Path:
@@ -138,13 +157,7 @@ def build_locked(
             ],
             cwd=ROOT,
             check=True,
-            env={
-                **os.environ,
-                "GOOS": "linux",
-                "GOARCH": architecture,
-                "CGO_ENABLED": "0",
-                "GOWORK": "off",
-            },
+            env=build_environment(architecture),
             stdin=subprocess.DEVNULL,
         )
         check_source(revision)

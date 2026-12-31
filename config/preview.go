@@ -119,8 +119,7 @@ func decodePreview(limited *io.LimitedReader) (*PreviewSettings, error) {
 	if err := decoder.Decode(new(json.RawMessage)); !errors.Is(err, io.EOF) || limited.N == 0 {
 		return nil, errors.New("preview deployment declaration requires one JSON object within 1 MiB")
 	}
-	// Sustained pairs need two workers regardless of executor capacity.
-	if n := value.MaxActiveSteps; n != nil && (*n < 2 || *n > 8) {
+	if n := value.MaxActiveSteps; n != nil && !validStepLimit(*n) {
 		return nil, errors.New("max_active_steps must be between 2 and 8")
 	}
 	if _, _, _, err := value.ProcessSlots.Limits(); err != nil {
@@ -139,3 +138,6 @@ func decodePreview(limited *io.LimitedReader) (*PreviewSettings, error) {
 	}
 	return &value, nil
 }
+
+// Sustained pairs need two workers regardless of executor capacity.
+func validStepLimit(n uint16) bool { return n >= 2 && n <= 8 }

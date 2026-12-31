@@ -163,6 +163,32 @@ class ManualAnchorTests(unittest.TestCase):
 
 
 class ReleaseProjectTests(unittest.TestCase):
+    def test_candidate_proxy_policy(self):
+        project = {"INFRA_RELEASE_PROJECT_ID": package_release.PROJECT_ID}
+        for proxy in ("", "off", "file:///run/infra-modules", "https://site.invalid"):
+            with (
+                self.subTest(proxy=proxy),
+                patch.dict(os.environ, {**project, "GOPROXY": proxy}, clear=True),
+            ):
+                env = package_release.build_environment("amd64")
+                if proxy:
+                    self.assertEqual(env["GOPROXY"], proxy)
+                else:
+                    self.assertEqual(
+                        env["GOPROXY"],
+                        "https://goproxy.cn|https://proxy.golang.org|direct",
+                    )
+                    self.assertTrue(env["GOVCS"].startswith("github.com/DADAFSAF:off,"))
+                    self.assertIn("github.com/DADAFSAF", env["GONOPROXY"])
+                    self.assertIn("github.com/DADAFSAF", env["GONOSUMDB"])
+                self.assertNotIn("GOSUMDB", env)
+
+    def test_local_release_keeps_user_go_settings(self):
+        with patch.dict(os.environ, {}, clear=True):
+            env = package_release.build_environment("arm64")
+        self.assertNotIn("GOPROXY", env)
+        self.assertNotIn("GOENV", env)
+
     def test_default_manifest_matches_deployment_project(self):
         deployment = (package_release.ROOT / "infra-deploy.yml").read_text(
             encoding="utf-8"

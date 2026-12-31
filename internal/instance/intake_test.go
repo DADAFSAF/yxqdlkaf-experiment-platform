@@ -142,3 +142,28 @@ func TestVerifyPausedHoldsDecisionThroughCheck(t *testing.T) {
 		t.Fatal("unpaused verification")
 	}
 }
+
+func TestFirstStartCannotOverridePause(t *testing.T) {
+	s := IntakeStore{Root: t.TempDir(), Generation: "first"}
+	calls := 0
+	claim := func() error { calls++; return nil }
+	if err := s.StartDeployment(false, claim); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Update("pause"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StartDeployment(true, claim); err != nil {
+		t.Fatal(err)
+	}
+	state, err := s.Read()
+	if err != nil || calls != 1 || state.AwaitingExecutor || state.Intake != "paused" {
+		t.Fatal(state, err, calls)
+	}
+	if err := os.WriteFile(s.path(), []byte("invalid"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StartDeployment(true, claim); err == nil || calls != 1 {
+		t.Fatal("damaged decision was replaced")
+	}
+}

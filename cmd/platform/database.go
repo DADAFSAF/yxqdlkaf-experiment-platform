@@ -37,6 +37,7 @@ func configureWithCatalog(ctx context.Context, settings config.DatabaseSettings,
 	}
 	isolated := settings.Isolated()
 	if settings.URL == "" {
+		slog.Warn("probes only: missing PROVING_GROUND_DATABASE_URL and recovery_generation (PROVING_GROUND_RECOVERY_GENERATION)")
 		return platformHandler(), nil, nil
 	}
 
@@ -45,7 +46,7 @@ func configureWithCatalog(ctx context.Context, settings config.DatabaseSettings,
 		if _, err := store.Read(); errors.Is(err, instance.ErrGenerationMismatch) {
 			slog.Error("deployment generation mismatch, refusing to start recovery")
 			return probeMux(common.CodeV3NotInitialized), nil, nil
-		} else if err != nil {
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 			slog.Warn("deployment intake state unavailable, new runs disabled", "error", err)
 		}
 	}
@@ -218,13 +219,9 @@ func (recovery startupRecovery) installService(ctx context.Context, settings con
 	if err := recovery.registerArtifactRoutes(mux, db, isolated, live, evidenceOpen); err != nil {
 		return nil, err
 	}
-	if live != nil && settings.BackupRoot != "" && !isolated {
-		finish, err := startOnlineBackup(ctx, settings, db, submitter, live)
-		if err != nil {
-			return nil, err
-		}
-		stopRuntime := stop
-		stop = func() { finish(); stopRuntime() }
+	stop, err = recovery.activateService(ctx, settings, db, submitter, live, stop)
+	if err != nil {
+		return nil, err
 	}
 	installed = true
 	var handler http.Handler = mux
@@ -254,6 +251,9 @@ func (recovery startupRecovery) runHandler(runs persistence.Runs, settings confi
 	}
 	if liveRuntime, ok := submitter.(*runtime.TrafficRuntime); ok && recovery.err == nil {
 		ready = releaseReadiness(settings, deploymentReadiness(runs.DB, liveRuntime.IntakeStatus))
+	}
+	if submitter == nil && !settings.Isolated() && recovery.err == nil && len(recovery.pending) == 0 {
+		ready = queryReadiness(settings, runs.DB)
 	}
 	handler := serviceProbes(code, ready)
 	if err := recovery.registerRunRoutes(handler, runs, settings, submitter, evidenceOpen); err != nil {
@@ -352,4 +352,22 @@ type liveArtifacts struct {
 	pub       *artifact.Publisher
 	open      transport.OpenEvidenceBody
 	filter    artifact.UploadFilter
+}
+
+func (recovery startupRecovery) activateService(ctx context.Context, settings config.DatabaseSettings, db *sql.DB, submitter transport.RunSubmitter, live *liveArtifacts, stop func()) (func(), error) {
+	isolated := settings.Isolated()
+	if live != nil && settings.BackupRoot != "" && !isolated {
+		finish, err := startOnlineBackup(ctx, settings, db, submitter, live)
+		if err != nil {
+			return stop, err
+		}
+		stopRuntime := stop
+		stop = func() { finish(); stopRuntime() }
+	}
+	if recovery.canStartIntake(isolated) {
+		if err := startIntake(ctx, settings, db, submitter); err != nil {
+			return stop, err
+		}
+	}
+	return stop, nil
 }

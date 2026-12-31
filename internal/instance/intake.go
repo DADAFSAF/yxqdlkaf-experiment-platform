@@ -19,11 +19,12 @@ var ErrGenerationMismatch = errors.New("deployment generation mismatch")
 
 // IntakeState is the deployment-owned decision outside the business database.
 type IntakeState struct {
-	Generation string          `json:"submission_generation"`
-	Mode       string          `json:"mode"`
-	Intake     string          `json:"intake"`
-	RestoreID  string          `json:"restore_id,omitempty"`
-	Restores   []RestoreRecord `json:"restores,omitempty"`
+	AwaitingExecutor bool            `json:"awaiting_executor,omitempty"`
+	Generation       string          `json:"submission_generation"`
+	Mode             string          `json:"mode"`
+	Intake           string          `json:"intake"`
+	RestoreID        string          `json:"restore_id,omitempty"`
+	Restores         []RestoreRecord `json:"restores,omitempty"`
 }
 
 // IntakeStore binds a controller to one deployment generation.
@@ -70,13 +71,19 @@ func (s IntakeStore) Read() (IntakeState, error) {
 	if err = errors.Join(err, file.Close()); err != nil {
 		return state, err
 	}
-	if err = json.Unmarshal(data, &state); err != nil {
+	return s.decodeState(data)
+}
+
+func (s IntakeStore) decodeState(data []byte) (IntakeState, error) {
+	var state IntakeState
+	if err := json.Unmarshal(data, &state); err != nil {
 		return IntakeState{}, errors.New("malformed intake state")
 	}
 	canonical, err := json.Marshal(state)
 	if err != nil || !bytes.Equal(bytes.TrimSpace(data), canonical) ||
 		(state.Intake != "paused" && state.Intake != "open") ||
 		(state.Mode != "normal" && state.Mode != "restoring") ||
+		(state.AwaitingExecutor && (state.Intake != "paused" || state.Mode != "normal" || len(state.Restores) != 0)) ||
 		!state.validRestores() {
 		return IntakeState{}, errors.New("invalid intake state")
 	}
@@ -123,6 +130,7 @@ func (s IntakeStore) VerifyPaused(open bool, verify func() error) (IntakeState, 
 	if !open {
 		return state, nil
 	}
+	state.AwaitingExecutor = false
 	state.Intake = "open"
 	return s.commit(state)
 }
@@ -174,6 +182,10 @@ func (s IntakeStore) Update(action string) (IntakeState, error) {
 		return IntakeState{}, err
 	}
 	defer lock.Close()
+	return s.updateLocked(action)
+}
+
+func (s IntakeStore) updateLocked(action string) (IntakeState, error) {
 	state, err := s.Read()
 	switch action {
 	case "init":
@@ -188,6 +200,7 @@ func (s IntakeStore) Update(action string) (IntakeState, error) {
 		if action == "open" && state.Mode != "normal" {
 			return IntakeState{}, errors.New("deployment recovery is incomplete")
 		}
+		state.AwaitingExecutor = false
 		state.Intake = "paused"
 		if action == "open" {
 			state.Intake = "open"
@@ -230,6 +243,10 @@ func (s IntakeStore) publish(state IntakeState) error {
 	if err = os.Rename(file.Name(), s.path()); err != nil {
 		return err
 	}
+	return syncIntakeDirectory(dir)
+}
+
+func syncIntakeDirectory(dir string) error {
 	if runtime.GOOS == "windows" {
 		return nil
 	}
@@ -238,4 +255,34 @@ func (s IntakeStore) publish(state IntakeState) error {
 		return err
 	}
 	return errors.Join(d.Sync(), d.Close())
+}
+
+// StartDeployment is called under the service instance lock. A lost local file
+// alone cannot authorize admission. An explicit pause cancels deferred opening.
+func (s IntakeStore) StartDeployment(executable bool, claim func() error) error {
+	if s.Root == "" || !validGeneration(s.Generation) || !usableHeaderPrefix(s.Generation) {
+		return errors.New("invalid deployment identity")
+	}
+	lock, err := TryLock(filepath.Dir(s.path()))
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	state, err := s.Read()
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		if err := claim(); err != nil {
+			return err
+		}
+		state = IntakeState{Generation: s.Generation, Mode: "normal", Intake: "paused", AwaitingExecutor: true}
+	case err != nil:
+		return err
+	case !state.AwaitingExecutor || !executable:
+		return nil
+	}
+	if executable {
+		state.Intake, state.AwaitingExecutor = "open", false
+	}
+	_, err = s.commit(state)
+	return err
 }

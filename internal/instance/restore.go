@@ -52,6 +52,10 @@ func (r RestoreRecord) valid(complete bool) bool {
 	if complete && (!r.LateEffectsExcluded || strings.TrimSpace(r.WindowEvidence) == "") {
 		return false
 	}
+	return r.validOperations(complete)
+}
+
+func (r RestoreRecord) validOperations(complete bool) bool {
 	seen := map[string]bool{}
 	for _, op := range r.Operations {
 		if strings.TrimSpace(op.ID) == "" || strings.TrimSpace(op.Target) == "" || seen[op.ID] {
@@ -115,22 +119,32 @@ func (s IntakeStore) Restore(action string, r RestoreRecord, verify func() error
 		return IntakeState{}, err
 	}
 	if action == "begin-restore" {
-		if state.RestoreID == r.ID && state.Restores[len(state.Restores)-1].RestoreScope == r.RestoreScope {
-			return state, nil // A lost reply must not reset progress, even after completion.
-		}
-		if !usableHeaderPrefix(r.Generation) {
-			return IntakeState{}, errGenerationHeader
-		}
-		if state.Intake != "paused" || state.Mode != "normal" || state.Generation != r.Previous {
-			return IntakeState{}, errors.New("restore requires the paused previous deployment")
-		}
-		state.Mode, state.RestoreID, state.Generation = "restoring", r.ID, r.Generation
-		state.Restores = append(state.Restores, r)
-		if !state.validRestores() {
-			return IntakeState{}, errors.New("restore identity or generation reused")
-		}
-		return s.commit(state)
+		return s.beginRestore(state, r)
 	}
+	return s.advanceRestore(state, r, action, verify)
+}
+
+func (s IntakeStore) beginRestore(state IntakeState, r RestoreRecord) (IntakeState, error) {
+
+	if state.RestoreID == r.ID && state.Restores[len(state.Restores)-1].RestoreScope == r.RestoreScope {
+		return state, nil // A lost reply must not reset progress, even after completion.
+	}
+	if !usableHeaderPrefix(r.Generation) {
+		return IntakeState{}, errGenerationHeader
+	}
+	if state.Intake != "paused" || state.Mode != "normal" || state.Generation != r.Previous {
+		return IntakeState{}, errors.New("restore requires the paused previous deployment")
+	}
+	state.AwaitingExecutor = false
+	state.Mode, state.RestoreID, state.Generation = "restoring", r.ID, r.Generation
+	state.Restores = append(state.Restores, r)
+	if !state.validRestores() {
+		return IntakeState{}, errors.New("restore identity or generation reused")
+	}
+	return s.commit(state)
+}
+
+func (s IntakeStore) advanceRestore(state IntakeState, r RestoreRecord, action string, verify func() error) (IntakeState, error) {
 	if state.RestoreID != r.ID {
 		return IntakeState{}, errors.New("restore identifier mismatch")
 	}
@@ -145,22 +159,28 @@ func (s IntakeStore) Restore(action string, r RestoreRecord, verify func() error
 		}
 		*last = r
 	case "finish-restore":
-		if !r.valid(true) || !reflect.DeepEqual(*last, r) {
-			return IntakeState{}, errors.New("saved recovery evidence incomplete or changed")
-		}
-		if state.Mode == "normal" {
-			return state, nil
-		}
-		if verify == nil {
-			return IntakeState{}, errors.New("missing restored database check")
-		}
-		if err := s.verifyUnchanged(state, verify); err != nil {
-			return IntakeState{}, err
-		}
-		state.Mode = "normal" // Only a separate open command can admit new Runs.
+		return s.finishRestore(state, r, *last, verify)
 	default:
 		return IntakeState{}, errors.New("invalid restore action")
 	}
+	return s.commit(state)
+}
+
+func (s IntakeStore) finishRestore(state IntakeState, r, last RestoreRecord, verify func() error) (IntakeState, error) {
+
+	if !r.valid(true) || !reflect.DeepEqual(last, r) {
+		return IntakeState{}, errors.New("saved recovery evidence incomplete or changed")
+	}
+	if state.Mode == "normal" {
+		return state, nil
+	}
+	if verify == nil {
+		return IntakeState{}, errors.New("missing restored database check")
+	}
+	if err := s.verifyUnchanged(state, verify); err != nil {
+		return IntakeState{}, err
+	}
+	state.Mode = "normal" // Only a separate open command can admit new Runs.
 	return s.commit(state)
 }
 
