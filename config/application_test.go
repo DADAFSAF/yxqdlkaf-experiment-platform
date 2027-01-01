@@ -133,3 +133,13 @@ func TestSiteRejectsEmptyValues(t *testing.T) {
 		}
 	}
 }
+
+func TestDeploymentRejectsMalformedGeneration(t *testing.T) {
+	t.Setenv("PROVING_GROUND_DATABASE_URL", "postgres://example/experiment")
+	for _, generation := range []string{"wrong:scope", "line\nbreak", strings.Repeat("x", 255)} {
+		_, err := (applicationSettings{Generation: generation}).databaseSettings()
+		if err == nil || err.Error() != "invalid deployment recovery generation" {
+			t.Fatalf("expected sanitized generation error, got %v", err)
+		}
+	}
+}

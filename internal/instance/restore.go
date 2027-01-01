@@ -2,6 +2,7 @@ package instance
 
 import (
 	"errors"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/common"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -45,7 +46,7 @@ func ValidPointID(id string) bool {
 
 func (r RestoreRecord) valid(complete bool) bool {
 	if strings.TrimSpace(r.ID) == "" || !ValidPointID(r.Point) ||
-		!validGeneration(r.Previous) || !validGeneration(r.Generation) || r.Previous == r.Generation ||
+		!common.ValidDeploymentGeneration(r.Previous) || !common.ValidDeploymentGeneration(r.Generation) || r.Previous == r.Generation ||
 		r.From.IsZero() || r.Until.Before(r.From) || r.Operations == nil {
 		return false
 	}

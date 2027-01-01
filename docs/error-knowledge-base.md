@@ -4613,3 +4613,11 @@ LAB_CHECK_ORIGIN=http://127.0.0.1:4287 PG_V3_REAL_INFRA_PREVIEW=1 corepack yarn 
 - **现场**　从开发机访问 192.168.1.102:5432，pg_isready 提示 accepting connections，应用账号连接却返回 `FATAL: password authentication failed for user "experiment_app"`。前者只能证明实例接受连接，不能证明密码有效。
 - **定位**　固定地址、库名和账号，按[重置与换机步骤](../sql/README.md)重置角色密码，再从同一客户端使用原站点配置新建连接。只改变角色密码后认证成功，未修改网络规则或 Infra 账号。没有证据证明重置前使用了哪一个密码。
 - **复验**　只读查询返回 `experiment|experiment_app|192.168.1.102|5432`。public 有 USAGE、无 CREATE，pg_tables 中 public 表数为 0。认证已恢复，建表和业务授权仍需管理员执行。开发机成功不能代替 node8 验收。
+
+<a id="case-exp-0530"></a>
+
+## CASE-EXP-0530 正式发布监听端口与探针可能因站点配置而偏离
+
+- **排查**　将 infra-deploy.yml 的 readiness_port、启动参数和站点 YAML 的 port 并排核对。旧声明只指定探针端口，站点改动可能改变实际监听。此风险由代码对照发现，未取得现场故障日志。
+- **修复**　在发布声明中显式传入与探针一致的端口。Go 启动入口按已有优先级选用显式参数。配置入口与收单状态共用世代格式检查，避免非法世代进入数据库装配。
+- **验证**　配置和收单状态 Go 测试通过，正式发布与实际接单留待目标机验收。

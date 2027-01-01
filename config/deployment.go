@@ -3,6 +3,7 @@ package config
 
 import (
 	"errors"
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/common"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -80,7 +81,7 @@ func (app applicationSettings) databaseSettings() (DatabaseSettings, error) {
 }
 
 func (settings DatabaseSettings) validateConnection() error {
-	if strings.ContainsRune(settings.Generation, 0) {
+	if settings.Generation != "" && !common.ValidDeploymentGeneration(settings.Generation) {
 		return errors.New("invalid deployment recovery generation")
 	}
 	if settings.URL == "" && settings.Generation != "" {

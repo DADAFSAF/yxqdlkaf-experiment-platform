@@ -8,5 +8,7 @@ runtime:
   readiness_port: 8095
   readiness_path: /readyz
   arguments:
+    - --port
+    - "8095"
     - --data-dir
     - /var/lib/platform-yxqdlkaf-experiment-platform

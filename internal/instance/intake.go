@@ -11,7 +11,8 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
-	"unicode/utf8"
+
+	"github.com/DADAFSAF/yxqdlkaf-experiment-platform/internal/common"
 )
 
 // ErrGenerationMismatch prevents a stale controller from taking over a restored database.
@@ -35,10 +36,6 @@ type IntakeStore struct {
 
 func (s IntakeStore) path() string { return filepath.Join(s.Root, "deployment", "intake.json") }
 
-func validGeneration(g string) bool {
-	return g != "" && len(g) <= 254 && utf8.ValidString(g) && strings.TrimSpace(g) == g && !strings.ContainsAny(g, ":\x00\r\n")
-}
-
 // Older deployments accepted commas and control bytes. Keep those records
 // readable for handoff, but never issue a new Idempotency-Key with that prefix.
 // validGeneration already reserves a colon and at least one suffix byte.
@@ -53,7 +50,7 @@ var errGenerationHeader = errors.New("deployment generation cannot prefix an Ide
 // Read verifies the whole published record. Missing or invalid state never means open.
 func (s IntakeStore) Read() (IntakeState, error) {
 	var state IntakeState
-	if s.Root == "" || !validGeneration(s.Generation) {
+	if s.Root == "" || !common.ValidDeploymentGeneration(s.Generation) {
 		return state, errors.New("invalid intake deployment identity")
 	}
 	info, err := os.Lstat(s.path())
@@ -153,7 +150,7 @@ func (s IntakeStore) verifyUnchanged(expected IntakeState, verify func() error) 
 }
 
 func (s IntakeStore) lockPausedDecision() (*Lock, IntakeState, error) {
-	if s.Root == "" || !validGeneration(s.Generation) {
+	if s.Root == "" || !common.ValidDeploymentGeneration(s.Generation) {
 		return nil, IntakeState{}, errors.New("invalid intake deployment identity")
 	}
 	decision, err := TryLock(filepath.Dir(s.path()))
@@ -170,7 +167,7 @@ func (s IntakeStore) lockPausedDecision() (*Lock, IntakeState, error) {
 // Update serializes deployment writers. A persisted pause still needs live
 // confirmation from the controller before handing over an in-flight admission.
 func (s IntakeStore) Update(action string) (IntakeState, error) {
-	if s.Root == "" || !validGeneration(s.Generation) {
+	if s.Root == "" || !common.ValidDeploymentGeneration(s.Generation) {
 		return IntakeState{}, errors.New("invalid intake deployment identity")
 	}
 	if (action == "init" || action == "open") && !usableHeaderPrefix(s.Generation) {
@@ -260,7 +257,7 @@ func syncIntakeDirectory(dir string) error {
 // StartDeployment is called under the service instance lock. A lost local file
 // alone cannot authorize admission. An explicit pause cancels deferred opening.
 func (s IntakeStore) StartDeployment(executable bool, claim func() error) error {
-	if s.Root == "" || !validGeneration(s.Generation) || !usableHeaderPrefix(s.Generation) {
+	if s.Root == "" || !common.ValidDeploymentGeneration(s.Generation) || !usableHeaderPrefix(s.Generation) {
 		return errors.New("invalid deployment identity")
 	}
 	lock, err := TryLock(filepath.Dir(s.path()))
