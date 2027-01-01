@@ -6,6 +6,8 @@ import re
 import subprocess
 import sys
 
+from scripts.push_go_scope import select_go_tests
+
 PRIVATE_KEY_MARKERS = (
     b"BEGIN RSA PRIVATE KEY",
     b"BEGIN DSA PRIVATE KEY",
@@ -27,8 +29,12 @@ def git(*args: str) -> bytes:
     return subprocess.check_output(("git", *args), stderr=subprocess.PIPE, timeout=30)
 
 
-def markdown_push(updates: list[tuple[str, str]]) -> bool:
-    """Allow the fast path only for known, fast-forward Markdown histories."""
+def ordinary_markdown(path: bytes) -> bool:
+    name = path.rsplit(b"/", 1)[-1].lower()
+    return name.endswith(b".md") and name != b"agents.md"
+
+
+def changed_files(updates):
     files_by_commit: dict[str, set[bytes]] = {}
     for local, remote in updates:
         git("merge-base", "--is-ancestor", remote, local)
@@ -51,9 +57,21 @@ def markdown_push(updates: list[tuple[str, str]]) -> bool:
                 .rstrip(b"\0")
                 .split(b"\0")
             ) - {b""}
-            if any(not path.lower().endswith(b".md") for path in files):
-                return False
             files_by_commit[commit] = files
+    return files_by_commit
+
+
+def markdown_push(updates: list[tuple[str, str]]) -> bool:
+    return check_markdown_batch(changed_files(updates))
+
+
+def check_markdown_batch(files_by_commit):
+    if any(not ordinary_markdown(path) for files in files_by_commit.values() for path in files):
+        return False
+    return check_documents(files_by_commit)
+
+
+def check_documents(files_by_commit):
     if not any(files_by_commit.values()):
         return False
 
@@ -82,18 +100,31 @@ def markdown_push(updates: list[tuple[str, str]]) -> bool:
     return True
 
 
+
+def scoped_packages(files):
+    docs = {commit: {p for p in paths if ordinary_markdown(p)}
+            for commit, paths in files.items()}
+    remaining = {p.decode("utf-8") for commit, paths in files.items() for p in paths - docs[commit]}
+    if any(docs.values()) and not check_documents(docs):
+        return []
+    return select_go_tests(remaining)
+
 def main() -> int:
     updates = []
+    branches = True
+    files = {}
     try:
         for line in sys.stdin:
-            _, local, _, remote = line.split()
+            source, local, target, remote = line.split()
+            branches &= source.startswith("refs/heads/") and target.startswith("refs/heads/")
             if not OID.fullmatch(local) or not OID.fullmatch(remote):
                 raise ValueError("Invalid Git pre-push object ID")
             updates.append((local, remote))
         if not updates:
             return 0
         try:
-            fast = markdown_push(updates)
+            files = changed_files(updates) if branches else {}
+            fast = check_markdown_batch(files)
         except subprocess.CalledProcessError as error:
             if error.cmd[1] == "show":
                 print("MARKDOWN_PUSH_DIFF_CHECK_FAILED", file=sys.stderr)
@@ -108,7 +139,12 @@ def main() -> int:
             raise ValueError("Full quality gate requires pushing the current HEAD")
         if git("status", "--porcelain").strip():
             raise ValueError("Full quality gate requires a clean checkout")
-        return subprocess.call((sys.executable, "scripts/check/project.py", "go"))
+        packages = scoped_packages(files)
+        command = [sys.executable, "scripts/check/project.py", "go"]
+        for package in packages:
+            command.extend(("--test-package", package))
+        print("GO_PUSH_TEST_SCOPE:", ", ".join(packages) if packages else "full", flush=True)
+        return subprocess.call(command)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"PRE_PUSH_CHECK_FAILED: {error}", file=sys.stderr)
         return 1

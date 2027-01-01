@@ -2,10 +2,10 @@
 
 import argparse
 import json
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 if __package__:
     from .architecture import architecture
@@ -59,9 +59,11 @@ def require_restore_results(events, returncode):
     """A successful package exit alone can hide missing databases or skipped tests."""
     pending = RESTORE_CASES.copy()
     for event in map(json.loads, events):
-        if event.get("Package") == "github.com/DADAFSAF/yxqdlkaf-experiment-platform/cmd/platform":
-            if event["Action"] == "pass":
-                pending.discard(event.get("Test"))
+        if (
+            event.get("Package") == "github.com/DADAFSAF/yxqdlkaf-experiment-platform/cmd/platform"
+            and event["Action"] == "pass"
+        ):
+            pending.discard(event.get("Test"))
         if event["Action"] in {"output", "build-output"} and (returncode or "Test" not in event):
             print(event["Output"], end="")
     if pending:
@@ -71,7 +73,7 @@ def require_restore_results(events, returncode):
     return int(bool(returncode or pending))
 
 
-def go_checks(*, require_restore=False):
+def go_checks(*, require_restore=False, test_packages=()):
     scopes = ("cmd", "config", "integrations", "internal", "tests")
     files_by_scope = {
         name: sorted((ROOT / name).rglob("*.go")) for name in scopes
@@ -94,7 +96,8 @@ def go_checks(*, require_restore=False):
             if require_restore:
                 statuses.append(test_with_restore_checks([*command, "-json", *packages]))
                 continue
-        statuses.append(run([*command, *packages]).returncode)
+        selected = test_packages if verb == "test" and test_packages else packages
+        statuses.append(run([*command, *selected]).returncode)
     return int(any(statuses))
 
 
@@ -103,10 +106,11 @@ def main():
     parser.add_argument("mode", choices=("gofmt", "go"))
     parser.add_argument("files", nargs="*")
     parser.add_argument("--require-restore", action="store_true")
+    parser.add_argument("--test-package", action="append", default=[])
     args = parser.parse_args()
     if args.mode == "gofmt":
         return gofmt(args.files)
-    return go_checks(require_restore=args.require_restore)
+    return go_checks(require_restore=args.require_restore, test_packages=args.test_package)
 
 
 if __name__ == "__main__":
